@@ -404,6 +404,7 @@ export interface SSRFRequestOptions {
     timeoutMs?: number;
     maxRedirects?: number;
     allowLoopback?: boolean;
+    allowSchemeDowngrade?: boolean;
     captureBody?: boolean;
     maxBodyBytes?: number;
 }
@@ -433,6 +434,7 @@ export async function executeSSRFRequest(
         timeoutMs = 5000,
         maxRedirects = 5,
         allowLoopback = false,
+        allowSchemeDowngrade = false,
         captureBody = false,
         maxBodyBytes = 65536,
     } = options;
@@ -565,6 +567,13 @@ export async function executeSSRFRequest(
                 }
 
                 const redirectUrl = new URL(response.location, currentUrlStr);
+                if (!allowSchemeDowngrade && parsed.protocol === "https:" && redirectUrl.protocol === "http:") {
+                    throw new SSRFBlockError(
+                        `SCHEME_DOWNGRADE: Blocked redirect downgrade from https: to http: (${redirectUrl.origin})`,
+                        "hostname_reserved",
+                        redirectUrl.hostname
+                    );
+                }
                 if (redirectUrl.origin !== parsed.origin) {
                     for (const k of Object.keys(currentHeaders)) {
                         const lower = k.toLowerCase();

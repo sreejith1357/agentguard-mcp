@@ -347,4 +347,62 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             dns.resolve6 = origResolve6;
         }
     });
+
+    it("AG-009: rejects https-to-http protocol downgrade redirects by default", async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-ssrf-downgrade-"));
+        const keyPath = path.join(tmpDir, "key.pem");
+        const certPath = path.join(tmpDir, "cert.pem");
+        execFileSync("openssl", [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", keyPath, "-out", certPath,
+            "-days", "1", "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ], { stdio: "ignore" });
+
+        let httpHit = false;
+        const plainSrv = http.createServer((_req, res) => {
+            httpHit = true;
+            res.writeHead(200);
+            res.end("downgraded");
+        });
+        await new Promise<void>((r) => plainSrv.listen(0, "127.0.0.1", r));
+        const plainPort = (plainSrv.address() as any).port;
+
+        const tlsSrv = https.createServer({
+            key: fs.readFileSync(keyPath),
+            cert: fs.readFileSync(certPath),
+        }, (_req, res) => {
+            res.writeHead(302, { Location: `http://127.0.0.1:${plainPort}/downgraded` });
+            res.end();
+        });
+        await new Promise<void>((r) => tlsSrv.listen(0, "127.0.0.1", r));
+        const tlsPort = (tlsSrv.address() as any).port;
+
+        try {
+            const child = spawn(process.execPath, [
+                "--import", "tsx", "-e",
+                `
+                import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
+                try {
+                    await executeSSRFRequest("https://127.0.0.1:${tlsPort}/start", { allowLoopback: true });
+                    console.log("FOLLOWED_DOWNGRADE");
+                } catch (err) {
+                    console.log(err.code || err.name || err.message);
+                }
+                `,
+            ], { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } });
+            let stdout = "";
+            child.stdout.on("data", (d) => { stdout += d; });
+            const code = await new Promise<number | null>((r) => child.on("close", r));
+            assert.equal(code, 0);
+            assert.equal(httpHit, false, "Expected HTTPS->HTTP redirect target not to be contacted");
+            assert.match(stdout, /SSRFBlockError|SCHEME_DOWNGRADE/i);
+        } finally {
+            await Promise.all([
+                new Promise<void>((r) => tlsSrv.close(() => r())),
+                new Promise<void>((r) => plainSrv.close(() => r())),
+            ]);
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
 });
