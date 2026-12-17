@@ -1531,23 +1531,33 @@ function startHttpMode(): void {
             session.server.close().catch(() => {});
         }
         sseSessions.clear();
-        httpServer.close(async (err) => {
-            await RepositoryFactory.getInstance().close().catch(() => {});
-            try {
-                db.close();
-            } catch { /* ignore if already closed */ }
-            if (err) {
-                console.error("[AgentGuard] Error during shutdown:", err);
-                process.exit(1);
-            }
-            console.log("[AgentGuard] Server closed. Goodbye.");
-            process.exit(0);
-        });
+
+        const drainGraceMs = parseEnvInt("SHUTDOWN_GRACE_MS", 0, 0, 30_000);
+        const closeHttpServer = () => {
+            httpServer.close(async (err) => {
+                await RepositoryFactory.getInstance().close().catch(() => {});
+                try {
+                    db.close();
+                } catch { /* ignore if already closed */ }
+                if (err) {
+                    console.error("[AgentGuard] Error during shutdown:", err);
+                    process.exit(1);
+                }
+                console.log("[AgentGuard] Server closed. Goodbye.");
+                process.exit(0);
+            });
+        };
+
+        if (drainGraceMs > 0) {
+            setTimeout(closeHttpServer, drainGraceMs);
+        } else {
+            closeHttpServer();
+        }
 
         setTimeout(() => {
             console.error("[AgentGuard] Forced shutdown after 10s timeout.");
             process.exit(1);
-        }, 10_000).unref();
+        }, 10_000 + drainGraceMs).unref();
     }
 
     process.on("SIGTERM", () => shutdown("SIGTERM"));

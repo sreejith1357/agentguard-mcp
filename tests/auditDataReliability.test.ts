@@ -469,7 +469,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             await new Promise((r) => badProc.on("close", r));
             cleanupDbFiles(badDb);
 
-            // Real server SIGTERM drain with keep-alive & SSE stream
+            // Real server SIGTERM drain with keep-alive, SSE stream, and /readyz returning 503 during drain
             const srv = spawn(process.execPath, ["dist/index.js"], {
                 env: {
                     ...process.env,
@@ -477,6 +477,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                     PORT: String(port),
                     AGENTGUARD_DB_PATH: sigDb,
                     AGENTGUARD_DEV_MODE: "true",
+                    SHUTDOWN_GRACE_MS: "350",
                 },
                 stdio: ["ignore", "pipe", "pipe"],
             });
@@ -503,6 +504,14 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
             const startDrain = Date.now();
             srv.kill("SIGTERM");
+            await new Promise((r) => setTimeout(r, 75));
+            const drainReadyRes = await fetch(`http://127.0.0.1:${port}/readyz`);
+            assert.equal(drainReadyRes.status, 503, "Expected /readyz to return 503 once SIGTERM drain starts");
+            const drainReadyJson: any = await drainReadyRes.json();
+            assert.equal(drainReadyJson.status, "draining");
+            const drainLiveRes = await fetch(`http://127.0.0.1:${port}/livez`);
+            assert.equal(drainLiveRes.status, 200);
+
             const exitCode = await new Promise<number | null>((resolve) => {
                 srv.on("close", (code) => resolve(code));
             });
