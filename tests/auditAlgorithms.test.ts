@@ -217,14 +217,20 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
             assert.equal(safeNumericSchema.safeParse(Number.NaN).success, false);
             assert.equal(safeNumericSchema.safeParse(Number.POSITIVE_INFINITY).success, false);
 
-            // Direct detectNumeric handler if NaN slips past validation yields anomaly_detected:false yet severity:"critical"
-            const nanBypass = (await tools.call("detect_anomaly", {
-                metric_name: "m_nan",
-                value: Number.NaN,
-                baseline: [1, 2, 3],
-            })).data;
-            assert.equal(nanBypass.anomaly_detected, false);
-            assert.equal(nanBypass.severity, "critical");
+            // AG-041: detectNumeric rejects NaN and Infinity even if called directly past Zod validation
+            for (const [val, base] of [
+                [Number.NaN, [1, 2, 3]],
+                [Number.POSITIVE_INFINITY, [1, 2, 3]],
+                [2, [1, Number.NaN, 3]],
+            ] as Array<[number, number[]]>) {
+                const invalidCall = await tools.call("detect_anomaly", {
+                    metric_name: "m_nan",
+                    value: val,
+                    baseline: base,
+                });
+                assert.equal(invalidCall.data?.error, "Error", `Expected error envelope for value=${val}`);
+                assert.match(String(invalidCall.data?.message || ""), /INVALID_NUMERIC_INPUT/);
+            }
 
             // NaN input to computeNextBaselineRow produces NaN mean (caller relies on Zod validation)
             const nanBaseline = computeNextBaselineRow(undefined, {

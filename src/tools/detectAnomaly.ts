@@ -90,6 +90,7 @@ function classifyNumericSeverity(
     sensitivity: AnomalySensitivity
 ): AnomalySeverity {
     const absZ = Math.abs(zScore);
+    if (Number.isNaN(absZ)) return "none";
     if (absZ <= Z_SCORE_THRESHOLDS[sensitivity]) return "none";
     if (absZ < 2.0) return "low";
     if (absZ < 3.0) return "medium";
@@ -116,6 +117,9 @@ function detectNumeric(
     metricName: string,
     context?: string
 ): AnomalyReport {
+    if (!Number.isFinite(value) || !baseline.every((b) => Number.isFinite(b))) {
+        throw new Error("INVALID_NUMERIC_INPUT: Observed value and baseline entries must be finite numbers.");
+    }
     const avg = mean(baseline);
     const sd = stddev(baseline, avg);
     const minVal = Math.min(...baseline);
@@ -334,6 +338,9 @@ export function detectAnomalyTool(server: McpServer): void {
                     : 0;
 
                 if (learnedRow && isBaselineActive && typeof value === "number") {
+                    if (!Number.isFinite(value)) {
+                        throw new Error("INVALID_NUMERIC_INPUT: Observed value must be a finite number.");
+                    }
                     const avg = learnedRow.ema_mean;
                     const rawSd = Math.sqrt(learnedRow.ema_variance);
                     const sd = Math.max(rawSd, 0.05 * Math.abs(avg), 1e-6);
