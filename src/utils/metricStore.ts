@@ -71,7 +71,7 @@ export function computeNextBaselineRow(
         const oldMean = existing.ema_mean;
         const oldVariance = existing.ema_variance;
         const oldStdDev = Math.sqrt(oldVariance);
-        const effectiveStdDev = oldStdDev > 0 ? oldStdDev : Math.max(0.05 * Math.abs(oldMean), 1.0);
+        const effectiveStdDev = oldStdDev > 0 ? oldStdDev : Math.max(0.05 * Math.abs(oldMean), 1e-6);
 
         if (existing.observation_count >= 3) {
             const diff = params.value - oldMean;

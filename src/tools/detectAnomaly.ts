@@ -335,7 +335,7 @@ export function detectAnomalyTool(server: McpServer): void {
                 if (learnedRow && isBaselineActive && typeof value === "number") {
                     const avg = learnedRow.ema_mean;
                     const rawSd = Math.sqrt(learnedRow.ema_variance);
-                    const sd = Math.max(rawSd, 0.05 * Math.abs(avg), 1.0);
+                    const sd = Math.max(rawSd, 0.05 * Math.abs(avg), 1e-6);
                     const threshold = Z_SCORE_THRESHOLDS[sens];
 
                     const zScore = sd === 0 ? (value === avg ? 0 : Infinity) : (value - avg) / sd;

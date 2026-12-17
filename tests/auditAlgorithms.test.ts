@@ -152,7 +152,7 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
             const detDegraded = (await tools.call("detect_anomaly", { metric_name: "flat_shift", value: 200 })).data;
             assert.equal(detDegraded.error, "BASELINE_DEGRADED");
 
-            // 2. Fractional [0,1] error rate masked by hard-coded stddev >= 1.0 floor
+            // 2. Fractional [0,1] error rate uses epsilon floor (1e-6) instead of 1.0, detecting spike accurately
             for (let i = 0; i < 55; i++) {
                 await tools.call("record_observation", {
                     metric_name: "err_rate_01",
@@ -165,9 +165,9 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                 value: 0.99,
                 sensitivity: "high",
             })).data;
-            assert.equal(fracDet.baseline_summary.stddev, 1);
-            assert.equal(fracDet.anomaly_detected, false);
-            assert.ok(fracDet.z_score < 1.5);
+            assert.ok(fracDet.baseline_summary.stddev < 0.01, `Expected sub-0.01 stddev, got ${fracDet.baseline_summary.stddev}`);
+            assert.equal(fracDet.anomaly_detected, true);
+            assert.ok(fracDet.z_score > 100);
         });
     });
 
