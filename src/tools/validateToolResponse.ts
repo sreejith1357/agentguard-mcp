@@ -11,10 +11,13 @@
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Worker } from "node:worker_threads";
+import { createRequire } from "node:module";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
 import { scanForPromptInjection } from "../utils/injectionDetector.js";
 import { getTenantContext } from "../utils/auth.js";
+import { parseEnvInt } from "../utils/validation.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import type {
     ValidationResult,
@@ -23,144 +26,295 @@ import type {
 } from "../types/index.js";
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_REGEX_INPUT_LEN = 16_384;
+export const MAX_REGEX_PATTERN_LEN = 256;
+export const MAX_REGEX_INPUT_LEN = 16_384;
+const MAX_REGEX_WORKER_POOL = 4;
+
+export interface RegexEvalResult {
+    matched: boolean;
+    timedOut: boolean;
+    killed: boolean;
+    validPattern: boolean;
+    engine: "re2" | "re2-wasm" | "worker";
+    error?: string;
+}
+
+type Re2Ctor = new (pattern: string) => { test(input: string): boolean };
+
+let cachedRe2Engine: { kind: "re2" | "re2-wasm"; ctor: Re2Ctor } | null | undefined;
+
+async function resolveLinearRegexEngine(): Promise<{ kind: "re2" | "re2-wasm"; ctor: Re2Ctor } | null> {
+    if (cachedRe2Engine !== undefined) {
+        return cachedRe2Engine;
+    }
+
+    try {
+        const req = createRequire(__filename);
+        const mod = req("re2");
+        const ctor = (mod?.default ?? mod) as Re2Ctor | undefined;
+        if (typeof ctor === "function") {
+            cachedRe2Engine = { kind: "re2", ctor };
+            return cachedRe2Engine;
+        }
+    } catch {
+        // optional dependency unavailable
+    }
+
+    try {
+        const mod = (await import("re2-wasm" as string)) as { RE2?: Re2Ctor; default?: { RE2?: Re2Ctor } | Re2Ctor };
+        const ctor =
+            (mod?.RE2 as Re2Ctor | undefined) ??
+            (typeof mod?.default === "function" ? (mod.default as Re2Ctor) : mod?.default?.RE2);
+        if (typeof ctor === "function") {
+            cachedRe2Engine = { kind: "re2-wasm", ctor };
+            return cachedRe2Engine;
+        }
+    } catch {
+        // optional dependency unavailable
+    }
+
+    cachedRe2Engine = null;
+    return null;
+}
+
+const REGEX_WORKER_SCRIPT = `
+Promise.resolve(
+    typeof require === "function" ? require("node:worker_threads") : import("node:worker_threads")
+).then(({ parentPort }) => {
+    parentPort.postMessage({ type: "ready" });
+    parentPort.on("message", ({ id, pattern, input }) => {
+        try {
+            const re = new RegExp(pattern);
+            const matched = re.test(input);
+            parentPort.postMessage({ type: "result", id, ok: true, matched });
+        } catch (err) {
+            parentPort.postMessage({
+                type: "result",
+                id,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
+    });
+});
+`;
+
+interface PooledRegexWorker {
+    worker: Worker;
+    ready: boolean;
+}
+
+const regexWorkerPool: PooledRegexWorker[] = [];
+let regexJobSeq = 0;
+
+function acquireRegexWorker(): PooledRegexWorker {
+    const existing = regexWorkerPool.pop();
+    if (existing) {
+        existing.worker.ref();
+        return existing;
+    }
+    const worker = new Worker(REGEX_WORKER_SCRIPT, { eval: true });
+    return { worker, ready: false };
+}
+
+function releaseRegexWorker(entry: PooledRegexWorker): void {
+    if (regexWorkerPool.length >= MAX_REGEX_WORKER_POOL) {
+        entry.worker.terminate().catch(() => {});
+        return;
+    }
+    entry.worker.unref();
+    regexWorkerPool.push(entry);
+}
+
+async function evaluateRegexInWorker(
+    pattern: string,
+    input: string,
+    timeoutMs: number
+): Promise<RegexEvalResult> {
+    const jobId = ++regexJobSeq;
+    const entry = acquireRegexWorker();
+    const { worker } = entry;
+
+    return await new Promise<RegexEvalResult>((resolve) => {
+        let settled = false;
+        let execTimer: NodeJS.Timeout | undefined;
+        let outerTimer: NodeJS.Timeout | undefined;
+
+        const clearTimers = () => {
+            if (execTimer) clearTimeout(execTimer);
+            if (outerTimer) clearTimeout(outerTimer);
+        };
+
+        const cleanupListeners = () => {
+            worker.off("message", onMessage);
+            worker.off("error", onError);
+            worker.off("exit", onExit);
+        };
+
+        const killOnTimeout = async () => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
+            cleanupListeners();
+            await worker.terminate().catch(() => {});
+            resolve({
+                matched: false,
+                timedOut: true,
+                killed: true,
+                validPattern: true,
+                engine: "worker",
+                error: `Regex execution timed out after ${timeoutMs}ms and worker was terminated for ReDoS protection`,
+            });
+        };
+
+        const dispatchJob = () => {
+            if (settled) return;
+            if (outerTimer) {
+                clearTimeout(outerTimer);
+                outerTimer = undefined;
+            }
+            execTimer = setTimeout(() => {
+                void killOnTimeout();
+            }, timeoutMs);
+            worker.postMessage({ id: jobId, pattern, input });
+        };
+
+        const onMessage = (msg: { type?: string; id?: number; ok?: boolean; matched?: boolean; error?: string }) => {
+            if (settled) return;
+            if (msg?.type === "ready" && !entry.ready) {
+                entry.ready = true;
+                dispatchJob();
+                return;
+            }
+            if (msg?.type !== "result" || msg?.id !== jobId) return;
+            settled = true;
+            clearTimers();
+            cleanupListeners();
+            if (!msg.ok) {
+                releaseRegexWorker(entry);
+                resolve({
+                    matched: false,
+                    timedOut: false,
+                    killed: false,
+                    validPattern: false,
+                    engine: "worker",
+                    error: msg.error || "Invalid regex pattern",
+                });
+                return;
+            }
+            releaseRegexWorker(entry);
+            resolve({
+                matched: Boolean(msg.matched),
+                timedOut: false,
+                killed: false,
+                validPattern: true,
+                engine: "worker",
+            });
+        };
+
+        const onError = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
+            cleanupListeners();
+            worker.terminate().catch(() => {});
+            resolve({
+                matched: false,
+                timedOut: false,
+                killed: true,
+                validPattern: false,
+                engine: "worker",
+                error: err.message,
+            });
+        };
+
+        const onExit = (code: number) => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
+            cleanupListeners();
+            resolve({
+                matched: false,
+                timedOut: false,
+                killed: true,
+                validPattern: false,
+                engine: "worker",
+                error: `Regex worker exited unexpectedly with code ${code}`,
+            });
+        };
+
+        worker.on("message", onMessage);
+        worker.on("error", onError);
+        worker.on("exit", onExit);
+
+        if (entry.ready) {
+            dispatchJob();
+        } else {
+            outerTimer = setTimeout(() => {
+                void killOnTimeout();
+            }, timeoutMs + 65);
+        }
+    });
+}
 
 /**
- * Token/stack static analyzer to reject catastrophic backtracking (ReDoS) regex patterns
- * such as nested quantifiers, repeated alternations `(a|a?){2,}`, stacked quantifiers,
- * backreferences, or lookarounds without regex-over-regex bypass gaps.
+ * Evaluates a user-supplied regex safely: prefers linear-time RE2/re2-wasm when
+ * installed; otherwise runs inside an isolated Worker thread with hard timeout + kill.
  */
-export function isSafeRegexPattern(pattern: string): boolean {
-    if (!pattern || pattern.length > 256) return false;
+export async function safeRegexTest(
+    pattern: string,
+    input: string,
+    timeoutMs: number = parseEnvInt("REGEX_WORKER_TIMEOUT_MS", 25, 5, 2000)
+): Promise<RegexEvalResult> {
+    if (!pattern || pattern.length > MAX_REGEX_PATTERN_LEN) {
+        return {
+            matched: false,
+            timedOut: false,
+            killed: false,
+            validPattern: false,
+            engine: "worker",
+            error: `Regex pattern must be 1-${MAX_REGEX_PATTERN_LEN} characters`,
+        };
+    }
+
+    const boundedInput = input.slice(0, MAX_REGEX_INPUT_LEN);
+    const re2Engine = await resolveLinearRegexEngine();
+    if (re2Engine) {
+        try {
+            const re = new re2Engine.ctor(pattern);
+            return {
+                matched: re.test(boundedInput),
+                timedOut: false,
+                killed: false,
+                validPattern: true,
+                engine: re2Engine.kind,
+            };
+        } catch (err) {
+            return {
+                matched: false,
+                timedOut: false,
+                killed: false,
+                validPattern: false,
+                engine: re2Engine.kind,
+                error: err instanceof Error ? err.message : String(err),
+            };
+        }
+    }
+
     try {
         new RegExp(pattern);
-    } catch {
-        return false;
+    } catch (err) {
+        return {
+            matched: false,
+            timedOut: false,
+            killed: false,
+            validPattern: false,
+            engine: "worker",
+            error: err instanceof Error ? err.message : String(err),
+        };
     }
 
-    // Reject backreferences (\1..\9, \k<...>) and lookarounds outside character classes cleanly
-    interface GroupFrame {
-        hasInnerQuantifier: boolean;
-        hasAlternation: boolean;
-        hasInnerGroup: boolean;
-    }
-    const root: GroupFrame = { hasInnerQuantifier: false, hasAlternation: false, hasInnerGroup: false };
-    const stack: GroupFrame[] = [root];
-    let inCharClass = false;
-    let justClosedGroup: GroupFrame | null = null;
-    let prevWasQuantifier = false;
-    let allowLazyQ = false;
-
-    for (let i = 0; i < pattern.length; i++) {
-        const ch = pattern[i];
-
-        if (ch === "\\") {
-            justClosedGroup = null;
-            prevWasQuantifier = false;
-            allowLazyQ = false;
-            if (i + 1 >= pattern.length) return false;
-            const next = pattern[i + 1];
-            if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) {
-                return false;
-            }
-            i++;
-            continue;
-        }
-
-        if (inCharClass) {
-            if (ch === "]") {
-                inCharClass = false;
-            }
-            continue;
-        }
-
-        if (ch === "[") {
-            justClosedGroup = null;
-            prevWasQuantifier = false;
-            allowLazyQ = false;
-            inCharClass = true;
-            continue;
-        }
-
-        // Handle quantifier repetition tokens
-        if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
-            let quantMax = 1;
-            let consumedUntil = i;
-            if (ch === "?" && allowLazyQ) {
-                allowLazyQ = false;
-                prevWasQuantifier = true;
-                continue;
-            }
-            if (ch === "{") {
-                const braceMatch = /^\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}/.exec(pattern.slice(i));
-                if (!braceMatch) {
-                    justClosedGroup = null;
-                    prevWasQuantifier = false;
-                    allowLazyQ = false;
-                    continue;
-                }
-                const min = Number(braceMatch[1]);
-                quantMax = braceMatch[2] === undefined ? min : braceMatch[2] === "" ? Infinity : Number(braceMatch[2]);
-                consumedUntil = i + braceMatch[0].length - 1;
-            } else {
-                quantMax = ch === "?" ? 1 : Infinity;
-            }
-
-            if (prevWasQuantifier) return false;
-            stack[stack.length - 1].hasInnerQuantifier = true;
-
-            if (justClosedGroup && quantMax > 1) {
-                if (
-                    justClosedGroup.hasInnerQuantifier ||
-                    justClosedGroup.hasAlternation ||
-                    justClosedGroup.hasInnerGroup
-                ) {
-                    return false;
-                }
-            }
-
-            justClosedGroup = null;
-            prevWasQuantifier = true;
-            allowLazyQ = true;
-            i = consumedUntil;
-            continue;
-        }
-
-        allowLazyQ = false;
-        prevWasQuantifier = false;
-
-        if (ch === "(") {
-            justClosedGroup = null;
-            if (pattern[i + 1] === "?") {
-                const rest = pattern.slice(i + 1, i + 4);
-                if (rest.startsWith("?=") || rest.startsWith("?!") || rest.startsWith("?<=") || rest.startsWith("?<!")) {
-                    return false;
-                }
-            }
-            stack[stack.length - 1].hasInnerGroup = true;
-            stack.push({ hasInnerQuantifier: false, hasAlternation: false, hasInnerGroup: false });
-            continue;
-        }
-
-        if (ch === ")") {
-            if (stack.length <= 1) return false;
-            const popped = stack.pop()!;
-            const parent = stack[stack.length - 1];
-            if (popped.hasInnerQuantifier) parent.hasInnerQuantifier = true;
-            justClosedGroup = popped;
-            continue;
-        }
-
-        if (ch === "|") {
-            justClosedGroup = null;
-            stack[stack.length - 1].hasAlternation = true;
-            continue;
-        }
-
-        justClosedGroup = null;
-    }
-
-    return true;
+    return evaluateRegexInWorker(pattern, boundedInput, timeoutMs);
 }
 
 const CustomRuleSchema = z.object({
@@ -171,7 +325,7 @@ const CustomRuleSchema = z.object({
         .string()
         .max(256)
         .optional()
-        .describe("Regex pattern the field value must match (checked against ReDoS heuristics)"),
+        .describe("Regex pattern the field value must match (evaluated in RE2 or timeout-killed worker)"),
 });
 
 const SchemaMapSchema = z
@@ -348,10 +502,10 @@ function validateAge(
     };
 }
 
-function validateCustomRules(
+async function validateCustomRules(
     data: Record<string, unknown>,
     rules: z.infer<typeof CustomRuleSchema>[]
-): { errors: string[]; warnings: string[]; results: Record<string, FieldValidationResult> } {
+): Promise<{ errors: string[]; warnings: string[]; results: Record<string, FieldValidationResult> }> {
     const errors: string[] = [];
     const warnings: string[] = [];
     const results: Record<string, FieldValidationResult> = {};
@@ -397,27 +551,25 @@ function validateCustomRules(
         }
 
         if (rule.pattern !== undefined) {
-            if (!isSafeRegexPattern(rule.pattern)) {
-                results[`rule:${rule.field}:pattern`] = {
-                    passed: false,
-                    reason: `Unsafe or ReDoS-prone regex pattern rejected: "${rule.pattern}"`,
-                };
-                errors.push(`Custom rule for "${rule.field}" has an unsafe regex pattern rejected for ReDoS protection`);
-                continue;
-            }
             const strValue = String(value).slice(0, MAX_REGEX_INPUT_LEN);
-            let regex: RegExp;
-            try {
-                regex = new RegExp(rule.pattern);
-            } catch {
+            const evalRes = await safeRegexTest(rule.pattern, strValue);
+            if (!evalRes.validPattern) {
                 results[`rule:${rule.field}:pattern`] = {
                     passed: false,
-                    reason: `Invalid regex pattern "${rule.pattern}"`,
+                    reason: evalRes.error || `Invalid regex pattern "${rule.pattern}"`,
                 };
                 errors.push(`Custom rule for "${rule.field}" has invalid regex: "${rule.pattern}"`);
                 continue;
             }
-            const passed = regex.test(strValue);
+            if (evalRes.timedOut) {
+                results[`rule:${rule.field}:pattern`] = {
+                    passed: false,
+                    reason: evalRes.error || `Regex execution timed out (ReDoS protection): "${rule.pattern}"`,
+                };
+                errors.push(`Custom rule for "${rule.field}" exceeded regex timeout and was terminated for ReDoS protection`);
+                continue;
+            }
+            const passed = evalRes.matched;
             results[`rule:${rule.field}:pattern`] = {
                 passed,
                 reason: passed
@@ -617,7 +769,7 @@ export function validateToolResponseTool(server: McpServer): void {
 
                 // 4. Custom rules
                 if (custom_rules && custom_rules.length > 0) {
-                    const ruleCheck = validateCustomRules(parsed, custom_rules);
+                    const ruleCheck = await validateCustomRules(parsed, custom_rules);
                     allErrors.push(...ruleCheck.errors);
                     allWarnings.push(...ruleCheck.warnings);
                     Object.assign(allResults, ruleCheck.results);

@@ -18,7 +18,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getCausalTraceRepository, getControlPlaneRepository } from "../src/repositories/factory.js";
 import { canonicalJson } from "../src/utils/loopDetector.js";
 import { scanForPromptInjection } from "../src/utils/injectionDetector.js";
-import { isSafeRegexPattern, validateToolResponseTool } from "../src/tools/validateToolResponse.js";
+import * as validateMod from "../src/tools/validateToolResponse.js";
+import { validateToolResponseTool } from "../src/tools/validateToolResponse.js";
 import { safeNumericSchema } from "../src/utils/validation.js";
 import { isAllowedLocalHostHeader, isAllowedLocalOriginHeader } from "../src/utils/auth.js";
 import db from "../src/db/schema.js";
@@ -130,15 +131,30 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         );
     });
 
-    it("verifies canonicalJson, scanForPromptInjection, and isSafeRegexPattern never crash on arbitrary inputs", () => {
-        fc.assert(
-            fc.property(fc.string({ maxLength: 512 }), (s) => {
-                const scan = scanForPromptInjection({ text: s, nested: [s] });
-                assert.equal(typeof scan.prompt_injection_detected, "boolean");
-                const isSafe = isSafeRegexPattern(s);
-                assert.equal(typeof isSafe, "boolean");
-            }),
-            { numRuns: 150 }
+    it("verifies canonicalJson, scanForPromptInjection, and safeRegexTest never crash on arbitrary inputs", async () => {
+        const safeRegexTest = (validateMod as any).safeRegexTest;
+        assert.equal(typeof safeRegexTest, "function", "Expected safeRegexTest linear/worker regex evaluator export");
+
+        await fc.assert(
+            fc.asyncProperty(
+                fc.string({ maxLength: 300 }),
+                fc.string({ maxLength: 200 }),
+                async (pat, input) => {
+                    const scan = scanForPromptInjection({ text: pat, nested: [input] });
+                    assert.equal(typeof scan.prompt_injection_detected, "boolean");
+                    const started = performance.now();
+                    const res = await safeRegexTest(pat, input);
+                    const elapsedMs = performance.now() - started;
+                    assert.equal(typeof res.matched, "boolean");
+                    assert.equal(typeof res.timedOut, "boolean");
+                    assert.equal(typeof res.validPattern, "boolean");
+                    if (pat.length === 0 || pat.length > 256) {
+                        assert.equal(res.validPattern, false);
+                    }
+                    assert.ok(elapsedMs < 150, `Expected bounded fuzz regex evaluation, got ${elapsedMs.toFixed(1)}ms`);
+                }
+            ),
+            { numRuns: 100 }
         );
 
         // Deeply nested values (depth 80) must serialize cleanly without stack overflow
@@ -169,28 +185,90 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         );
     });
 
-    it("AG-002: rejects ReDoS backtracking bypasses while allowing safe validation patterns", () => {
-        const unsafePatterns = [
-            "(a|a?){2,}b$",
-            "(a|aa){2,}b$",
-            "(?:[a-z]|a?)+b$",
-            "(a|b?){3,}b$",
-            "(a+)+$",
-            "([a-z]*)*$",
-            "((a|b))+",
-        ];
-        for (const p of unsafePatterns) {
-            assert.equal(isSafeRegexPattern(p), false, `Expected ReDoS pattern rejected: ${p}`);
+    it("AG-002: replaces static regex heuristics with linear-time / hard-killed worker engine under ReDoS payloads", async () => {
+        assert.equal(
+            "isSafeRegexPattern" in validateMod,
+            false,
+            "Static isSafeRegexPattern heuristic should be replaced"
+        );
+        const safeRegexTest = (validateMod as any).safeRegexTest as (
+            pattern: string,
+            input: string,
+            timeoutMs?: number
+        ) => Promise<{ matched: boolean; timedOut: boolean; killed: boolean; validPattern: boolean; engine: string }>;
+        assert.equal(typeof safeRegexTest, "function");
+
+        // Warm worker / engine once before strict latency bound check
+        const warm = await safeRegexTest("^(ok|warn|fail)$", "ok");
+        assert.equal(warm.matched, true);
+        assert.equal(warm.timedOut, false);
+
+        // Pattern length cap (> 256) still rejected immediately
+        const overCap = await safeRegexTest("a".repeat(257), "a");
+        assert.equal(overCap.validPattern, false);
+        assert.equal(overCap.matched, false);
+
+        // Harmless alternation previously rejected by static heuristics succeeds
+        const harmlessAlt = await safeRegexTest("^(foo|bar)+$", "foobarfoo");
+        assert.equal(harmlessAlt.validPattern, true);
+        assert.equal(harmlessAlt.matched, true);
+        assert.equal(harmlessAlt.timedOut, false);
+
+        // Known catastrophic payload (a|a?){2,}b$ on 28 chars must return within 100ms
+        const t0 = performance.now();
+        const exact28 = await safeRegexTest("(a|a?){2,}b$", "a".repeat(28));
+        const exactElapsed = performance.now() - t0;
+        assert.equal(exact28.matched, false);
+        assert.ok(exactElapsed < 100, `Expected (a|a?){2,}b$ on 28 chars < 100ms, took ${exactElapsed.toFixed(1)}ms`);
+        if (exact28.engine === "worker") {
+            assert.equal(exact28.timedOut, true);
+            assert.equal(exact28.killed, true);
         }
 
-        const safePatterns = [
-            "^(ok|warn|fail)$",
-            "^[a-zA-Z0-9_-]{1,64}$",
-            "^user_\\d+$",
-            "^https://example\\.com/[a-z0-9/]+$",
+        // 20 known ReDoS patterns evaluated against adversarial inputs must complete quickly and never match/hang
+        const redosCases: Array<[string, string]> = [
+            ["(a+)+$", "a".repeat(30) + "!"],
+            ["([a-zA-Z]+)*$", "a".repeat(30) + "!"],
+            ["(a|aa)+$", "a".repeat(30) + "!"],
+            ["(a|a?){2,}b$", "a".repeat(28)],
+            ["(.*a){15}$", "a".repeat(28) + "!"],
+            ["^(([a-z])+.)+[A-Z]([a-z])+$", "a".repeat(28) + "!"],
+            ["(x+x+)+y$", "x".repeat(30) + "!"],
+            ["([a-z]+)+$", "a".repeat(30) + "!"],
+            ["((a|b)+)+$", "a".repeat(30) + "!"],
+            ["(?:[a-z]|a?)+b$", "a".repeat(28)],
+            ["(a|b?){3,}c$", "a".repeat(28)],
+            ["([a-zA-Z0-9_]+)*!$", "a".repeat(30) + "?"],
+            ["(a*)*b$", "a".repeat(30)],
+            ["(a+){2,}b$", "a".repeat(30)],
+            ["^(\\w+\\s?)*$", "a".repeat(30) + "!"],
+            ["([0-9]+)+x$", "0".repeat(30) + "!"],
+            ["(?:a+)+c$", "a".repeat(30) + "!"],
+            ["((?:a|ab)+)+z$", "a".repeat(28) + "!"],
+            ["([a-c]+)*d$", "a".repeat(30) + "!"],
+            ["^([a-z0-9]+[-.]?)*[a-z0-9]+@example\\.com$", "a".repeat(28) + "!"],
         ];
-        for (const p of safePatterns) {
-            assert.equal(isSafeRegexPattern(p), true, `Expected safe pattern allowed: ${p}`);
+        assert.equal(redosCases.length, 20);
+
+        for (const [pattern, input] of redosCases) {
+            const start = performance.now();
+            const res = await safeRegexTest(pattern, input);
+            const elapsed = performance.now() - start;
+            assert.equal(res.matched, false, `Unexpected match for ReDoS case ${pattern}`);
+            assert.ok(elapsed < 100, `ReDoS pattern ${pattern} took ${elapsed.toFixed(1)}ms (>= 100ms)`);
+        }
+
+        const safePatterns: Array<[string, string]> = [
+            ["^(ok|warn|fail)$", "warn"],
+            ["^[a-zA-Z0-9_-]{1,64}$", "tenant_123"],
+            ["^user_\\d+$", "user_42"],
+            ["^https://example\\.com/[a-z0-9/]+$", "https://example.com/v1/items"],
+        ];
+        for (const [pattern, input] of safePatterns) {
+            const res = await safeRegexTest(pattern, input);
+            assert.equal(res.validPattern, true);
+            assert.equal(res.timedOut, false);
+            assert.equal(res.matched, true, `Expected safe pattern ${pattern} to match ${input}`);
         }
     });
 });
