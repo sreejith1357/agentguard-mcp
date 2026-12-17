@@ -622,7 +622,21 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                         }
                         database.exec(`DROP TABLE IF EXISTS ${spec.name}_v2`);
                         database.exec(spec.createV2);
-                        database.exec(`INSERT INTO ${spec.name}_v2 SELECT * FROM ${spec.name}`);
+                        const targetCols = (
+                            database.prepare(`PRAGMA table_info(${spec.name}_v2)`).all() as { name: string }[]
+                        ).map((c) => c.name);
+                        const sourceSet = new Set(
+                            (database.prepare(`PRAGMA table_info(${spec.name})`).all() as { name: string }[]).map((c) => c.name)
+                        );
+                        const copyCols = targetCols.filter((c) => sourceSet.has(c));
+                        const selectExprs = copyCols.map((c) =>
+                            c === "tenant_id"
+                                ? `COALESCE(NULLIF(tenant_id, ''), 'default-tenant')`
+                                : c === "project_id"
+                                ? `COALESCE(NULLIF(project_id, ''), 'default-project')`
+                                : c
+                        );
+                        database.exec(`INSERT INTO ${spec.name}_v2 (${copyCols.join(", ")}) SELECT ${selectExprs.join(", ")} FROM ${spec.name}`);
                         database.exec(`DROP TABLE ${spec.name}`);
                         database.exec(`ALTER TABLE ${spec.name}_v2 RENAME TO ${spec.name}`);
                         if (spec.indexes) database.exec(spec.indexes);
