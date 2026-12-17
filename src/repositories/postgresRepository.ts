@@ -38,6 +38,7 @@ import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
+import { runPostgresMigrations, type PostgresMigration } from "../db/migrations.js";
 
 const MAX_PG_L1_CACHE_SIZE = 10_000;
 
@@ -240,15 +241,126 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
-
-INSERT INTO schema_migrations (version, description, applied_at)
-VALUES (
-    '3.2.0',
-    'Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets',
-    CURRENT_TIMESTAMP::text
-)
-ON CONFLICT (version) DO NOTHING;
 `;
+
+export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
+    {
+        version: "001_legacy_tenant_backfill",
+        description: "Upgrade legacy single-tenant PostgreSQL circuit_breakers and metric_baselines via copy-and-rename preserving rows",
+        async up(exec) {
+            const cbColsRes = await exec.query<{ column_name: string }>(
+                `SELECT column_name FROM information_schema.columns WHERE table_name = $1`,
+                ["circuit_breakers"]
+            );
+            const cbCols = new Set(cbColsRes.rows.map((r) => r.column_name));
+            if (cbCols.size > 0 && !cbCols.has("tenant_id")) {
+                const sel = (name: string, fallbackSql: string) =>
+                    cbCols.has(name) ? name : `${fallbackSql} AS ${name}`;
+                await exec.query(`
+                    CREATE TABLE circuit_breakers_v2 (
+                        tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
+                        project_id              TEXT NOT NULL DEFAULT 'default-project',
+                        name                    TEXT NOT NULL,
+                        state                   TEXT NOT NULL DEFAULT 'CLOSED' CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
+                        failure_count           INTEGER NOT NULL DEFAULT 0,
+                        success_count           INTEGER NOT NULL DEFAULT 0,
+                        half_open_success_count INTEGER NOT NULL DEFAULT 0,
+                        last_failure_at         TEXT,
+                        last_success_at         TEXT,
+                        opened_at               TEXT,
+                        half_opened_at          TEXT,
+                        last_error              TEXT,
+                        last_response_time_ms   DOUBLE PRECISION,
+                        updated_at              TEXT NOT NULL,
+                        PRIMARY KEY (tenant_id, project_id, name)
+                    )
+                `);
+                await exec.query(`
+                    INSERT INTO circuit_breakers_v2 (
+                        tenant_id, project_id, name, state, failure_count, success_count,
+                        half_open_success_count, last_failure_at, last_success_at, opened_at,
+                        half_opened_at, last_error, last_response_time_ms, updated_at
+                    )
+                    SELECT
+                        'default-tenant',
+                        ${cbCols.has("project_id") ? "COALESCE(project_id, 'default-project')" : "'default-project'"},
+                        name,
+                        ${sel("state", "'CLOSED'")},
+                        ${sel("failure_count", "0")},
+                        ${sel("success_count", "0")},
+                        ${sel("half_open_success_count", "0")},
+                        ${sel("last_failure_at", "NULL")},
+                        ${sel("last_success_at", "NULL")},
+                        ${sel("opened_at", "NULL")},
+                        ${sel("half_opened_at", "NULL")},
+                        ${sel("last_error", "NULL")},
+                        ${sel("last_response_time_ms", "NULL")},
+                        ${sel("updated_at", "CURRENT_TIMESTAMP::text")}
+                    FROM circuit_breakers
+                `);
+                await exec.query(`DROP TABLE circuit_breakers`);
+                await exec.query(`ALTER TABLE circuit_breakers_v2 RENAME TO circuit_breakers`);
+            }
+
+            const mbColsRes = await exec.query<{ column_name: string }>(
+                `SELECT column_name FROM information_schema.columns WHERE table_name = $1`,
+                ["metric_baselines"]
+            );
+            const mbCols = new Set(mbColsRes.rows.map((r) => r.column_name));
+            if (mbCols.size > 0 && !mbCols.has("tenant_id")) {
+                const sel = (name: string, fallbackSql: string) =>
+                    mbCols.has(name) ? name : `${fallbackSql} AS ${name}`;
+                await exec.query(`
+                    CREATE TABLE metric_baselines_v2 (
+                        tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
+                        project_id        TEXT NOT NULL DEFAULT 'default-project',
+                        metric_name       TEXT NOT NULL,
+                        ema_mean          DOUBLE PRECISION NOT NULL,
+                        ema_variance      DOUBLE PRECISION NOT NULL,
+                        observation_count INTEGER NOT NULL DEFAULT 0,
+                        status            TEXT NOT NULL DEFAULT 'learning' CHECK (status IN ('learning', 'active', 'degraded')),
+                        winsorized_count  INTEGER NOT NULL DEFAULT 0,
+                        first_observed_at TEXT NOT NULL,
+                        last_observed_at  TEXT NOT NULL,
+                        window_size       INTEGER NOT NULL DEFAULT 20,
+                        updated_at        TEXT NOT NULL,
+                        PRIMARY KEY (tenant_id, project_id, metric_name)
+                    )
+                `);
+                await exec.query(`
+                    INSERT INTO metric_baselines_v2 (
+                        tenant_id, project_id, metric_name, ema_mean, ema_variance,
+                        observation_count, status, winsorized_count, first_observed_at,
+                        last_observed_at, window_size, updated_at
+                    )
+                    SELECT
+                        'default-tenant',
+                        ${mbCols.has("project_id") ? "COALESCE(project_id, 'default-project')" : "'default-project'"},
+                        metric_name,
+                        ${sel("ema_mean", "0")},
+                        ${sel("ema_variance", "0")},
+                        ${sel("observation_count", "0")},
+                        ${sel("status", "'learning'")},
+                        ${sel("winsorized_count", "0")},
+                        ${sel("first_observed_at", "CURRENT_TIMESTAMP::text")},
+                        ${sel("last_observed_at", "CURRENT_TIMESTAMP::text")},
+                        ${sel("window_size", "20")},
+                        ${sel("updated_at", "CURRENT_TIMESTAMP::text")}
+                    FROM metric_baselines
+                `);
+                await exec.query(`DROP TABLE metric_baselines`);
+                await exec.query(`ALTER TABLE metric_baselines_v2 RENAME TO metric_baselines`);
+            }
+        },
+    },
+    {
+        version: "3.2.0",
+        description: "Enterprise control plane PostgreSQL schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
+        async up(exec) {
+            await exec.query(POSTGRES_SCHEMA_SQL);
+        },
+    },
+];
 
 export class PostgresConnectionPool {
     private connected = false;
@@ -294,6 +406,10 @@ export class PostgresConnectionPool {
         }
     }
 
+    async queryDirect<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<{ rows: R[]; rowCount?: number | null }> {
+        return this.pool.query<R>(text, values);
+    }
+
     async query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<{ rows: R[]; rowCount?: number | null }> {
         if (!this.connected) {
             const ok = await this.connect();
@@ -308,14 +424,7 @@ export class PostgresConnectionPool {
         return typeof this.pool.connect === "function";
     }
 
-    async runInTransaction<T>(fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>): Promise<T> {
-        if (!this.connected) {
-            const ok = await this.connect();
-            if (!ok) {
-                throw new Error(this.lastError || "PostgreSQL connection pool is offline");
-            }
-        }
-
+    async runInTransactionDirect<T>(fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>): Promise<T> {
         if (typeof this.pool.connect === "function") {
             const client = await this.pool.connect();
             try {
@@ -334,11 +443,22 @@ export class PostgresConnectionPool {
         return fn(this.pool);
     }
 
+    async runInTransaction<T>(fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>): Promise<T> {
+        if (!this.connected) {
+            const ok = await this.connect();
+            if (!ok) {
+                throw new Error(this.lastError || "PostgreSQL connection pool is offline");
+            }
+        }
+
+        return this.runInTransactionDirect(fn);
+    }
+
     async connect(): Promise<boolean> {
         try {
             await this.pool.query("SELECT 1");
             if (!this.schemaReady) {
-                await this.pool.query(POSTGRES_SCHEMA_SQL);
+                await runPostgresMigrations(this, POSTGRES_MIGRATIONS);
                 this.schemaReady = true;
             }
             this.connected = true;

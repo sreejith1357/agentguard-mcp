@@ -423,11 +423,250 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(parsed.mbRows[0].tenant_id, "default-tenant");
             assert.equal(parsed.mbRows[0].metric_name, "legacy_latency");
             assert.equal(parsed.mbRows[0].ema_mean, 42.5);
-            assert.ok(parsed.versions.includes("001_legacy_tenant_backfill"));
-            assert.ok(parsed.versions.includes("3.2.0"));
+            assert.deepEqual(parsed.versions, [
+                "001_legacy_tenant_backfill",
+                "002_auto_vacuum_incremental",
+                "3.2.0",
+            ]);
+
+            // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
+            const migrationsMod: any = await import("../src/db/migrations.js");
+            assert.equal(typeof migrationsMod.runSqliteMigrations, "function");
+            assert.equal(typeof migrationsMod.runPostgresMigrations, "function");
+
+            // SQLite transactional rollback on failed migration: neither schema change nor schema_migrations row persists
+            const rbDb = new Database(":memory:");
+            rbDb.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)");
+            await assert.rejects(async () => {
+                migrationsMod.runSqliteMigrations(rbDb, [
+                    {
+                        version: "900_should_rollback",
+                        description: "Fails mid-migration",
+                        up(database: any) {
+                            database.exec("CREATE TABLE transient_fail (id INTEGER PRIMARY KEY)");
+                            throw new Error("Simulated SQLite migration abort");
+                        },
+                    },
+                ]);
+            }, /Simulated SQLite migration abort/);
+            const tableAfterAbort = rbDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='transient_fail'").get();
+            assert.equal(tableAfterAbort, undefined);
+            const migAfterAbort = rbDb.prepare("SELECT version FROM schema_migrations WHERE version='900_should_rollback'").get();
+            assert.equal(migAfterAbort, undefined);
+            rbDb.close();
         } finally {
             cleanupDbFiles(legDb);
         }
+    });
+
+    it("AG-006 (PostgreSQL): runs ordered, idempotent, transactional migrations via schema_migrations and preserves legacy rows via copy-and-rename", async () => {
+        const migrationsMod: any = await import("../src/db/migrations.js");
+        assert.equal(typeof migrationsMod.runPostgresMigrations, "function");
+
+        // Simulated persistent PostgreSQL catalog & tables seeded with legacy single-tenant schema
+        const tables = new Map<string, { columns: string[]; rows: any[] }>();
+        tables.set("circuit_breakers", {
+            columns: ["name", "state", "failure_count", "updated_at"],
+            rows: [{ name: "pg_legacy_tool", state: "OPEN", failure_count: 9, updated_at: "2025-01-01T00:00:00Z" }],
+        });
+        tables.set("metric_baselines", {
+            columns: ["metric_name", "ema_mean", "ema_variance", "observation_count", "first_observed_at", "last_observed_at", "window_size", "updated_at"],
+            rows: [{ metric_name: "pg_legacy_metric", ema_mean: 77.5, ema_variance: 2.5, observation_count: 15, first_observed_at: "2025-01-01T00:00:00Z", last_observed_at: "2025-01-02T00:00:00Z", window_size: 20, updated_at: "2025-01-02T00:00:00Z" }],
+        });
+        const appliedMigrations = new Map<string, { version: string; description: string; applied_at: string }>();
+        const ddlLog: string[] = [];
+
+        // Transaction staging snapshots
+        let txTablesSnapshot: Map<string, { columns: string[]; rows: any[] }> | null = null;
+        let txMigrationsSnapshot: Map<string, { version: string; description: string; applied_at: string }> | null = null;
+
+        const runSql = (raw: string, values: any[] = []): { rows: any[]; rowCount: number } => {
+            const sql = raw.trim();
+            ddlLog.push(sql);
+            if (sql === "SELECT 1") return { rows: [{ ok: 1 }], rowCount: 1 };
+            if (sql === "BEGIN") {
+                txTablesSnapshot = new Map([...tables.entries()].map(([k, v]) => [k, { columns: [...v.columns], rows: v.rows.map((r) => ({ ...r })) }]));
+                txMigrationsSnapshot = new Map([...appliedMigrations.entries()].map(([k, v]) => [k, { ...v }]));
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql === "COMMIT") {
+                txTablesSnapshot = null;
+                txMigrationsSnapshot = null;
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql === "ROLLBACK") {
+                if (txTablesSnapshot) {
+                    tables.clear();
+                    for (const [k, v] of txTablesSnapshot.entries()) tables.set(k, v);
+                    txTablesSnapshot = null;
+                }
+                if (txMigrationsSnapshot) {
+                    appliedMigrations.clear();
+                    for (const [k, v] of txMigrationsSnapshot.entries()) appliedMigrations.set(k, v);
+                    txMigrationsSnapshot = null;
+                }
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.startsWith("CREATE TABLE IF NOT EXISTS schema_migrations")) {
+                if (!tables.has("schema_migrations")) {
+                    tables.set("schema_migrations", { columns: ["version", "description", "applied_at"], rows: [] });
+                }
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.includes("SELECT version FROM schema_migrations WHERE version = $1")) {
+                const hit = appliedMigrations.get(String(values[0]));
+                return { rows: hit ? [{ version: hit.version }] : [], rowCount: hit ? 1 : 0 };
+            }
+            if (sql.includes("SELECT version FROM schema_migrations")) {
+                const rows = [...appliedMigrations.values()].map((m) => ({ version: m.version }));
+                return { rows, rowCount: rows.length };
+            }
+            if (sql.includes("INSERT INTO schema_migrations")) {
+                const version = String(values[0]);
+                if (!appliedMigrations.has(version)) {
+                    appliedMigrations.set(version, {
+                        version,
+                        description: String(values[1] ?? ""),
+                        applied_at: String(values[2] ?? new Date().toISOString()),
+                    });
+                }
+                return { rows: [], rowCount: 1 };
+            }
+            if (sql.includes("FROM information_schema.columns") && sql.includes("table_name = $1")) {
+                const tbl = tables.get(String(values[0]));
+                const rows = tbl ? tbl.columns.map((c) => ({ column_name: c })) : [];
+                return { rows, rowCount: rows.length };
+            }
+            if (sql.startsWith("CREATE TABLE circuit_breakers_v2")) {
+                tables.set("circuit_breakers_v2", {
+                    columns: ["tenant_id", "project_id", "name", "state", "failure_count", "success_count", "half_open_success_count", "last_failure_at", "last_success_at", "opened_at", "half_opened_at", "last_error", "last_response_time_ms", "updated_at"],
+                    rows: [],
+                });
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.includes("INSERT INTO circuit_breakers_v2") && sql.includes("FROM circuit_breakers")) {
+                const src = tables.get("circuit_breakers")!;
+                const dst = tables.get("circuit_breakers_v2")!;
+                for (const r of src.rows) {
+                    dst.rows.push({
+                        tenant_id: r.tenant_id ?? "default-tenant",
+                        project_id: r.project_id ?? "default-project",
+                        name: r.name,
+                        state: r.state ?? "CLOSED",
+                        failure_count: r.failure_count ?? 0,
+                        success_count: r.success_count ?? 0,
+                        half_open_success_count: r.half_open_success_count ?? 0,
+                        last_failure_at: r.last_failure_at ?? null,
+                        last_success_at: r.last_success_at ?? null,
+                        opened_at: r.opened_at ?? null,
+                        half_opened_at: r.half_opened_at ?? null,
+                        last_error: r.last_error ?? null,
+                        last_response_time_ms: r.last_response_time_ms ?? null,
+                        updated_at: r.updated_at,
+                    });
+                }
+                return { rows: [], rowCount: src.rows.length };
+            }
+            if (sql === "DROP TABLE circuit_breakers") {
+                tables.delete("circuit_breakers");
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql === "ALTER TABLE circuit_breakers_v2 RENAME TO circuit_breakers") {
+                tables.set("circuit_breakers", tables.get("circuit_breakers_v2")!);
+                tables.delete("circuit_breakers_v2");
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.startsWith("CREATE TABLE metric_baselines_v2")) {
+                tables.set("metric_baselines_v2", {
+                    columns: ["tenant_id", "project_id", "metric_name", "ema_mean", "ema_variance", "observation_count", "status", "winsorized_count", "first_observed_at", "last_observed_at", "window_size", "updated_at"],
+                    rows: [],
+                });
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.includes("INSERT INTO metric_baselines_v2") && sql.includes("FROM metric_baselines")) {
+                const src = tables.get("metric_baselines")!;
+                const dst = tables.get("metric_baselines_v2")!;
+                for (const r of src.rows) {
+                    dst.rows.push({
+                        tenant_id: r.tenant_id ?? "default-tenant",
+                        project_id: r.project_id ?? "default-project",
+                        metric_name: r.metric_name,
+                        ema_mean: r.ema_mean,
+                        ema_variance: r.ema_variance,
+                        observation_count: r.observation_count ?? 0,
+                        status: r.status ?? "learning",
+                        winsorized_count: r.winsorized_count ?? 0,
+                        first_observed_at: r.first_observed_at,
+                        last_observed_at: r.last_observed_at,
+                        window_size: r.window_size ?? 20,
+                        updated_at: r.updated_at,
+                    });
+                }
+                return { rows: [], rowCount: src.rows.length };
+            }
+            if (sql === "DROP TABLE metric_baselines") {
+                tables.delete("metric_baselines");
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql === "ALTER TABLE metric_baselines_v2 RENAME TO metric_baselines") {
+                tables.set("metric_baselines", tables.get("metric_baselines_v2")!);
+                tables.delete("metric_baselines_v2");
+                return { rows: [], rowCount: 0 };
+            }
+            if (sql.includes("SIMULATE_PG_MIGRATION_FAILURE")) {
+                throw new Error("Simulated PG migration failure");
+            }
+            return { rows: [], rowCount: 1 };
+        };
+
+        const mockPg: PgQueryExecutor = {
+            query: async (text, values) => runSql(text, values),
+            connect: async () => ({
+                query: async (text, values) => runSql(text, values),
+                release: () => {},
+            }),
+        };
+
+        // Run 1: migrates legacy schema transactionally and preserves all rows
+        const pool1 = new PostgresConnectionPool("postgres://mock", 5, mockPg);
+        assert.equal(await pool1.connect(), true);
+        const cbAfter = tables.get("circuit_breakers")!;
+        assert.ok(cbAfter.columns.includes("tenant_id"));
+        assert.equal(cbAfter.rows.length, 1);
+        assert.equal(cbAfter.rows[0].name, "pg_legacy_tool");
+        assert.equal(cbAfter.rows[0].tenant_id, "default-tenant");
+        assert.equal(cbAfter.rows[0].failure_count, 9);
+
+        const mbAfter = tables.get("metric_baselines")!;
+        assert.ok(mbAfter.columns.includes("tenant_id"));
+        assert.equal(mbAfter.rows.length, 1);
+        assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
+        assert.equal(mbAfter.rows[0].ema_mean, 77.5);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0"]);
+
+        // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
+        const ddlCountBeforeRun2 = ddlLog.length;
+        const pool2 = new PostgresConnectionPool("postgres://mock", 5, mockPg);
+        assert.equal(await pool2.connect(), true);
+        const run2Queries = ddlLog.slice(ddlCountBeforeRun2);
+        assert.equal(run2Queries.some((q) => q.includes("circuit_breakers_v2")), false);
+        assert.equal(run2Queries.some((q) => q.includes("CREATE TABLE IF NOT EXISTS circuit_breakers")), false);
+
+        // Transactional rollback test on failed PG migration
+        await assert.rejects(async () => {
+            await migrationsMod.runPostgresMigrations(pool2, [
+                {
+                    version: "999_pg_fail",
+                    description: "Fails mid-tx",
+                    async up(exec: any) {
+                        await exec.query("CREATE TABLE circuit_breakers_v2 (name TEXT)");
+                        await exec.query("SIMULATE_PG_MIGRATION_FAILURE");
+                    },
+                },
+            ]);
+        }, /Simulated PG migration failure/);
+        assert.equal(tables.has("circuit_breakers_v2"), false);
+        assert.equal(appliedMigrations.has("999_pg_fail"), false);
     });
 });
 
@@ -468,6 +707,9 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             },
         };
         const poolWrapper = new PostgresConnectionPool("postgres://mock", 5, mockExecutor);
+        assert.equal(await poolWrapper.connect(), true);
+        clientQueries.length = 0;
+        executed.length = 0;
         const repo = new PostgresControlPlaneRepository(poolWrapper);
 
         await assert.rejects(() => repo.deleteTenantCascade("t-victim"), /Simulated PG connection reset/);

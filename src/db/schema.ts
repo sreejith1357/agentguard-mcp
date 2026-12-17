@@ -14,6 +14,7 @@
 import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
+import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
 
 // ---------------------------------------------------------------------------
 // Database path resolution — resolves to AGENTGUARD_DB_PATH, DB_PATH, or <project-root>/agentguard.db
@@ -75,18 +76,6 @@ function ensureColumnsExist(
             }
         }
     } catch { /* ignore if table doesn't exist yet */ }
-}
-
-function applyMigration(version: string, description: string, fn: () => void): void {
-    const existing = db.prepare(`SELECT 1 FROM schema_migrations WHERE version = ?`).get(version);
-    if (existing) return;
-    db.transaction(() => {
-        fn();
-        db.prepare(`
-            INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
-            VALUES (?, ?, ?)
-        `).run(version, description, new Date().toISOString());
-    })();
 }
 
 function migrateLegacyCircuitBreakers(): void {
@@ -191,379 +180,275 @@ function migrateLegacyMetricBaselines(): void {
     `);
 }
 
-export function initializeDatabase(force: boolean = false): void {
-    if (schemaInitialized && !force) return;
-
-    // -----------------------------------------------------------------------
-    // Table: schema_migrations
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version     TEXT PRIMARY KEY,
-            description TEXT NOT NULL,
-            applied_at  TEXT NOT NULL
-        )
-    `);
-
-    // One-time VACUUM migration for existing databases created before auto_vacuum=INCREMENTAL
-    const autoVacuumMigration = db
-        .prepare(`SELECT 1 FROM schema_migrations WHERE version = ?`)
-        .get("002_auto_vacuum_incremental");
-    if (!autoVacuumMigration) {
-        try {
-            if (db.pragma("auto_vacuum", { simple: true }) !== 2) {
-                db.pragma("auto_vacuum = INCREMENTAL");
-                db.exec("VACUUM;");
-            }
-            db.prepare(`
-                INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
-                VALUES (?, ?, ?)
-            `).run(
-                "002_auto_vacuum_incremental",
-                "One-time VACUUM migration to enable auto_vacuum=INCREMENTAL on existing databases",
-                new Date().toISOString()
-            );
-        } catch {
-            /* non-fatal if DB is transiently locked; will retry on next startup */
-        }
-    }
-    // -----------------------------------------------------------------------
-    // Table: session_checkpoints
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS session_checkpoints (
-            checkpoint_id        TEXT PRIMARY KEY,
-            tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
-            project_id           TEXT NOT NULL DEFAULT 'default-project',
-            session_id           TEXT NOT NULL,
-            parent_checkpoint_id TEXT,
-            checkpoint_type      TEXT NOT NULL,
-            tool_name            TEXT,
-            status               TEXT,
-            content              TEXT NOT NULL,
-            metadata_json        TEXT,
-            tags_json            TEXT,
-            payload_json         TEXT,
-            created_at           TEXT NOT NULL,
-            FOREIGN KEY (parent_checkpoint_id) REFERENCES session_checkpoints(checkpoint_id) ON DELETE SET NULL
-        )
-    `);
-
-    ensureColumnsExist("session_checkpoints", [
-        { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
-        { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
-    ]);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_session_time
-            ON session_checkpoints (tenant_id, project_id, session_id, created_at)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_parent
-            ON session_checkpoints (tenant_id, project_id, parent_checkpoint_id)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_type
-            ON session_checkpoints (tenant_id, project_id, session_id, checkpoint_type)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created
-            ON session_checkpoints (created_at)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_parent
-            ON session_checkpoints (parent_checkpoint_id)
-    `);
-
-    // -----------------------------------------------------------------------
-    // Ordered idempotent legacy table upgrades (non-destructive copy-and-swap)
-    // -----------------------------------------------------------------------
-    applyMigration(
-        "001_legacy_tenant_backfill",
-        "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
-        () => {
+const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
+    {
+        version: "001_legacy_tenant_backfill",
+        description: "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
+        transactional: true,
+        up() {
             migrateLegacyCircuitBreakers();
             migrateLegacyMetricBaselines();
-        }
-    );
+        },
+    },
+    {
+        version: "002_auto_vacuum_incremental",
+        description: "One-time VACUUM migration to enable auto_vacuum=INCREMENTAL on existing databases",
+        transactional: false,
+        up(database) {
+            if (database.pragma("auto_vacuum", { simple: true }) !== 2) {
+                database.pragma("auto_vacuum = INCREMENTAL");
+                database.exec("VACUUM;");
+            }
+        },
+    },
+    {
+        version: "3.2.0",
+        description: "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
+        transactional: true,
+        up(database) {
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS session_checkpoints (
+                    checkpoint_id        TEXT PRIMARY KEY,
+                    tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
+                    project_id           TEXT NOT NULL DEFAULT 'default-project',
+                    session_id           TEXT NOT NULL,
+                    parent_checkpoint_id TEXT,
+                    checkpoint_type      TEXT NOT NULL,
+                    tool_name            TEXT,
+                    status               TEXT,
+                    content              TEXT NOT NULL,
+                    metadata_json        TEXT,
+                    tags_json            TEXT,
+                    payload_json         TEXT,
+                    created_at           TEXT NOT NULL,
+                    FOREIGN KEY (parent_checkpoint_id) REFERENCES session_checkpoints(checkpoint_id) ON DELETE SET NULL
+                )
+            `);
 
-    // -----------------------------------------------------------------------
-    // Table: circuit_breakers
-    // -----------------------------------------------------------------------
+            ensureColumnsExist("session_checkpoints", [
+                { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
+                { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
+            ]);
 
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS circuit_breakers (
-            tenant_id             TEXT NOT NULL DEFAULT 'default-tenant',
-            project_id            TEXT NOT NULL DEFAULT 'default-project',
-            name                  TEXT NOT NULL,
-            state                   TEXT NOT NULL DEFAULT 'CLOSED'
-                                    CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
-            failure_count           INTEGER NOT NULL DEFAULT 0,
-            success_count           INTEGER NOT NULL DEFAULT 0,
-            half_open_success_count INTEGER NOT NULL DEFAULT 0,
-            last_failure_at         TEXT,
-            last_success_at         TEXT,
-            opened_at               TEXT,
-            half_opened_at          TEXT,
-            last_error              TEXT,
-            last_response_time_ms   REAL,
-            updated_at              TEXT NOT NULL,
-            PRIMARY KEY (tenant_id, project_id, name)
-        )
-    `);
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_session_time
+                    ON session_checkpoints (tenant_id, project_id, session_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_parent
+                    ON session_checkpoints (tenant_id, project_id, parent_checkpoint_id);
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_type
+                    ON session_checkpoints (tenant_id, project_id, session_id, checkpoint_type);
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created
+                    ON session_checkpoints (created_at);
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_parent
+                    ON session_checkpoints (parent_checkpoint_id);
+            `);
 
-    ensureColumnsExist("circuit_breakers", [
-        { name: "half_open_success_count", type: "INTEGER", defaultVal: "0", notNull: true },
-        { name: "last_error", type: "TEXT" },
-        { name: "last_response_time_ms", type: "REAL" },
-    ]);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS circuit_breakers (
+                    tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
+                    project_id              TEXT NOT NULL DEFAULT 'default-project',
+                    name                    TEXT NOT NULL,
+                    state                   TEXT NOT NULL DEFAULT 'CLOSED'
+                                            CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
+                    failure_count           INTEGER NOT NULL DEFAULT 0,
+                    success_count           INTEGER NOT NULL DEFAULT 0,
+                    half_open_success_count INTEGER NOT NULL DEFAULT 0,
+                    last_failure_at         TEXT,
+                    last_success_at         TEXT,
+                    opened_at               TEXT,
+                    half_opened_at          TEXT,
+                    last_error              TEXT,
+                    last_response_time_ms   REAL,
+                    updated_at              TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, project_id, name)
+                )
+            `);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_circuit_breakers_state
-            ON circuit_breakers (state)
-    `);
+            ensureColumnsExist("circuit_breakers", [
+                { name: "half_open_success_count", type: "INTEGER", defaultVal: "0", notNull: true },
+                { name: "last_error", type: "TEXT" },
+                { name: "last_response_time_ms", type: "REAL" },
+            ]);
 
-    // -----------------------------------------------------------------------
-    // Table: metric_observations
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS metric_observations (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            tenant_id     TEXT NOT NULL DEFAULT 'default-tenant',
-            project_id    TEXT NOT NULL DEFAULT 'default-project',
-            metric_name   TEXT NOT NULL,
-            value         REAL NOT NULL,
-            recorded_at   TEXT NOT NULL
-        )
-    `);
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_circuit_breakers_state
+                    ON circuit_breakers (state)
+            `);
 
-    ensureColumnsExist("metric_observations", [
-        { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
-        { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
-    ]);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS metric_observations (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id     TEXT NOT NULL DEFAULT 'default-tenant',
+                    project_id    TEXT NOT NULL DEFAULT 'default-project',
+                    metric_name   TEXT NOT NULL,
+                    value         REAL NOT NULL,
+                    recorded_at   TEXT NOT NULL
+                )
+            `);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_time
-            ON metric_observations (tenant_id, project_id, metric_name, recorded_at)
-    `);
+            ensureColumnsExist("metric_observations", [
+                { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
+                { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
+            ]);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded
-            ON metric_observations (recorded_at)
-    `);
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_time
+                    ON metric_observations (tenant_id, project_id, metric_name, recorded_at);
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded
+                    ON metric_observations (recorded_at);
+            `);
 
-    // -----------------------------------------------------------------------
-    // Table: metric_baselines
-    // -----------------------------------------------------------------------
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS metric_baselines (
+                    tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
+                    project_id        TEXT NOT NULL DEFAULT 'default-project',
+                    metric_name       TEXT NOT NULL,
+                    ema_mean          REAL NOT NULL,
+                    ema_variance      REAL NOT NULL,
+                    observation_count INTEGER NOT NULL DEFAULT 0,
+                    status            TEXT NOT NULL DEFAULT 'learning'
+                                      CHECK (status IN ('learning', 'active', 'degraded')),
+                    winsorized_count  INTEGER NOT NULL DEFAULT 0,
+                    first_observed_at TEXT NOT NULL,
+                    last_observed_at  TEXT NOT NULL,
+                    window_size       INTEGER NOT NULL DEFAULT 20,
+                    updated_at        TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, project_id, metric_name)
+                )
+            `);
 
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS metric_baselines (
-            tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
-            project_id        TEXT NOT NULL DEFAULT 'default-project',
-            metric_name       TEXT NOT NULL,
-            ema_mean          REAL NOT NULL,
-            ema_variance      REAL NOT NULL,
-            observation_count INTEGER NOT NULL DEFAULT 0,
-            status            TEXT NOT NULL DEFAULT 'learning'
-                              CHECK (status IN ('learning', 'active', 'degraded')),
-            winsorized_count  INTEGER NOT NULL DEFAULT 0,
-            first_observed_at TEXT NOT NULL,
-            last_observed_at  TEXT NOT NULL,
-            window_size       INTEGER NOT NULL DEFAULT 20,
-            updated_at        TEXT NOT NULL,
-            PRIMARY KEY (tenant_id, project_id, metric_name)
-        )
-    `);
+            ensureColumnsExist("metric_baselines", [
+                { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
+                { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
+                { name: "status", type: "TEXT", defaultVal: "learning", notNull: true },
+                { name: "winsorized_count", type: "INTEGER", defaultVal: "0", notNull: true },
+            ]);
 
-    ensureColumnsExist("metric_baselines", [
-        { name: "tenant_id", type: "TEXT", defaultVal: "default-tenant", notNull: true },
-        { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
-        { name: "status", type: "TEXT", defaultVal: "learning", notNull: true },
-        { name: "winsorized_count", type: "INTEGER", defaultVal: "0", notNull: true },
-    ]);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS call_logs (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id        TEXT NOT NULL,
+                    project_id       TEXT NOT NULL,
+                    env              TEXT NOT NULL,
+                    tool_name        TEXT NOT NULL,
+                    success          INTEGER NOT NULL DEFAULT 1,
+                    response_time_ms INTEGER,
+                    error_code       TEXT,
+                    called_at        TEXT NOT NULL,
+                    month_key        TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_logs_tenant ON call_logs(tenant_id, month_key);
+                CREATE INDEX IF NOT EXISTS idx_call_logs_month ON call_logs(month_key);
+                CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name);
+                CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at);
+            `);
 
-    // -----------------------------------------------------------------------
-    // Table: call_logs
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS call_logs (
-            id               INTEGER PRIMARY KEY AUTOINCREMENT,
-            tenant_id        TEXT NOT NULL,
-            project_id       TEXT NOT NULL,
-            env              TEXT NOT NULL,
-            tool_name        TEXT NOT NULL,
-            success          INTEGER NOT NULL DEFAULT 1,
-            response_time_ms INTEGER,
-            error_code       TEXT,
-            called_at        TEXT NOT NULL,
-            month_key        TEXT NOT NULL
-        )
-    `);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS tenants (
+                    tenant_id     TEXT PRIMARY KEY,
+                    name          TEXT NOT NULL,
+                    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
+                    monthly_quota INTEGER NOT NULL DEFAULT 1000,
+                    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+                    created_at    TEXT NOT NULL,
+                    email         TEXT,
+                    notes         TEXT
+                )
+            `);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_call_logs_tenant ON call_logs(tenant_id, month_key)
-    `);
+            ensureColumnsExist("tenants", [
+                { name: "email", type: "TEXT" },
+                { name: "notes", type: "TEXT" },
+            ]);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_call_logs_month ON call_logs(month_key)
-    `);
+            database.prepare(`
+                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', ?)
+            `).run(new Date().toISOString());
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name)
-    `);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    id           TEXT PRIMARY KEY,
+                    tenant_id    TEXT NOT NULL,
+                    key_hash     TEXT NOT NULL UNIQUE,
+                    prefix       TEXT NOT NULL,
+                    name         TEXT NOT NULL,
+                    is_active    INTEGER NOT NULL DEFAULT 1,
+                    expires_at   TEXT,
+                    scopes_json  TEXT,
+                    created_at   TEXT NOT NULL,
+                    last_used_at TEXT,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                )
+            `);
 
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at)
-    `);
+            ensureColumnsExist("api_keys", [
+                { name: "expires_at", type: "TEXT" },
+                { name: "scopes_json", type: "TEXT" },
+            ]);
 
-    // -----------------------------------------------------------------------
-    // Table: tenants
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS tenants (
-            tenant_id     TEXT PRIMARY KEY,
-            name          TEXT NOT NULL,
-            plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
-            monthly_quota INTEGER NOT NULL DEFAULT 1000,
-            status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
-            created_at    TEXT NOT NULL,
-            email         TEXT,
-            notes         TEXT
-        )
-    `);
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+                CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+            `);
 
-    // Live migration: add email/notes columns if upgrading from older schema
-    try { db.exec("ALTER TABLE tenants ADD COLUMN email TEXT"); } catch { /* column already exists */ }
-    try { db.exec("ALTER TABLE tenants ADD COLUMN notes TEXT"); } catch { /* column already exists */ }
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS webhooks (
+                    id          TEXT PRIMARY KEY,
+                    tenant_id   TEXT NOT NULL,
+                    url         TEXT NOT NULL,
+                    secret      TEXT NOT NULL,
+                    events_json TEXT NOT NULL,
+                    is_active   INTEGER NOT NULL DEFAULT 1,
+                    created_at  TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhooks_tenant ON webhooks(tenant_id);
+            `);
 
-    // Seed default-tenant if not existing
-    db.exec(`
-        INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-        VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', '${new Date().toISOString()}')
-    `);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    id            TEXT PRIMARY KEY,
+                    webhook_id    TEXT NOT NULL,
+                    tenant_id     TEXT NOT NULL,
+                    event         TEXT NOT NULL,
+                    status_code   INTEGER,
+                    success       INTEGER NOT NULL DEFAULT 0,
+                    attempt       INTEGER NOT NULL DEFAULT 1,
+                    error_message TEXT,
+                    delivered_at  TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered ON webhook_deliveries(delivered_at);
+            `);
 
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+                    tenant_id    TEXT PRIMARY KEY,
+                    window_start INTEGER NOT NULL,
+                    count        INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window ON rate_limit_buckets(window_start);
+            `);
 
-    // -----------------------------------------------------------------------
-    // Table: api_keys
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS api_keys (
-            id           TEXT PRIMARY KEY,
-            tenant_id    TEXT NOT NULL,
-            key_hash     TEXT NOT NULL UNIQUE,
-            prefix       TEXT NOT NULL,
-            name         TEXT NOT NULL,
-            is_active    INTEGER NOT NULL DEFAULT 1,
-            expires_at   TEXT,
-            scopes_json  TEXT,
-            created_at   TEXT NOT NULL,
-            last_used_at TEXT,
-            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
-        )
-    `);
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS admin_audit_logs (
+                    id          TEXT PRIMARY KEY,
+                    action      TEXT NOT NULL,
+                    tenant_id   TEXT,
+                    details     TEXT,
+                    ip_address  TEXT,
+                    created_at  TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC);
+            `);
+        },
+    },
+];
 
-    ensureColumnsExist("api_keys", [
-        { name: "expires_at", type: "TEXT" },
-        { name: "scopes_json", type: "TEXT" },
-    ]);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)
-    `);
-
-    // -----------------------------------------------------------------------
-    // Table: webhooks
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS webhooks (
-            id          TEXT PRIMARY KEY,
-            tenant_id   TEXT NOT NULL,
-            url         TEXT NOT NULL,
-            secret      TEXT NOT NULL,
-            events_json TEXT NOT NULL,
-            is_active   INTEGER NOT NULL DEFAULT 1,
-            created_at  TEXT NOT NULL,
-            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
-        )
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_webhooks_tenant ON webhooks(tenant_id)
-    `);
-
-    // -----------------------------------------------------------------------
-    // Table: webhook_deliveries
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS webhook_deliveries (
-            id            TEXT PRIMARY KEY,
-            webhook_id    TEXT NOT NULL,
-            tenant_id     TEXT NOT NULL,
-            event         TEXT NOT NULL,
-            status_code   INTEGER,
-            success       INTEGER NOT NULL DEFAULT 0,
-            attempt       INTEGER NOT NULL DEFAULT 1,
-            error_message TEXT,
-            delivered_at  TEXT NOT NULL
-        )
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC)
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered ON webhook_deliveries(delivered_at)
-    `);
-
-    // -----------------------------------------------------------------------
-    // Table: rate_limit_buckets
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
-            tenant_id    TEXT PRIMARY KEY,
-            window_start INTEGER NOT NULL,
-            count        INTEGER NOT NULL DEFAULT 0
-        )
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window ON rate_limit_buckets(window_start)
-    `);
-
-    // -----------------------------------------------------------------------
-    // Table: admin_audit_logs
-    // -----------------------------------------------------------------------
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS admin_audit_logs (
-            id          TEXT PRIMARY KEY,
-            action      TEXT NOT NULL,
-            tenant_id   TEXT,
-            details     TEXT,
-            ip_address  TEXT,
-            created_at  TEXT NOT NULL
-        )
-    `);
-
-    db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC)
-    `);
-
-    // Record schema migration version idempotently
-    applyMigration(
-        "3.2.0",
-        "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
-        () => { }
-    );
-
+export function initializeDatabase(force: boolean = false): void {
+    if (schemaInitialized && !force) return;
+    runSqliteMigrations(db, SQLITE_MIGRATIONS);
     schemaInitialized = true;
 }
 
