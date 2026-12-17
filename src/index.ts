@@ -81,6 +81,7 @@ import { parseEnvInt } from "./utils/validation.js";
 export const SERVER_NAME = "AgentGuard MCP";
 export const SERVER_VERSION = "3.2.0";
 const START_TIME = Date.now();
+let isShuttingDown = false;
 
 export const REGISTERED_TOOLS = [
     "health_check",
@@ -1065,10 +1066,49 @@ app.post("/admin/maintenance", async (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// Health endpoint
+// Liveness, Readiness & Health endpoints
 // ---------------------------------------------------------------------------
 
+app.get("/livez", (_req: Request, res: Response) => {
+    res.status(200).json({
+        status: "ok",
+        uptime_seconds: Math.floor((Date.now() - START_TIME) / 1000),
+        timestamp: new Date().toISOString(),
+    });
+});
+
+app.get("/readyz", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
+        healthy: false,
+        backend: RepositoryFactory.getInstance().getBackend(),
+        connection_pooled: false,
+        latency_ms: -1,
+        error: String(err),
+    }));
+    res.status(dbHealth.healthy ? 200 : 503).json({
+        status: dbHealth.healthy ? "ready" : "not_ready",
+        database_health: dbHealth,
+        timestamp: new Date().toISOString(),
+    });
+});
+
 app.get("/health", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            server: SERVER_NAME,
+            version: SERVER_VERSION,
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
 
     const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
@@ -1241,6 +1281,8 @@ function startHttpMode(): void {
     });
 
     function shutdown(signal: string): void {
+        if (isShuttingDown) return;
+        isShuttingDown = true;
         console.log(`\n[AgentGuard] Received ${signal}. Shutting down gracefully…`);
         clearInterval(maintenanceInterval);
         clearInterval(sseReaperInterval);

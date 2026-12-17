@@ -265,8 +265,8 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         assert.ok(executed[1].includes("DELETE FROM session_checkpoints"));
     });
 
-    it("reproduces false-positive SQLite health check after db.close(), missing fail-fast config checks, and SIGTERM drain", async () => {
-        // 1. SQLite getDatabaseHealth() returns healthy: true even when db is closed
+    it("AG-004: verifies SQLite SELECT 1 health check on closed DB, /livez, /readyz, and SIGTERM drain", async () => {
+        // 1. SQLite getDatabaseHealth() detects closed/unreadable DB handle
         const tmpDb = `/tmp/audit06-health-${Date.now()}.db`;
         cleanupDbFiles(tmpDb);
         try {
@@ -283,7 +283,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             `;
             const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: tmpDb });
             assert.equal(res.exitCode, 0, res.stderr);
-            assert.equal(JSON.parse(res.stdout.trim()).healthy, true);
+            assert.equal(JSON.parse(res.stdout.trim()).healthy, false);
         } finally {
             cleanupDbFiles(tmpDb);
         }
@@ -326,6 +326,11 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 stdio: ["ignore", "pipe", "pipe"],
             });
             await new Promise((r) => setTimeout(r, 600));
+
+            const liveRes = await fetch(`http://127.0.0.1:${port}/livez`);
+            assert.equal(liveRes.status, 200);
+            const readyRes = await fetch(`http://127.0.0.1:${port}/readyz`);
+            assert.equal(readyRes.status, 200);
 
             const keepAliveAgent = new http.Agent({ keepAlive: true });
             await new Promise<void>((resolve) => {

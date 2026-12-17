@@ -6,6 +6,7 @@
  * Performs connection pooling, health probes, and automatic reconnect logic.
  */
 
+import db from "../db/schema.js";
 import type {
     ICircuitBreakerRepository,
     IBaselineRepository,
@@ -126,13 +127,25 @@ export class RepositoryFactory {
         }
 
         const start = performance.now();
-        const latency_ms = Number((performance.now() - start).toFixed(2));
-        return {
-            healthy: true,
-            backend: "sqlite",
-            connection_pooled: false,
-            latency_ms,
-        };
+        try {
+            db.prepare("SELECT 1").get();
+            const latency_ms = Number((performance.now() - start).toFixed(2));
+            return {
+                healthy: true,
+                backend: "sqlite",
+                connection_pooled: false,
+                latency_ms,
+            };
+        } catch (err) {
+            const latency_ms = Number((performance.now() - start).toFixed(2));
+            return {
+                healthy: false,
+                backend: "sqlite",
+                connection_pooled: false,
+                latency_ms,
+                error: err instanceof Error ? err.message : String(err),
+            };
+        }
     }
 }
 
