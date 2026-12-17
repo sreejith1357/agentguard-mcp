@@ -48,25 +48,28 @@ function ancestorChain(
     startId: string,
     graph: Graph,
     cyclesFound: Set<string>
-): string[] {
+): { chain: string[]; truncated: boolean } {
     const chain: string[] = [];
     const visited: Set<string> = new Set();
     let current: string | null = startId;
+    let truncated = false;
 
     while (current !== null) {
         if (visited.has(current)) {
             cyclesFound.add(current);
             break;
         }
+        const node = graph.get(current);
+        if (!node) {
+            truncated = true;
+            break;
+        }
         visited.add(current);
         chain.push(current);
-
-        const node = graph.get(current);
-        if (!node) break;
         current = node.checkpoint.parent_checkpoint_id ?? null;
     }
 
-    return chain;
+    return { chain, truncated };
 }
 
 function downstreamBFS(rootId: string, graph: Graph): string[] {
@@ -154,9 +157,8 @@ export function causalChainTools(server: McpServer): void {
                         for (const cp of lineageCheckpoints) {
                             preserved.set(cp.id, cp);
                         }
-                        const recentFill = full.slice(-(MAX_GRAPH_NODES - Math.min(preserved.size, MAX_GRAPH_NODES)));
-                        for (const cp of recentFill) {
-                            if (preserved.size >= MAX_GRAPH_NODES) break;
+                        for (let i = full.length - 1; i >= 0 && preserved.size < MAX_GRAPH_NODES; i--) {
+                            const cp = full[i];
                             if (!preserved.has(cp.id)) {
                                 preserved.set(cp.id, cp);
                             }
@@ -189,34 +191,50 @@ export function causalChainTools(server: McpServer): void {
                 const cyclesFound = new Set<string>();
 
                 const ancestorFrequency = new Map<string, number>();
+                const ancestorMaxDepth = new Map<string, number>();
                 const chainsPerFailure = new Map<string, string[]>();
+                let lineageTruncated = false;
 
                 for (const failId of knownFailIds) {
-                    const chain = ancestorChain(failId, graph, cyclesFound);
+                    const { chain, truncated } = ancestorChain(failId, graph, cyclesFound);
+                    if (truncated) lineageTruncated = true;
                     chainsPerFailure.set(failId, chain);
 
-                    for (const ancestorId of chain) {
+                    for (let depth = 0; depth < chain.length; depth++) {
+                        const ancestorId = chain[depth];
                         ancestorFrequency.set(
                             ancestorId,
                             (ancestorFrequency.get(ancestorId) ?? 0) + 1
+                        );
+                        ancestorMaxDepth.set(
+                            ancestorId,
+                            Math.max(ancestorMaxDepth.get(ancestorId) ?? -1, depth)
                         );
                     }
                 }
 
                 let rootCauseId: string | null = null;
                 let rootCauseFreq = 0;
+                let rootCauseIsPreferred = false;
+                let rootCauseDepth = -1;
 
                 for (const [id, freq] of ancestorFrequency) {
                     const isPreferred =
                         rootIds.has(id) || graph.get(id)?.checkpoint.parent_checkpoint_id === null;
+                    const depth = ancestorMaxDepth.get(id) ?? 0;
 
-                    if (
+                    const beatsCurrent =
                         rootCauseId === null ||
                         freq > rootCauseFreq ||
-                        (freq === rootCauseFreq && isPreferred)
-                    ) {
+                        (freq === rootCauseFreq &&
+                            ((isPreferred && !rootCauseIsPreferred) ||
+                                (isPreferred === rootCauseIsPreferred && depth > rootCauseDepth)));
+
+                    if (beatsCurrent) {
                         rootCauseId = id;
                         rootCauseFreq = freq;
+                        rootCauseIsPreferred = isPreferred;
+                        rootCauseDepth = depth;
                     }
                 }
 
@@ -282,6 +300,12 @@ export function causalChainTools(server: McpServer): void {
                     );
                 }
 
+                if (lineageTruncated) {
+                    summaryParts.push(
+                        `⚠️ Ancestor lineage exceeded traversal window and was truncated at deepest visible ancestor.`
+                    );
+                }
+
                 if (unknownIds.length > 0) {
                     summaryParts.push(
                         `${unknownIds.length} provided checkpoint ID(s) were not found in session and were skipped.`
@@ -335,6 +359,7 @@ export function causalChainTools(server: McpServer): void {
                     analysis_summary: summaryParts.join(" "),
                     dependency_note:
                         "This analysis traces declared parent_checkpoint_id relationships. It identifies structural dependency ancestors, not proven real-world causation.",
+                    ...(lineageTruncated && { lineage_truncated: true }),
                     ...(graphTruncated && { graph_truncated: true, max_graph_nodes: MAX_GRAPH_NODES }),
                     ...(include_graph && graphOutput !== undefined && { graph: graphOutput }),
                     timestamp: new Date().toISOString(),

@@ -549,7 +549,7 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
         });
     });
 
-    it("reproduces silent depth<100 CTE truncation (root inversion) and MAX_GRAPH_NODES=2000 off-by-one cap", async () => {
+    it("AG-022: detects truncated CTE lineage, tie-breaks toward deepest ancestor, and fills MAX_GRAPH_NODES=2000", async () => {
         const repo = getCausalTraceRepository();
         const tools = createToolHarness();
         const tid = `${TENANT_NS}-cte-scale`;
@@ -576,12 +576,12 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                 include_graph: false,
                 include_downstream: false,
             })).data;
-            // Bug proof: terminal error itself is returned as root_cause_candidate when true root is truncated
-            assert.equal(analysis.root_cause_candidate.checkpoint_id, `${TENANT_NS}-c105-104`);
+            // Tie-breaks toward deepest known ancestor (c105-4) and signals lineage_truncated explicitly
+            assert.equal(analysis.lineage_truncated, true);
+            assert.equal(analysis.root_cause_candidate.checkpoint_id, `${TENANT_NS}-c105-4`);
             assert.equal(analysis.root_cause_candidate.is_root_node, false);
 
             // Large graph (> 2000 nodes) with include_graph: true
-            // When failed node is in the tail recentFill slice, dedup yields 1999 nodes instead of 2000
             for (let i = 0; i < 2050; i++) {
                 await repo.append("sess-2050", {
                     id: `${TENANT_NS}-g2050-${i}`,
@@ -599,7 +599,7 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
             })).data;
             assert.equal(largeRes.graph_truncated, true);
             assert.equal(largeRes.max_graph_nodes, 2000);
-            assert.equal(Object.keys(largeRes.graph).length, 1999);
+            assert.equal(Object.keys(largeRes.graph).length, 2000);
         });
     });
 });
