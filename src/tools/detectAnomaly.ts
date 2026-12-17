@@ -246,7 +246,7 @@ export function detectAnomalyTool(server: McpServer): void {
                 baseline: z
                     .union([
                         z.array(safeNumericSchema).min(1).max(1000),
-                        z.array(z.string()).min(1).max(1000),
+                        z.array(z.string().max(16384)).min(1).max(1000),
                     ])
                     .optional()
                     .describe(

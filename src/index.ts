@@ -932,15 +932,15 @@ const UpdateTenantBodySchema = z.object({
 const CreateApiKeyBodySchema = z.object({
     tenant_id: z.string().min(1).max(64),
     name: z.string().min(1).max(128).optional(),
-    expires_in_days: z.number().int().min(1).max(3650).optional(),
-    expires_at: z.string().optional(),
+    expires_in_days: z.number().int().finite().min(1).max(3650).optional(),
+    expires_at: z.string().max(64).optional(),
     scopes: z.array(z.string().min(1).max(64)).max(32).optional(),
 });
 
 const CreateWebhookBodySchema = z.object({
     tenant_id: z.string().min(1).max(64),
     url: z.string().url().max(2048),
-    events: z.array(z.string().min(1)).optional(),
+    events: z.array(z.string().min(1).max(64)).max(16).optional(),
 });
 
 app.get("/admin/usage", async (req: Request, res: Response) => {

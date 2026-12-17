@@ -319,8 +319,8 @@ export async function safeRegexTest(
 
 const CustomRuleSchema = z.object({
     field: z.string().min(1).max(128).describe("The field name to apply this rule to"),
-    min: z.number().optional().describe("Minimum numeric value (inclusive)"),
-    max: z.number().optional().describe("Maximum numeric value (inclusive)"),
+    min: z.number().finite().optional().describe("Minimum numeric value (inclusive)"),
+    max: z.number().finite().optional().describe("Maximum numeric value (inclusive)"),
     pattern: z
         .string()
         .max(256)
@@ -330,9 +330,12 @@ const CustomRuleSchema = z.object({
 
 const SchemaMapSchema = z
     .record(
-        z.string(),
+        z.string().min(1).max(128),
         z.enum(["string", "number", "boolean", "array", "object", "null"])
     )
+    .refine((obj) => Object.keys(obj).length <= 100, {
+        message: "schema supports at most 100 field entries",
+    })
     .describe("Map of field name → expected JS type");
 
 function resolveType(value: unknown): ExpectedFieldType {
@@ -598,7 +601,11 @@ export function validateToolResponseTool(server: McpServer): void {
                 "Returns a structured report so you can gate downstream actions on data trustworthiness.",
             inputSchema: {
                 data: z
-                    .union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
+                    .union([
+                        z.string().max(524_288),
+                        z.record(z.string().max(128), z.unknown()),
+                        z.array(z.unknown()).max(1000),
+                    ])
                     .describe(
                         "The raw tool response to validate. Can be a JSON string, plain text, object, or array."
                     ),
@@ -606,13 +613,16 @@ export function validateToolResponseTool(server: McpServer): void {
                     "Map of field name to expected type. Supports dot notation for nested fields (e.g. 'meta.id')."
                 ),
                 required_fields: z
-                    .array(z.string())
+                    .array(z.string().min(1).max(128))
+                    .max(100)
                     .optional()
                     .default([])
                     .describe("Fields that must be present and non-null in the data"),
                 max_age_seconds: z
                     .number()
+                    .finite()
                     .positive()
+                    .max(315_360_000)
                     .optional()
                     .describe(
                         "If set, checks that data timestamp field is not older than this many seconds"

@@ -48,14 +48,17 @@ export function getSessionHistoryTool(server: McpServer): void {
                     .describe("Filter entries by checkpoint type (e.g. 'reasoning', 'decision', 'tool_call', 'error', 'milestone', 'observation'). Omit for all."),
                 since_timestamp: z
                     .string()
+                    .max(64)
                     .optional()
                     .describe("ISO 8601 datetime string. Only return entries created at or after this time."),
                 until_timestamp: z
                     .string()
+                    .max(64)
                     .optional()
                     .describe("ISO 8601 datetime string. Only return entries created at or before this time."),
                 tags: z
-                    .array(z.string().min(1))
+                    .array(z.string().min(1).max(64))
+                    .max(50)
                     .optional()
                     .describe("Filter by tags. Use tag_match to control AND ('all') vs OR ('any') logic."),
                 tag_match: z

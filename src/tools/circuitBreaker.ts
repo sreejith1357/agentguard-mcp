@@ -69,7 +69,9 @@ export function circuitBreakerTools(server: McpServer): void {
                     ),
                 response_time_ms: z
                     .number()
+                    .finite()
                     .min(0)
+                    .max(86_400_000)
                     .optional()
                     .describe(
                         "How long the call took in milliseconds. Persisted as latest latency telemetry."

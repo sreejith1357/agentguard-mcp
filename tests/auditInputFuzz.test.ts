@@ -312,4 +312,46 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
             }
         });
     });
+
+    it("AG-018: enforces .finite() and .max() bounds on tool Zod schemas", async () => {
+        const { z } = await import("zod");
+        const { validateToolResponseTool } = await import("../src/tools/validateToolResponse.js");
+        const { detectAnomalyTool } = await import("../src/tools/detectAnomaly.js");
+        const { getSessionHistoryTool } = await import("../src/tools/getSessionHistory.js");
+        const { circuitBreakerTools } = await import("../src/tools/circuitBreaker.js");
+
+        const schemas = new Map<string, any>();
+        const mockServer = {
+            registerTool(name: string, def: any) {
+                schemas.set(name, z.object(def.inputSchema));
+            },
+        } as unknown as McpServer;
+
+        validateToolResponseTool(mockServer);
+        detectAnomalyTool(mockServer);
+        getSessionHistoryTool(mockServer);
+        circuitBreakerTools(mockServer);
+
+        const validateSchema = schemas.get("validate_tool_response");
+        assert.equal(validateSchema.safeParse({ data: { a: 1 }, custom_rules: [{ field: "a", min: Infinity }] }).success, false);
+        assert.equal(validateSchema.safeParse({ data: { a: 1 }, max_age_seconds: Infinity }).success, false);
+        assert.equal(validateSchema.safeParse({ data: { a: 1 }, required_fields: Array.from({ length: 120 }, (_, i) => `f${i}`) }).success, false);
+        assert.equal(
+            validateSchema.safeParse({
+                data: { a: 1 },
+                schema: Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`f${i}`, "string"])),
+            }).success,
+            false
+        );
+
+        const anomalySchema = schemas.get("detect_anomaly");
+        assert.equal(anomalySchema.safeParse({ metric_name: "m", value: "ok", baseline: ["x".repeat(20_000)] }).success, false);
+
+        const historySchema = schemas.get("get_session_history");
+        assert.equal(historySchema.safeParse({ session_id: "s1", tags: Array.from({ length: 60 }, (_, i) => `t${i}`) }).success, false);
+        assert.equal(historySchema.safeParse({ session_id: "s1", since_timestamp: "x".repeat(128) }).success, false);
+
+        const circuitSchema = schemas.get("report_tool_result");
+        assert.equal(circuitSchema.safeParse({ tool_name: "t1", success: true, response_time_ms: Infinity }).success, false);
+    });
 });
