@@ -271,4 +271,45 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
             assert.equal(res.matched, true, `Expected safe pattern ${pattern} to match ${input}`);
         }
     });
+
+    it("AG-014: enforces byte, key, and depth limits on log_checkpoint metadata and tool_input", async () => {
+        const { logCheckpointTool } = await import("../src/tools/logCheckpoint.js");
+        const { tenantContextStorage } = await import("../src/utils/auth.js");
+        let registeredFn!: (args: any) => Promise<any>;
+        const mockServer = {
+            registerTool(_name: string, _def: any, fn: (args: any) => Promise<any>) {
+                registeredFn = fn;
+            },
+        } as unknown as McpServer;
+        logCheckpointTool(mockServer);
+
+        const oversized = { blob: "x".repeat(40_000) };
+        const manyKeys = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`k${i}`, i]));
+        let deepObj: any = { v: 1 };
+        for (let i = 0; i < 24; i++) deepObj = { nested: deepObj };
+
+        await tenantContextStorage.run({ tenant_id: "default-tenant", project_id: "default-project", env: "development", rate_limit: 1000 }, async () => {
+            for (const badMeta of [oversized, manyKeys, deepObj]) {
+                const res = await registeredFn({
+                    session_id: `ag014-${Date.now()}`,
+                    checkpoint_type: "tool_call",
+                    content: "check meta limits",
+                    metadata: badMeta,
+                });
+                const parsed = JSON.parse(res.content[0].text);
+                assert.equal(parsed.error, "PAYLOAD_LIMIT_EXCEEDED", `Expected metadata rejection, got ${JSON.stringify(parsed)}`);
+            }
+
+            for (const badInput of [oversized, manyKeys, deepObj]) {
+                const res = await registeredFn({
+                    session_id: `ag014-${Date.now()}`,
+                    checkpoint_type: "tool_call",
+                    content: "check tool_input limits",
+                    tool_input: badInput,
+                });
+                const parsed = JSON.parse(res.content[0].text);
+                assert.equal(parsed.error, "PAYLOAD_LIMIT_EXCEEDED", `Expected tool_input rejection, got ${JSON.stringify(parsed)}`);
+            }
+        });
+    });
 });
