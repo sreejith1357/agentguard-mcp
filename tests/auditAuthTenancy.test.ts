@@ -368,30 +368,52 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(jsonBody?.error, "MISSING_TENANT_CONTEXT");
     });
 
-    it("AG-015: enforces monthly quota atomically under concurrent requests without TOCTOU overrun", async () => {
+    it("AG-015: enforces monthly quota atomically under 50 parallel HTTP ingress requests with two-tenant isolation", async () => {
         const ts = Date.now();
-        const tid = `quota-race-${ts}`;
-        createTenant({ tenant_id: tid, name: "Quota Race Tenant", plan: "free" }); // 1000/month
-        const { key } = createApiKey({ tenant_id: tid, name: "race-key" });
+        const tidA = `quota-race-a-${ts}`;
+        const tidB = `quota-race-b-${ts}`;
+        createTenant({ tenant_id: tidA, name: "Quota Race Tenant A", plan: "free" });
+        createTenant({ tenant_id: tidB, name: "Quota Race Tenant B", plan: "free" });
+        const limit = 10;
+        db.prepare("UPDATE tenants SET monthly_quota = ? WHERE tenant_id = ?").run(limit, tidA);
+        const { key: keyA } = createApiKey({ tenant_id: tidA, name: "race-key-a" });
+        const { key: keyB } = createApiKey({ tenant_id: tidB, name: "race-key-b" });
+
+        // 50 parallel HTTP /mcp ingress requests for Tenant A (quota limit = 10)
+        const parallelReqs = Array.from({ length: 50 }, (_, idx) =>
+            fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${keyA}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: idx + 1,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "quota_probe" } },
+                }),
+            }).then(async (res) => ({ status: res.status, text: await res.text() }))
+        );
+        const responses = await Promise.all(parallelReqs);
+        const okCount = responses.filter((r) => r.status === 200).length;
+        const blocked = responses.filter((r) => r.status === 429);
+
+        assert.ok(okCount <= limit, `Allowed calls (${okCount}) must never exceed quota limit (${limit})`);
+        assert.equal(okCount, limit);
+        assert.equal(blocked.length, 50 - limit);
+        assert.ok(blocked.every((r) => JSON.parse(r.text).reason === "monthly_quota_exceeded"));
 
         const monthKey = new Date().toISOString().slice(0, 7);
-        const nowIso = new Date().toISOString();
-        const insertCall = db.prepare(`
-            INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, called_at, month_key)
-            VALUES (?, 'default-project', 'production', 'detect_anomaly', 1, ?, ?)
-        `);
-        db.transaction(() => {
-            for (let i = 0; i < 999; i++) {
-                insertCall.run(tid, nowIso, monthKey);
-            }
-        })();
+        const bucket = db
+            .prepare("SELECT count FROM rate_limit_buckets WHERE tenant_id = ?")
+            .get(`__quota:${tidA}:${monthKey}`) as { count: number } | undefined;
+        assert.ok((bucket?.count ?? 0) <= limit, `Reserved bucket count ${bucket?.count} exceeded limit ${limit}`);
 
-        // Direct concurrent ingress race: 5 parallel quota checks before any call_logs finish inserting
-        const directChecks = await Promise.all(
-            Array.from({ length: 5 }, () => checkTenantRateLimitAsync(tid, 1))
-        );
-        const directAllowed = directChecks.filter((c) => c.allowed).length;
-        assert.equal(directAllowed, 1, `Expected atomic quota reservation to allow 1 of 5 parallel checks, allowed ${directAllowed}`);
+        // Two-tenant regression: Tenant B remains completely unaffected
+        const bRes = await callToolAs(keyB, "get_circuit_state", { tool_name: "quota_probe" });
+        assert.equal(bRes.state, "CLOSED");
     });
 
     it("AG-013: uses bounded in-memory fallback limiter or fails closed on DB outage", async () => {
