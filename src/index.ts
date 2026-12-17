@@ -483,6 +483,21 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
 app.use(express.json({ limit: "2mb" }));
 
+// Reject array/object query parameters (e.g., ?tenant_id=a&tenant_id=b) with 400
+app.use((req: Request, res: Response, next: NextFunction) => {
+    for (const [k, v] of Object.entries(req.query)) {
+        if (v !== undefined && typeof v !== "string") {
+            res.status(400).json({
+                error: "INVALID_QUERY_PARAMETER",
+                message: `Query parameter '${k}' must be a single string.`,
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
+    }
+    next();
+});
+
 // Global IP rate limiter
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_MAX = parseEnvInt("RATE_LIMIT_MAX", 500, 1);
@@ -872,19 +887,31 @@ const CreateWebhookBodySchema = z.object({
 });
 
 app.get("/admin/usage", async (req: Request, res: Response) => {
-    const tenant_id = (req.query.tenant_id as string) || "all";
-    const month = (req.query.month as string) || new Date().toISOString().slice(0, 7);
+    const tenant_id = typeof req.query.tenant_id === "string" && req.query.tenant_id ? req.query.tenant_id : "all";
+    const month = typeof req.query.month === "string" && req.query.month ? req.query.month : new Date().toISOString().slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+        res.status(400).json({
+            error: "INVALID_QUERY_PARAMETER",
+            message: "Query parameter 'month' must match YYYY-MM.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
 
-    const [stats, tenantList] = await Promise.all([
-        getUsageStatsAsync(tenant_id, month),
-        getAllTenantsStatsAsync(month),
-    ]);
+    try {
+        const [stats, tenantList] = await Promise.all([
+            getUsageStatsAsync(tenant_id, month),
+            getAllTenantsStatsAsync(month),
+        ]);
 
-    res.json({
-        ...stats,
-        tenants: tenantList,
-        timestamp: new Date().toISOString(),
-    });
+        res.json({
+            ...stats,
+            tenants: tenantList,
+            timestamp: new Date().toISOString(),
+        });
+    } catch {
+        res.status(500).json({ error: "USAGE_QUERY_FAILED", timestamp: new Date().toISOString() });
+    }
 });
 
 app.get("/admin/metrics", async (_req: Request, res: Response) => {
@@ -1075,8 +1102,12 @@ app.delete("/admin/webhooks/:id", async (req: Request, res: Response) => {
 app.get("/admin/circuits", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string | undefined;
     const project_id = req.query.project_id as string | undefined;
-    const circuits = await getAllCircuitsAcrossTenantsAsync(tenant_id, project_id);
-    res.json({ circuits, timestamp: new Date().toISOString() });
+    try {
+        const circuits = await getAllCircuitsAcrossTenantsAsync(tenant_id, project_id);
+        res.json({ circuits, timestamp: new Date().toISOString() });
+    } catch {
+        res.status(500).json({ error: "CIRCUITS_QUERY_FAILED", timestamp: new Date().toISOString() });
+    }
 });
 
 app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {

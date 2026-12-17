@@ -494,4 +494,33 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.ok(privBody.storage);
         assert.ok(privBody.v2_systems);
     });
+
+    it("AG-011: rejects array/object query parameters with HTTP 400 across admin and SSE routes", async () => {
+        const arrayEndpoints = [
+            "/admin/circuits?tenant_id=a&tenant_id=b",
+            "/admin/api-keys?tenant_id=a&tenant_id=b",
+            "/admin/webhooks?tenant_id=a&tenant_id=b",
+            "/admin/webhooks/deliveries?tenant_id=a&tenant_id=b",
+            "/admin/usage?tenant_id=a&tenant_id=b",
+            "/admin/audit-logs?action=a&action=b",
+        ];
+        for (const ep of arrayEndpoints) {
+            const res = await fetch(`${baseUrl}${ep}`, {
+                headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+            });
+            assert.equal(res.status, 400, `Expected 400 for array query on ${ep}, got ${res.status}`);
+        }
+
+        const badMonth = await fetch(`${baseUrl}/admin/usage?month=not-a-month`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(badMonth.status, 400);
+
+        const sseArr = await fetch(`${baseUrl}/messages?sessionId=s1&sessionId=s2`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_KEY}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+        assert.equal(sseArr.status, 400);
+    });
 });
