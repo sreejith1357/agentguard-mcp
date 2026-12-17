@@ -214,22 +214,80 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             ),
             "Expected idx_session_checkpoints_created on session_checkpoints"
         );
+        for (const [table, col] of [
+            ["call_logs", "called_at"],
+            ["metric_observations", "recorded_at"],
+            ["webhook_deliveries", "delivered_at"],
+            ["session_checkpoints", "created_at"],
+            ["admin_audit_logs", "created_at"],
+            ["rate_limit_buckets", "window_start"],
+        ]) {
+            const directPlan = eqp(`DELETE FROM ${table} WHERE ${col} < ?`, ["2026-01-01"]);
+            assert.equal(
+                directPlan.some((d) => /\bSCAN\b/.test(d)),
+                false,
+                `Unexpected full SCAN in direct retention query for ${table}: ${directPlan.join(" | ")}`
+            );
+            const batchedPlan = eqp(
+                `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${col} < ? LIMIT ?)`,
+                ["2026-01-01", 5000]
+            );
+            assert.equal(
+                batchedPlan.some((d) => /\bSCAN\b/.test(d)),
+                false,
+                `Unexpected full SCAN in batched retention query for ${table}: ${batchedPlan.join(" | ")}`
+            );
+        }
 
-        // Verify MAX_OBSERVATIONS_PER_METRIC bounds table growth + withSqliteBusyRetry recovers from transient busy lock
+        // Batched deletes (>5000 rows processed cleanly in 5000-row batches)
         const sqliteMod: any = await import("../src/repositories/sqliteRepository.js");
-        assert.equal(typeof sqliteMod.withSqliteBusyRetry, "function", "Expected withSqliteBusyRetry export");
-        let attempts = 0;
-        const val = sqliteMod.withSqliteBusyRetry(() => {
-            attempts++;
-            if (attempts < 2) {
-                const err: any = new Error("database is locked");
-                err.code = "SQLITE_BUSY";
-                throw err;
+        const batchTid = `batch-del-${Date.now()}`;
+        const insertOld = db.prepare(
+            "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        db.transaction(() => {
+            for (let i = 0; i < 5200; i++) {
+                insertOld.run(batchTid, "p1", "prod", "t", "2020-01-01T00:00:00.000Z", "2020-01");
             }
-            return "recovered";
+        })();
+        const ctrlRepo = new sqliteMod.SqliteControlPlaneRepository();
+        const maintRes = ctrlRepo.runMaintenance({
+            sessionCutoff: "2021-01-01T00:00:00.000Z",
+            callLogCutoff: "2021-01-01T00:00:00.000Z",
+            auditCutoff: "2021-01-01T00:00:00.000Z",
+            rateBucketCutoffMs: 0,
         });
-        assert.equal(val, "recovered");
-        assert.equal(attempts, 2);
+        assert.ok(maintRes.deleted_call_logs >= 5200, `Expected >=5200 deleted call_logs, got ${maintRes.deleted_call_logs}`);
+        const remainingOld = (
+            db.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get(batchTid) as { c: number }
+        ).c;
+        assert.equal(remainingOld, 0);
+
+        // Verify MAX_OBSERVATIONS_PER_METRIC bounds table growth + withSqliteBusyRetry recovers with jittered backoff
+        assert.equal(typeof sqliteMod.withSqliteBusyRetry, "function", "Expected withSqliteBusyRetry export");
+        const origRandom = Math.random;
+        let randomInvocations = 0;
+        Math.random = () => {
+            randomInvocations++;
+            return 0.5;
+        };
+        try {
+            let attempts = 0;
+            const val = sqliteMod.withSqliteBusyRetry(() => {
+                attempts++;
+                if (attempts < 3) {
+                    const err: any = new Error("database is locked");
+                    err.code = "SQLITE_BUSY";
+                    throw err;
+                }
+                return "recovered";
+            }, 3, 5);
+            assert.equal(val, "recovered");
+            assert.equal(attempts, 3);
+            assert.ok(randomInvocations >= 2, `Expected jittered SQLITE_BUSY retry to sample Math.random (>=2), got ${randomInvocations}`);
+        } finally {
+            Math.random = origRandom;
+        }
 
         const prevCap = process.env.MAX_OBSERVATIONS_PER_METRIC;
         process.env.MAX_OBSERVATIONS_PER_METRIC = "10";

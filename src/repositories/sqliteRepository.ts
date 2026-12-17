@@ -52,7 +52,9 @@ export function withSqliteBusyRetry<T>(fn: () => T, maxRetries: number = 3, base
             if (code !== "SQLITE_BUSY" || attempt >= maxRetries) {
                 throw err;
             }
-            const delayMs = Math.min(200, baseDelayMs * (attempt + 1));
+            const expDelayMs = baseDelayMs * Math.pow(2, attempt);
+            const jitterMs = Math.floor(Math.random() * Math.max(1, baseDelayMs));
+            const delayMs = Math.min(200, Math.max(1, expDelayMs + jitterMs));
             Atomics.wait(BUSY_WAIT_BUFFER, 0, 0, delayMs);
             attempt++;
         }

@@ -274,6 +274,11 @@ export function initializeDatabase(force: boolean = false): void {
             ON session_checkpoints (created_at)
     `);
 
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_parent
+            ON session_checkpoints (parent_checkpoint_id)
+    `);
+
     // -----------------------------------------------------------------------
     // Ordered idempotent legacy table upgrades (non-destructive copy-and-swap)
     // -----------------------------------------------------------------------
