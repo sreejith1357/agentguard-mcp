@@ -1428,7 +1428,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         await this.pool.query(`DELETE FROM webhook_deliveries WHERE tenant_id = $1`, [tenant_id]);
         await this.pool.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
         await this.pool.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [tenant_id, `__quota:${tenant_id}:%`]);
         const res = await this.pool.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
         return (res.rowCount ?? res.rows.length) > 0;
     }
@@ -1509,6 +1509,45 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         } catch {
             return { allowed: true, countAfter: units };
         }
+    }
+
+    async consumeMonthlyQuotaUnit(
+        tenant_id: string,
+        monthKey: string,
+        units: number,
+        monthlyQuota: number
+    ): Promise<{ allowed: boolean; countAfter: number }> {
+        const bucketKey = `__quota:${tenant_id}:${monthKey}`;
+        const [yearStr, monthStr] = monthKey.split("-");
+        const monthEndMs = Date.UTC(Number(yearStr), Number(monthStr), 1);
+
+        return await this.pool.runInTransaction(async (exec) => {
+            const forUpdate = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<{ window_start: string | number; count: string | number }>(
+                `SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = $1${forUpdate}`,
+                [bucketKey]
+            );
+            const actualRes = await exec.query<{ cnt: string | number }>(
+                `SELECT COUNT(*)::int AS cnt FROM call_logs WHERE tenant_id = $1 AND month_key = $2`,
+                [tenant_id, monthKey]
+            );
+            const existing = existingRes.rows[0];
+            const bucketCount = existing && Number(existing.window_start) === monthEndMs ? Number(existing.count) : 0;
+            const currentUsed = Math.max(bucketCount, Number(actualRes.rows[0]?.cnt ?? 0));
+            const projected = currentUsed + units;
+
+            if (projected > monthlyQuota) {
+                return { allowed: false, countAfter: currentUsed };
+            }
+
+            await exec.query(
+                `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (tenant_id) DO UPDATE SET window_start = EXCLUDED.window_start, count = $4`,
+                [bucketKey, monthEndMs, projected, projected]
+            );
+            return { allowed: true, countAfter: projected };
+        });
     }
 
     async clearRateLimitBuckets(): Promise<void> {

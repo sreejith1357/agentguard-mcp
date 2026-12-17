@@ -283,6 +283,12 @@ export interface IControlPlaneRepository {
         units: number,
         perMinuteLimit: number
     ): Promise<{ allowed: boolean; countAfter: number }> | { allowed: boolean; countAfter: number };
+    consumeMonthlyQuotaUnit?(
+        tenant_id: string,
+        monthKey: string,
+        units: number,
+        monthlyQuota: number
+    ): Promise<{ allowed: boolean; countAfter: number }> | { allowed: boolean; countAfter: number };
     clearRateLimitBuckets(): Promise<void> | void;
 
     // Call Logs & Analytics

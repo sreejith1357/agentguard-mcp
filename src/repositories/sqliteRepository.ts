@@ -879,7 +879,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM webhooks WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM api_keys WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ? OR tenant_id LIKE ?").run(tenant_id, `__quota:${tenant_id}:%`);
             return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);
         });
         const result = deleteTx();
@@ -957,6 +957,48 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         } catch {
             allowed = true;
         }
+        return { allowed, countAfter };
+    }
+
+    consumeMonthlyQuotaUnit(
+        tenant_id: string,
+        monthKey: string,
+        units: number,
+        monthlyQuota: number
+    ): { allowed: boolean; countAfter: number } {
+        const bucketKey = `__quota:${tenant_id}:${monthKey}`;
+        const [yearStr, monthStr] = monthKey.split("-");
+        const monthEndMs = Date.UTC(Number(yearStr), Number(monthStr), 1);
+        let allowed = true;
+        let countAfter = units;
+
+        const tx = db.transaction(() => {
+            const existing = db
+                .prepare("SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = ?")
+                .get(bucketKey) as { window_start: number; count: number } | undefined;
+            const actualRow = db
+                .prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?")
+                .get(tenant_id, monthKey) as { cnt: number };
+
+            const bucketCount = existing && existing.window_start === monthEndMs ? existing.count : 0;
+            const currentUsed = Math.max(bucketCount, actualRow?.cnt ?? 0);
+            const projected = currentUsed + units;
+
+            if (projected > monthlyQuota) {
+                allowed = false;
+                countAfter = currentUsed;
+                return;
+            }
+
+            db.prepare(`
+                INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
+            `).run(bucketKey, monthEndMs, projected, projected);
+            countAfter = projected;
+        });
+        tx();
+
         return { allowed, countAfter };
     }
 

@@ -17,7 +17,7 @@ import { app } from "../src/index.js";
 import * as authMod from "../src/utils/auth.js";
 import { enforceHttpMcpGovernance } from "../src/middleware/requestLogger.js";
 import { createTenant, createApiKey, revokeApiKeyAsync, hashApiKey } from "../src/utils/apiKeyStore.js";
-import { clearRateLimitState } from "../src/utils/rateLimiter.js";
+import { clearRateLimitState, checkTenantRateLimitAsync } from "../src/utils/rateLimiter.js";
 import db from "../src/db/schema.js";
 
 describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
@@ -335,5 +335,31 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(gov.allowed, false);
         assert.equal(statusCode, 401);
         assert.equal(jsonBody?.error, "MISSING_TENANT_CONTEXT");
+    });
+
+    it("AG-015: enforces monthly quota atomically under concurrent requests without TOCTOU overrun", async () => {
+        const ts = Date.now();
+        const tid = `quota-race-${ts}`;
+        createTenant({ tenant_id: tid, name: "Quota Race Tenant", plan: "free" }); // 1000/month
+        const { key } = createApiKey({ tenant_id: tid, name: "race-key" });
+
+        const monthKey = new Date().toISOString().slice(0, 7);
+        const nowIso = new Date().toISOString();
+        const insertCall = db.prepare(`
+            INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, called_at, month_key)
+            VALUES (?, 'default-project', 'production', 'detect_anomaly', 1, ?, ?)
+        `);
+        db.transaction(() => {
+            for (let i = 0; i < 999; i++) {
+                insertCall.run(tid, nowIso, monthKey);
+            }
+        })();
+
+        // Direct concurrent ingress race: 5 parallel quota checks before any call_logs finish inserting
+        const directChecks = await Promise.all(
+            Array.from({ length: 5 }, () => checkTenantRateLimitAsync(tid, 1))
+        );
+        const directAllowed = directChecks.filter((c) => c.allowed).length;
+        assert.equal(directAllowed, 1, `Expected atomic quota reservation to allow 1 of 5 parallel checks, allowed ${directAllowed}`);
     });
 });

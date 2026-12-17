@@ -148,24 +148,45 @@ export function checkTenantRateLimit(tenant_id: string, callCount: number = 1): 
     const perMinuteLimit = getPerMinuteLimit();
 
     const monthlyQuota = resolveTenantQuotaSync(tenant_id);
+    const repo = getControlPlaneRepository();
 
-    const monthlyUsed = getMonthlyCallCount(tenant_id, monthKey);
-    if (monthlyUsed + units > monthlyQuota) {
-        return formatRateLimitResult({
-            allowed: false,
-            reason: "monthly_quota_exceeded",
-            limit: monthlyQuota,
-            remaining: 0,
-            resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
-            monthlyUsed,
-            monthlyQuota,
-        });
+    let monthlyUsed: number;
+    if (repo.consumeMonthlyQuotaUnit) {
+        const quotaRes = repo.consumeMonthlyQuotaUnit(tenant_id, monthKey, units, monthlyQuota);
+        const resolved = quotaRes instanceof Promise ? { allowed: true, countAfter: units } : quotaRes;
+        if (quotaRes instanceof Promise) quotaRes.catch(() => {});
+        monthlyUsed = resolved.countAfter;
+        monthlyCountCache.set(`${tenant_id}:${monthKey}`, { count: monthlyUsed, expiresAt: now + MONTHLY_CACHE_TTL_MS });
+        if (!resolved.allowed) {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "monthly_quota_exceeded",
+                limit: monthlyQuota,
+                remaining: 0,
+                resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                monthlyUsed,
+                monthlyQuota,
+            });
+        }
+    } else {
+        monthlyUsed = getMonthlyCallCount(tenant_id, monthKey);
+        if (monthlyUsed + units > monthlyQuota) {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "monthly_quota_exceeded",
+                limit: monthlyQuota,
+                remaining: 0,
+                resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                monthlyUsed,
+                monthlyQuota,
+            });
+        }
     }
 
     const windowStart = Math.floor(now / WINDOW_DURATION_MS) * WINDOW_DURATION_MS;
     const resetAtMs = windowStart + WINDOW_DURATION_MS;
 
-    const bucketRes = getControlPlaneRepository().consumeRateLimitUnit(tenant_id, windowStart, units, perMinuteLimit);
+    const bucketRes = repo.consumeRateLimitUnit(tenant_id, windowStart, units, perMinuteLimit);
     const { allowed, countAfter } =
         bucketRes instanceof Promise ? { allowed: true, countAfter: units } : bucketRes;
     if (bucketRes instanceof Promise) bucketRes.catch(() => {});
@@ -204,24 +225,43 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
     const perMinuteLimit = getPerMinuteLimit();
 
     const monthlyQuota = await resolveTenantQuotaAsync(tenant_id);
+    const repo = getControlPlaneRepository();
 
-    const monthlyUsed = await getMonthlyCallCountAsync(tenant_id, monthKey);
-    if (monthlyUsed + units > monthlyQuota) {
-        return formatRateLimitResult({
-            allowed: false,
-            reason: "monthly_quota_exceeded",
-            limit: monthlyQuota,
-            remaining: 0,
-            resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
-            monthlyUsed,
-            monthlyQuota,
-        });
+    let monthlyUsed: number;
+    if (repo.consumeMonthlyQuotaUnit) {
+        const quotaCheck = await repo.consumeMonthlyQuotaUnit(tenant_id, monthKey, units, monthlyQuota);
+        monthlyUsed = quotaCheck.countAfter;
+        monthlyCountCache.set(`${tenant_id}:${monthKey}`, { count: monthlyUsed, expiresAt: now + MONTHLY_CACHE_TTL_MS });
+        if (!quotaCheck.allowed) {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "monthly_quota_exceeded",
+                limit: monthlyQuota,
+                remaining: 0,
+                resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                monthlyUsed,
+                monthlyQuota,
+            });
+        }
+    } else {
+        monthlyUsed = await getMonthlyCallCountAsync(tenant_id, monthKey);
+        if (monthlyUsed + units > monthlyQuota) {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "monthly_quota_exceeded",
+                limit: monthlyQuota,
+                remaining: 0,
+                resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                monthlyUsed,
+                monthlyQuota,
+            });
+        }
     }
 
     const windowStart = Math.floor(now / WINDOW_DURATION_MS) * WINDOW_DURATION_MS;
     const resetAtMs = windowStart + WINDOW_DURATION_MS;
 
-    const { allowed, countAfter } = await getControlPlaneRepository().consumeRateLimitUnit(
+    const { allowed, countAfter } = await repo.consumeRateLimitUnit(
         tenant_id,
         windowStart,
         units,
