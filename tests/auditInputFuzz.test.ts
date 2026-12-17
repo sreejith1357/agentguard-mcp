@@ -168,4 +168,29 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
             { numRuns: 200 }
         );
     });
+
+    it("AG-002: rejects ReDoS backtracking bypasses while allowing safe validation patterns", () => {
+        const unsafePatterns = [
+            "(a|a?){2,}b$",
+            "(a|aa){2,}b$",
+            "(?:[a-z]|a?)+b$",
+            "(a|b?){3,}b$",
+            "(a+)+$",
+            "([a-z]*)*$",
+            "((a|b))+",
+        ];
+        for (const p of unsafePatterns) {
+            assert.equal(isSafeRegexPattern(p), false, `Expected ReDoS pattern rejected: ${p}`);
+        }
+
+        const safePatterns = [
+            "^(ok|warn|fail)$",
+            "^[a-zA-Z0-9_-]{1,64}$",
+            "^user_\\d+$",
+            "^https://example\\.com/[a-z0-9/]+$",
+        ];
+        for (const p of safePatterns) {
+            assert.equal(isSafeRegexPattern(p), true, `Expected safe pattern allowed: ${p}`);
+        }
+    });
 });

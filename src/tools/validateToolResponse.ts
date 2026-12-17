@@ -25,19 +25,140 @@ const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_REGEX_INPUT_LEN = 16_384;
 
 /**
- * Heuristic static analyzer to reject catastrophic backtracking (ReDoS) regex patterns
- * such as nested quantifiers `(a+)+`, `(.*)*`, `(a|aa)+`, or backreferences.
+ * Token/stack static analyzer to reject catastrophic backtracking (ReDoS) regex patterns
+ * such as nested quantifiers, repeated alternations `(a|a?){2,}`, stacked quantifiers,
+ * backreferences, or lookarounds without regex-over-regex bypass gaps.
  */
 export function isSafeRegexPattern(pattern: string): boolean {
     if (!pattern || pattern.length > 256) return false;
-    // Reject backreferences (\1..\9) and lookbehinds
-    if (/\\[1-9]|(?<!\\)\(\?<[=!]/.test(pattern)) return false;
-    // Reject nested quantifiers: quantified group containing inner quantifier, e.g. (a+)+, (\w*)*, ([a-z]+){2,}
-    if (/\([^)]*(?:[+*]|\{\d+,?\d*\})[^)]*\)(?:[+*?]|\{\d+,?\d*\})/.test(pattern)) return false;
-    // Reject adjacent / stacked quantifiers like a++, a*+, a**
-    if (/(?:[+*]|\{\d+,?\d*\})\s*[+*]/.test(pattern)) return false;
-    // Reject quantified alternation groups with overlapping branches: (a|b)+ with quantifiers or wildcards inside
-    if (/\([^)]*\|[^)]*\)(?:[+*]|\{\d+,\})/.test(pattern) && /[.*+]/.test(pattern)) return false;
+    try {
+        new RegExp(pattern);
+    } catch {
+        return false;
+    }
+
+    // Reject backreferences (\1..\9, \k<...>) and lookarounds outside character classes cleanly
+    interface GroupFrame {
+        hasInnerQuantifier: boolean;
+        hasAlternation: boolean;
+        hasInnerGroup: boolean;
+    }
+    const root: GroupFrame = { hasInnerQuantifier: false, hasAlternation: false, hasInnerGroup: false };
+    const stack: GroupFrame[] = [root];
+    let inCharClass = false;
+    let justClosedGroup: GroupFrame | null = null;
+    let prevWasQuantifier = false;
+    let allowLazyQ = false;
+
+    for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+
+        if (ch === "\\") {
+            justClosedGroup = null;
+            prevWasQuantifier = false;
+            allowLazyQ = false;
+            if (i + 1 >= pattern.length) return false;
+            const next = pattern[i + 1];
+            if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) {
+                return false;
+            }
+            i++;
+            continue;
+        }
+
+        if (inCharClass) {
+            if (ch === "]") {
+                inCharClass = false;
+            }
+            continue;
+        }
+
+        if (ch === "[") {
+            justClosedGroup = null;
+            prevWasQuantifier = false;
+            allowLazyQ = false;
+            inCharClass = true;
+            continue;
+        }
+
+        // Handle quantifier repetition tokens
+        if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+            let quantMax = 1;
+            let consumedUntil = i;
+            if (ch === "?" && allowLazyQ) {
+                allowLazyQ = false;
+                prevWasQuantifier = true;
+                continue;
+            }
+            if (ch === "{") {
+                const braceMatch = /^\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}/.exec(pattern.slice(i));
+                if (!braceMatch) {
+                    justClosedGroup = null;
+                    prevWasQuantifier = false;
+                    allowLazyQ = false;
+                    continue;
+                }
+                const min = Number(braceMatch[1]);
+                quantMax = braceMatch[2] === undefined ? min : braceMatch[2] === "" ? Infinity : Number(braceMatch[2]);
+                consumedUntil = i + braceMatch[0].length - 1;
+            } else {
+                quantMax = ch === "?" ? 1 : Infinity;
+            }
+
+            if (prevWasQuantifier) return false;
+            stack[stack.length - 1].hasInnerQuantifier = true;
+
+            if (justClosedGroup && quantMax > 1) {
+                if (
+                    justClosedGroup.hasInnerQuantifier ||
+                    justClosedGroup.hasAlternation ||
+                    justClosedGroup.hasInnerGroup
+                ) {
+                    return false;
+                }
+            }
+
+            justClosedGroup = null;
+            prevWasQuantifier = true;
+            allowLazyQ = true;
+            i = consumedUntil;
+            continue;
+        }
+
+        allowLazyQ = false;
+        prevWasQuantifier = false;
+
+        if (ch === "(") {
+            justClosedGroup = null;
+            if (pattern[i + 1] === "?") {
+                const rest = pattern.slice(i + 1, i + 4);
+                if (rest.startsWith("?=") || rest.startsWith("?!") || rest.startsWith("?<=") || rest.startsWith("?<!")) {
+                    return false;
+                }
+            }
+            stack[stack.length - 1].hasInnerGroup = true;
+            stack.push({ hasInnerQuantifier: false, hasAlternation: false, hasInnerGroup: false });
+            continue;
+        }
+
+        if (ch === ")") {
+            if (stack.length <= 1) return false;
+            const popped = stack.pop()!;
+            const parent = stack[stack.length - 1];
+            if (popped.hasInnerQuantifier) parent.hasInnerQuantifier = true;
+            justClosedGroup = popped;
+            continue;
+        }
+
+        if (ch === "|") {
+            justClosedGroup = null;
+            stack[stack.length - 1].hasAlternation = true;
+            continue;
+        }
+
+        justClosedGroup = null;
+    }
+
     return true;
 }
 
