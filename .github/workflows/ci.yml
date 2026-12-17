@@ -85,6 +85,44 @@ jobs:
           PYTHONPATH=sdk/python python -m unittest discover -s sdk/python/tests -v
           python -m build sdk/python
 
+  test-postgres:
+    name: Full Suite (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentguard_ci_password
+          POSTGRES_DB: agentguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript build
+        run: npm run build
+
+      - name: Run full test suite against PostgreSQL backend
+        env:
+          STORAGE_BACKEND: postgres
+          DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
+          AGENTGUARD_DB_PATH: /tmp/agentguard-pg-cov.db
+        run: node --import tsx --test --test-concurrency=1 tests/**/*.test.ts
+
   codeql:
     name: CodeQL SAST
     runs-on: ubuntu-latest
