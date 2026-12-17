@@ -444,12 +444,17 @@ export async function executeSSRFRequest(
     let currentBody = body;
     let currentHeaders: Record<string, string> = { ...headers };
     let redirectCount = 0;
+    const totalStartTime = Date.now();
+    const requestDeadline = totalStartTime + timeoutMs;
 
     const agents = createSSRFSafeAgents({ allowLoopback });
 
     try {
         while (true) {
-            const startTime = Date.now();
+            const remainingMs = requestDeadline - Date.now();
+            if (remainingMs <= 0) {
+                throw new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`);
+            }
             const parsed = new URL(currentUrlStr);
 
             if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
@@ -490,7 +495,7 @@ export async function executeSSRFRequest(
                 method: currentMethod,
                 headers: reqHeaders,
                 agent,
-                timeout: timeoutMs,
+                timeout: remainingMs,
             };
 
             if (isHttps) {
@@ -505,7 +510,37 @@ export async function executeSSRFRequest(
                 body?: string;
                 location?: string;
             }>((resolve, reject) => {
-                const req = client.request(requestOptions, (res) => {
+                let settled = false;
+                let req: http.ClientRequest;
+
+                const deadlineTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    req?.destroy();
+                    reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
+                }, remainingMs);
+
+                const finishResolve = (val: {
+                    status: number;
+                    statusText: string;
+                    headers: Record<string, string>;
+                    body?: string;
+                    location?: string;
+                }) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(deadlineTimer);
+                    resolve(val);
+                };
+
+                const finishReject = (err: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(deadlineTimer);
+                    reject(err);
+                };
+
+                req = client.request(requestOptions, (res) => {
                     const resHeaders: Record<string, string> = {};
                     for (const [k, v] of Object.entries(res.headers)) {
                         if (v) resHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
@@ -515,27 +550,40 @@ export async function executeSSRFRequest(
                     const isRedirect = status >= 300 && status < 400 && Boolean(resHeaders["location"]);
 
                     if (!captureBody || isRedirect) {
-                        resolve({
+                        finishResolve({
                             status,
                             statusText: res.statusMessage || "",
                             headers: resHeaders,
                             location: resHeaders["location"],
                         });
-                        res.resume(); // Discard body
+                        res.destroy();
                         return;
                     }
 
                     const chunks: Buffer[] = [];
                     let totalBytes = 0;
                     res.on("data", (chunk: Buffer) => {
+                        if (settled) return;
                         if (totalBytes < maxBodyBytes) {
                             const remaining = maxBodyBytes - totalBytes;
-                            chunks.push(chunk.subarray(0, remaining));
-                            totalBytes += chunk.length;
+                            const slice = chunk.subarray(0, remaining);
+                            chunks.push(slice);
+                            totalBytes += slice.length;
+                        }
+                        if (totalBytes >= maxBodyBytes) {
+                            finishResolve({
+                                status,
+                                statusText: res.statusMessage || "",
+                                headers: resHeaders,
+                                body: Buffer.concat(chunks).toString("utf8"),
+                                location: resHeaders["location"],
+                            });
+                            res.destroy();
+                            req.destroy();
                         }
                     });
                     res.on("end", () => {
-                        resolve({
+                        finishResolve({
                             status,
                             statusText: res.statusMessage || "",
                             headers: resHeaders,
@@ -543,13 +591,13 @@ export async function executeSSRFRequest(
                             location: resHeaders["location"],
                         });
                     });
-                    res.on("error", (err) => reject(err));
+                    res.on("error", (err) => finishReject(err));
                 });
 
-                req.on("error", (err) => reject(err));
+                req.on("error", (err) => finishReject(err));
                 req.on("timeout", () => {
                     req.destroy();
-                    reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
+                    finishReject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
                 });
 
                 if (currentBody !== undefined) {
@@ -558,7 +606,7 @@ export async function executeSSRFRequest(
                 req.end();
             });
 
-            const elapsed = Date.now() - startTime;
+            const elapsed = Date.now() - totalStartTime;
 
             // 4. Handle Redirects Manually (strip sensitive headers across origins & downgrade 301/302/303 to GET)
             if (response.status >= 300 && response.status < 400 && response.location) {

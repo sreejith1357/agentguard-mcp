@@ -405,4 +405,80 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+
+    it("AG-010: destroys oversized SSRF response streams early and enforces total deadline against trickle servers", async () => {
+        let infiniteChunksSent = 0;
+        let infiniteAbortedEarly = false;
+
+        const srv = http.createServer((req, res) => {
+            if (req.url === "/infinite") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                const timer = setInterval(() => {
+                    if (res.destroyed || req.destroyed) {
+                        clearInterval(timer);
+                        return;
+                    }
+                    infiniteChunksSent++;
+                    if (infiniteChunksSent >= 50) {
+                        clearInterval(timer);
+                        res.end();
+                        return;
+                    }
+                    res.write("B".repeat(256));
+                }, 5);
+                req.on("close", () => {
+                    infiniteAbortedEarly = infiniteChunksSent < 10;
+                    clearInterval(timer);
+                });
+                return;
+            }
+            if (req.url === "/trickle") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                let count = 0;
+                const timer = setInterval(() => {
+                    if (res.destroyed || req.destroyed) {
+                        clearInterval(timer);
+                        return;
+                    }
+                    res.write("x");
+                    count++;
+                    if (count >= 12) {
+                        clearInterval(timer);
+                        res.end();
+                    }
+                }, 30); // Total 360ms (> 120ms timeoutMs), resets idle timer every 30ms
+                req.on("close", () => clearInterval(timer));
+                return;
+            }
+            res.writeHead(200);
+            res.end("ok");
+        });
+
+        await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+        const port = (srv.address() as any).port;
+
+        try {
+            const capped = await executeSSRFRequest(`http://127.0.0.1:${port}/infinite`, {
+                allowLoopback: true,
+                captureBody: true,
+                maxBodyBytes: 128,
+                timeoutMs: 1000,
+            });
+            await new Promise((r) => setTimeout(r, 30));
+            assert.equal(capped.body?.length, 128);
+            assert.equal(infiniteAbortedEarly, true, `Expected early socket abort, sent ${infiniteChunksSent} chunks`);
+
+            await assert.rejects(
+                () =>
+                    executeSSRFRequest(`http://127.0.0.1:${port}/trickle`, {
+                        allowLoopback: true,
+                        captureBody: true,
+                        timeoutMs: 120,
+                    }),
+                /TIMEOUT/
+            );
+        } finally {
+            await new Promise<void>((r) => srv.close(() => r()));
+        }
+    });
 });
