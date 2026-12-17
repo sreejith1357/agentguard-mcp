@@ -403,4 +403,28 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             clearRateLimitState();
         }
     });
+
+    it("AG-033: strips cross-tenant stats from unauthenticated /health and exposes full diagnostics on /admin/health", async () => {
+        const unauthHealth = await fetch(`${baseUrl}/health`);
+        assert.equal(unauthHealth.status, 200);
+        const pubBody: any = await unauthHealth.json();
+        assert.equal(pubBody.status, "ok");
+        assert.equal(pubBody.usage, undefined);
+        assert.equal(pubBody.storage, undefined);
+        assert.equal(pubBody.v2_systems, undefined);
+        assert.equal(pubBody.tools, undefined);
+        assert.equal(pubBody.node_version, undefined);
+
+        const unauthAdminHealth = await fetch(`${baseUrl}/admin/health`);
+        assert.equal(unauthAdminHealth.status, 401);
+
+        const adminHealth = await fetch(`${baseUrl}/admin/health`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(adminHealth.status, 200);
+        const privBody: any = await adminHealth.json();
+        assert.ok(privBody.usage);
+        assert.ok(privBody.storage);
+        assert.ok(privBody.v2_systems);
+    });
 });

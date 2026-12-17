@@ -1065,52 +1065,8 @@ app.post("/admin/maintenance", async (req: Request, res: Response) => {
     }
 });
 
-// ---------------------------------------------------------------------------
-// Liveness, Readiness & Health endpoints
-// ---------------------------------------------------------------------------
-
-app.get("/livez", (_req: Request, res: Response) => {
-    res.status(200).json({
-        status: "ok",
-        uptime_seconds: Math.floor((Date.now() - START_TIME) / 1000),
-        timestamp: new Date().toISOString(),
-    });
-});
-
-app.get("/readyz", async (_req: Request, res: Response) => {
-    if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
-        healthy: false,
-        backend: RepositoryFactory.getInstance().getBackend(),
-        connection_pooled: false,
-        latency_ms: -1,
-        error: String(err),
-    }));
-    res.status(dbHealth.healthy ? 200 : 503).json({
-        status: dbHealth.healthy ? "ready" : "not_ready",
-        database_health: dbHealth,
-        timestamp: new Date().toISOString(),
-    });
-});
-
-app.get("/health", async (_req: Request, res: Response) => {
-    if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            server: SERVER_NAME,
-            version: SERVER_VERSION,
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
+app.get("/admin/health", async (_req: Request, res: Response) => {
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
-
     const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
         healthy: false,
         backend: RepositoryFactory.getInstance().getBackend(),
@@ -1180,6 +1136,70 @@ app.get("/health", async (_req: Request, res: Response) => {
             : isDevLocalhostAllowed()
               ? "dev-localhost"
               : "fail-closed (db-keys-only)",
+        timestamp: new Date().toISOString(),
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Liveness, Readiness & Health endpoints
+// ---------------------------------------------------------------------------
+
+app.get("/livez", (_req: Request, res: Response) => {
+    res.status(200).json({
+        status: "ok",
+        uptime_seconds: Math.floor((Date.now() - START_TIME) / 1000),
+        timestamp: new Date().toISOString(),
+    });
+});
+
+app.get("/readyz", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
+        healthy: false,
+        backend: RepositoryFactory.getInstance().getBackend(),
+        connection_pooled: false,
+        latency_ms: -1,
+        error: String(err),
+    }));
+    res.status(dbHealth.healthy ? 200 : 503).json({
+        status: dbHealth.healthy ? "ready" : "not_ready",
+        database_health: dbHealth,
+        timestamp: new Date().toISOString(),
+    });
+});
+
+app.get("/health", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            server: SERVER_NAME,
+            version: SERVER_VERSION,
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
+
+    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
+        healthy: false,
+        backend: RepositoryFactory.getInstance().getBackend(),
+        connection_pooled: false,
+        latency_ms: -1,
+        error: String(err),
+    }));
+
+    res.status(dbHealth.healthy ? 200 : 503).json({
+        status: dbHealth.healthy ? "ok" : "degraded",
+        server: SERVER_NAME,
+        version: SERVER_VERSION,
+        uptime_seconds: uptimeSeconds,
+        database_health: dbHealth,
         timestamp: new Date().toISOString(),
     });
 });
