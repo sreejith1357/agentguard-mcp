@@ -1308,6 +1308,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         let vacuumExecuted = false;
         try {
             db.exec("PRAGMA incremental_vacuum;");
+            db.pragma("wal_checkpoint(TRUNCATE)");
             vacuumExecuted = true;
         } catch {
             vacuumExecuted = false;

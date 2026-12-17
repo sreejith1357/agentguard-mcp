@@ -61,7 +61,7 @@ function runSubprocessNode(
 }
 
 describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
-    it("verifies WAL, busy_timeout, foreign_keys and reproduces auto_vacuum=NONE bug leaving freed pages unreclaimed", async () => {
+    it("AG-003: enables auto_vacuum=INCREMENTAL, reclaims deleted pages, and checkpoints WAL", async () => {
         const tmpDb = `/tmp/audit06-vacuum-${Date.now()}.db`;
         cleanupDbFiles(tmpDb);
 
@@ -86,10 +86,12 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     localDb.pragma("wal_checkpoint(TRUNCATE)");
                     const peakBytes = fs.statSync(${JSON.stringify(tmpDb)}).size;
                     const maint = await runDatabaseMaintenance();
-                    localDb.pragma("wal_checkpoint(TRUNCATE)");
+                    const walAfterMaintBytes = fs.existsSync(${JSON.stringify(tmpDb)} + "-wal")
+                        ? fs.statSync(${JSON.stringify(tmpDb)} + "-wal").size
+                        : 0;
                     const afterMaintBytes = fs.statSync(${JSON.stringify(tmpDb)}).size;
 
-                    console.log(JSON.stringify({ av, jm, bt, fk, peakBytes, afterMaintBytes, deleted: maint.deleted_call_logs }));
+                    console.log(JSON.stringify({ av, jm, bt, fk, peakBytes, afterMaintBytes, walAfterMaintBytes, deleted: maint.deleted_call_logs }));
                     localDb.close();
                 })();
             `;
@@ -99,10 +101,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(parsed.jm, "wal");
             assert.equal(parsed.bt, 5000);
             assert.equal(parsed.fk, 1);
-            // Bug proof: journal_mode = WAL ran before auto_vacuum = INCREMENTAL, so auto_vacuum stays 0 (NONE)
-            assert.equal(parsed.av, 0);
+            assert.equal(parsed.av, 2, "Expected auto_vacuum=2 (INCREMENTAL)");
             assert.equal(parsed.deleted, 2000);
-            assert.equal(parsed.afterMaintBytes, parsed.peakBytes);
+            assert.ok(parsed.afterMaintBytes < parsed.peakBytes, `Expected page reclamation: ${parsed.afterMaintBytes} < ${parsed.peakBytes}`);
+            assert.equal(parsed.walAfterMaintBytes, 0, "Expected WAL checkpoint truncate in maintenance");
         } finally {
             cleanupDbFiles(tmpDb);
         }

@@ -38,14 +38,20 @@ if (!fs.existsSync(dbDir)) {
 
 const db = new Database(DB_PATH);
 
-// WAL mode for concurrent read performance and crash safety
-db.pragma("journal_mode = WAL");
-
 // Busy timeout of 5000ms for concurrent writer safety
 db.pragma("timeout = 5000");
 
-// Incremental auto-vacuum mode to keep storage bounded without full locks
+// Set auto_vacuum = INCREMENTAL before WAL initialization or table creation
 db.pragma("auto_vacuum = INCREMENTAL");
+if (db.pragma("auto_vacuum", { simple: true }) !== 2) {
+    try {
+        db.pragma("auto_vacuum = INCREMENTAL");
+        db.exec("VACUUM;");
+    } catch { /* non-fatal if locked */ }
+}
+
+// WAL mode for concurrent read performance and crash safety
+db.pragma("journal_mode = WAL");
 
 // Enforce relational integrity on all foreign key constraints
 db.pragma("foreign_keys = ON");
