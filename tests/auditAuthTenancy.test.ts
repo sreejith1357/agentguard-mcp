@@ -14,6 +14,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import crypto from "node:crypto";
 import { app } from "../src/index.js";
+import * as authMod from "../src/utils/auth.js";
+import { enforceHttpMcpGovernance } from "../src/middleware/requestLogger.js";
 import { createTenant, createApiKey, revokeApiKeyAsync, hashApiKey } from "../src/utils/apiKeyStore.js";
 import { clearRateLimitState } from "../src/utils/rateLimiter.js";
 import db from "../src/db/schema.js";
@@ -297,5 +299,41 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(parB.total_found, 2);
         assert.ok(parA.entries.every((e: any) => e.content.startsWith("only-A-")));
         assert.ok(parB.entries.every((e: any) => e.content.startsWith("only-B-")));
+    });
+
+    it("AG-001: fails closed when HTTP tenant context is missing (no default-tenant fallback)", async () => {
+        const setStrict = (authMod as any).setRequireExplicitTenantContext;
+        assert.equal(typeof setStrict, "function", "Expected setRequireExplicitTenantContext helper to exist");
+        setStrict(true);
+        try {
+            assert.throws(
+                () => authMod.getTenantContext(),
+                (err: any) => err?.name === "MissingTenantContextError"
+            );
+        } finally {
+            setStrict(false);
+        }
+
+        let statusCode = 200;
+        let jsonBody: any = null;
+        const mockRes: any = {
+            status(code: number) {
+                statusCode = code;
+                return this;
+            },
+            json(payload: unknown) {
+                jsonBody = payload;
+                return this;
+            },
+            setHeader() {},
+        };
+        const gov = await enforceHttpMcpGovernance(
+            { body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "detect_anomaly" } } } as any,
+            mockRes,
+            undefined
+        );
+        assert.equal(gov.allowed, false);
+        assert.equal(statusCode, 401);
+        assert.equal(jsonBody?.error, "MISSING_TENANT_CONTEXT");
     });
 });

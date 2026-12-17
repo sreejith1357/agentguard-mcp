@@ -53,7 +53,15 @@ export async function enforceHttpMcpGovernance(
     tenantCtx?: TenantIdentity
 ): Promise<{ allowed: boolean; toolCallNames: string[] }> {
     const { toolCallNames } = extractRpcCalls(req.body);
-    const tenantId = tenantCtx?.tenant_id || "default-tenant";
+    if (!tenantCtx?.tenant_id) {
+        res.status(401).json({
+            error: "MISSING_TENANT_CONTEXT",
+            message: "Authenticated tenant context is required for HTTP MCP requests.",
+            timestamp: new Date().toISOString(),
+        });
+        return { allowed: false, toolCallNames };
+    }
+    const tenantId = tenantCtx.tenant_id;
 
     // 1. Enforce per-key tool scopes for every tools/call in single or batch request
     if (tenantCtx?.scopes && tenantCtx.scopes.length > 0 && toolCallNames.length > 0) {

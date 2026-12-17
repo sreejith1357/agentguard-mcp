@@ -171,12 +171,31 @@ export function isDevLocalhostAllowed(req?: Request): boolean {
 /** AsyncLocalStorage container for request-scoped tenant identity propagation */
 export const tenantContextStorage = new AsyncLocalStorage<TenantIdentity>();
 
+export class MissingTenantContextError extends Error {
+    constructor(message = "Missing active HTTP tenant context; refusing fallback to default-tenant.") {
+        super(message);
+        this.name = "MissingTenantContextError";
+    }
+}
+
+let requireExplicitTenantContext = false;
+
+/** Enables fail-closed behavior for getTenantContext() in HTTP server mode. */
+export function setRequireExplicitTenantContext(enabled: boolean): void {
+    requireExplicitTenantContext = enabled;
+}
+
 /**
  * Returns the active TenantIdentity for the current async execution context.
  */
 export function getTenantContext(): TenantIdentity {
     const active = tenantContextStorage.getStore();
     if (active) return active;
+
+    const isStdio = process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio";
+    if (requireExplicitTenantContext && !isStdio) {
+        throw new MissingTenantContextError();
+    }
 
     const stdioScopesRaw = process.env.AGENTGUARD_STDIO_SCOPES?.trim();
     const stdioScopes = stdioScopesRaw

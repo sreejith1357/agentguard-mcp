@@ -42,6 +42,7 @@ import {
     isDevLocalhostAllowed,
     isDevModeWithoutKeys,
     safeCredentialEqual,
+    setRequireExplicitTenantContext,
     setServerListenHost,
     tenantContextStorage,
     verifyAdminKey,
@@ -531,12 +532,15 @@ app.get("/mcp", (_req: Request, res: Response) => {
 });
 
 app.post("/mcp", async (req: Request, res: Response) => {
-    const baseCtx: TenantIdentity = (req as any).tenantIdentity ?? {
-        tenant_id: "default-tenant",
-        project_id: "default-project",
-        env: process.env.AGENTGUARD_API_KEY ? "production" : "development",
-        rate_limit: 10000,
-    };
+    const baseCtx: TenantIdentity | undefined = (req as any).tenantIdentity;
+    if (!baseCtx?.tenant_id) {
+        res.status(401).json({
+            error: "MISSING_TENANT_CONTEXT",
+            message: "Authenticated tenant context is required for HTTP MCP requests.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
 
     const gov = await enforceHttpMcpGovernance(req, res, baseCtx);
     if (!gov.allowed) return;
@@ -1168,6 +1172,7 @@ async function startStdioMode(): Promise<void> {
 
 function startHttpMode(): void {
     assertDistinctAuthKeys();
+    setRequireExplicitTenantContext(true);
     initializeDatabase();
     const activeBackend = RepositoryFactory.getInstance().getBackend();
     console.log(`[AgentGuard] Storage schema verified (active backend: ${activeBackend.toUpperCase()})`);
