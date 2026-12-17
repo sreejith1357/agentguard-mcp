@@ -45,8 +45,8 @@ function consumeFallbackLimit(params: {
     perMinuteLimit: number;
     monthlyQuota: number;
 }): RateLimitCheckResult {
-    const failMode = (process.env.RATE_LIMIT_FAIL_MODE || "fallback").trim().toLowerCase();
-    if (failMode === "closed") {
+    const failMode = (process.env.RATE_LIMIT_FAIL_MODE || "closed").trim().toLowerCase();
+    if (failMode !== "fallback") {
         return formatRateLimitResult({
             allowed: false,
             reason: "per_minute_rate_exceeded",

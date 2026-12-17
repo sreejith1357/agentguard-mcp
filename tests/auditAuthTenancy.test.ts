@@ -416,7 +416,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(bRes.state, "CLOSED");
     });
 
-    it("AG-013: uses bounded in-memory fallback limiter or fails closed on DB outage", async () => {
+    it("AG-013: defaults RATE_LIMIT_FAIL_MODE to closed on DB outage and isolates two tenants in fallback mode", async () => {
         const factory = RepositoryFactory.getInstance();
         const prevBackend = factory.getBackend();
         const prevRpm = process.env.TENANT_RPM_LIMIT;
@@ -434,17 +434,33 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             process.env.TENANT_RPM_LIMIT = "2";
             delete process.env.RATE_LIMIT_FAIL_MODE;
 
-            const r1 = await checkTenantRateLimitAsync("outage-tenant", 1);
-            const r2 = await checkTenantRateLimitAsync("outage-tenant", 1);
-            const r3 = await checkTenantRateLimitAsync("outage-tenant", 1);
-            assert.equal(r1.allowed, true);
-            assert.equal(r2.allowed, true);
-            assert.equal(r3.allowed, false);
-            assert.equal(r3.reason, "per_minute_rate_exceeded");
+            // Default fail mode is "closed" — rejects both tenants during DB outage
+            const defA = await checkTenantRateLimitAsync("outage-default-a", 1);
+            const defB = await checkTenantRateLimitAsync("outage-default-b", 1);
+            assert.equal(defA.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to default to closed");
+            assert.equal(defB.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to fail closed for Tenant B too");
 
             process.env.RATE_LIMIT_FAIL_MODE = "closed";
-            const closedRes = await checkTenantRateLimitAsync("closed-tenant", 1);
+            const closedRes = await checkTenantRateLimitAsync("outage-closed-a", 1);
             assert.equal(closedRes.allowed, false);
+
+            // Fallback mode uses bounded per-tenant memory buckets with strict two-tenant isolation
+            process.env.RATE_LIMIT_FAIL_MODE = "fallback";
+            const a1 = await checkTenantRateLimitAsync("outage-fallback-a", 1);
+            const a2 = await checkTenantRateLimitAsync("outage-fallback-a", 1);
+            const a3 = await checkTenantRateLimitAsync("outage-fallback-a", 1);
+            assert.equal(a1.allowed, true);
+            assert.equal(a2.allowed, true);
+            assert.equal(a3.allowed, false);
+            assert.equal(a3.reason, "per_minute_rate_exceeded");
+
+            // Two-tenant regression: Tenant A exhaustion must not impact Tenant B
+            const b1 = await checkTenantRateLimitAsync("outage-fallback-b", 1);
+            const b2 = await checkTenantRateLimitAsync("outage-fallback-b", 1);
+            const b3 = await checkTenantRateLimitAsync("outage-fallback-b", 1);
+            assert.equal(b1.allowed, true);
+            assert.equal(b2.allowed, true);
+            assert.equal(b3.allowed, false);
         } finally {
             factory.setBackend(prevBackend);
             if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
