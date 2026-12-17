@@ -70,9 +70,24 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id     TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
+    monthly_quota INTEGER NOT NULL DEFAULT 1000,
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    created_at    TEXT NOT NULL,
+    email         TEXT,
+    notes         TEXT
+);
+
+INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', '${new Date().toISOString()}')
+ON CONFLICT (tenant_id) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS session_checkpoints (
     checkpoint_id        TEXT PRIMARY KEY,
-    tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
+    tenant_id            TEXT NOT NULL DEFAULT 'default-tenant' REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id           TEXT NOT NULL DEFAULT 'default-project',
     session_id           TEXT NOT NULL,
     parent_checkpoint_id TEXT REFERENCES session_checkpoints(checkpoint_id) ON DELETE SET NULL,
@@ -96,7 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_created
     ON session_checkpoints (created_at);
 
 CREATE TABLE IF NOT EXISTS circuit_breakers (
-    tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
+    tenant_id               TEXT NOT NULL DEFAULT 'default-tenant' REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id              TEXT NOT NULL DEFAULT 'default-project',
     name                    TEXT NOT NULL,
     state                   TEXT NOT NULL DEFAULT 'CLOSED' CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
@@ -118,7 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_circuits_state
 
 CREATE TABLE IF NOT EXISTS metric_observations (
     id            BIGSERIAL PRIMARY KEY,
-    tenant_id     TEXT NOT NULL DEFAULT 'default-tenant',
+    tenant_id     TEXT NOT NULL DEFAULT 'default-tenant' REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id    TEXT NOT NULL DEFAULT 'default-project',
     metric_name   TEXT NOT NULL,
     value         DOUBLE PRECISION NOT NULL,
@@ -132,7 +147,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_recorded
     ON metric_observations (recorded_at);
 
 CREATE TABLE IF NOT EXISTS metric_baselines (
-    tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
+    tenant_id         TEXT NOT NULL DEFAULT 'default-tenant' REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id        TEXT NOT NULL DEFAULT 'default-project',
     metric_name       TEXT NOT NULL,
     ema_mean          DOUBLE PRECISION NOT NULL,
@@ -146,21 +161,6 @@ CREATE TABLE IF NOT EXISTS metric_baselines (
     updated_at        TEXT NOT NULL,
     PRIMARY KEY (tenant_id, project_id, metric_name)
 );
-
-CREATE TABLE IF NOT EXISTS tenants (
-    tenant_id     TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
-    monthly_quota INTEGER NOT NULL DEFAULT 1000,
-    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
-    created_at    TEXT NOT NULL,
-    email         TEXT,
-    notes         TEXT
-);
-
-INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', '${new Date().toISOString()}')
-ON CONFLICT (tenant_id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id           TEXT PRIMARY KEY,
@@ -193,7 +193,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_webhooks_tenant ON webhooks(tenant_id);
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id            TEXT PRIMARY KEY,
     webhook_id    TEXT NOT NULL,
-    tenant_id     TEXT NOT NULL,
+    tenant_id     TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     event         TEXT NOT NULL,
     status_code   INTEGER,
     success       BOOLEAN NOT NULL DEFAULT FALSE,
@@ -207,7 +207,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_webhook_deliveries_delivered ON webhook_delive
 
 CREATE TABLE IF NOT EXISTS call_logs (
     id               BIGSERIAL PRIMARY KEY,
-    tenant_id        TEXT NOT NULL,
+    tenant_id        TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id       TEXT NOT NULL,
     env              TEXT NOT NULL,
     tool_name        TEXT NOT NULL,
@@ -358,6 +358,53 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         description: "Enterprise control plane PostgreSQL schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
         async up(exec) {
             await exec.query(POSTGRES_SCHEMA_SQL);
+        },
+    },
+    {
+        version: "3.2.1_tenant_foreign_keys",
+        description: "Ensure tenant_id ON DELETE CASCADE foreign keys exist across all tenant-owned PostgreSQL tables",
+        async up(exec) {
+            const targetTables = [
+                "session_checkpoints",
+                "circuit_breakers",
+                "metric_observations",
+                "metric_baselines",
+                "call_logs",
+                "webhook_deliveries",
+            ];
+            for (const tbl of targetTables) {
+                const fkRes = await exec.query<{ constraint_name: string }>(
+                    `SELECT constraint_name FROM information_schema.table_constraints
+                     WHERE table_name = $1 AND constraint_type = 'FOREIGN KEY'`,
+                    [tbl]
+                );
+                if (fkRes.rows.some((r) => r.constraint_name?.includes("tenant"))) {
+                    continue;
+                }
+                const colRes = await exec.query<{ column_name: string }>(
+                    `SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND column_name = 'tenant_id'`,
+                    [tbl]
+                );
+                if (colRes.rows.length === 0) continue;
+                await exec.query(
+                    `INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                     SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', CURRENT_TIMESTAMP::text
+                     FROM ${tbl}
+                     WHERE tenant_id IS NOT NULL
+                     ON CONFLICT (tenant_id) DO NOTHING`
+                );
+                const constraintName = `fk_${tbl}_tenant`;
+                const hasNamed = fkRes.rows.some((r) => r.constraint_name === constraintName);
+                if (!hasNamed) {
+                    await exec.query(
+                        `DO $$ BEGIN
+                            IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = '${constraintName}') THEN
+                                ALTER TABLE ${tbl} ADD CONSTRAINT ${constraintName} FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE;
+                            END IF;
+                        END $$;`
+                    );
+                }
+            }
         },
     },
 ];

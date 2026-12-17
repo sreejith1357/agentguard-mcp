@@ -527,6 +527,9 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
     it("AG-012: clamps ?limit= and direct store limits to [1, 1000] across deliveries and audit logs", async () => {
         const ts = Date.now();
         const tid = `ag012-${ts}`;
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+        ).run(tid, tid, new Date().toISOString());
         const repo = RepositoryFactory.getInstance().getControlPlaneRepository();
         const { listWebhookDeliveriesAsync } = await import("../src/utils/webhookDispatcher.js");
         for (let i = 0; i < 4; i++) {
@@ -561,6 +564,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             assert.ok(directAudit.length <= 1);
         } finally {
             db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tid);
+            db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tid);
         }
     });
 

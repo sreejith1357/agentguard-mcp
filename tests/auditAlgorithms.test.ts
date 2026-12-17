@@ -77,6 +77,9 @@ function finchEwmaReference(values: number[], windowSize: number): { mean: numbe
 }
 
 function withTenant<T>(tenantId: string, projectId: string, fn: () => Promise<T>): Promise<T> {
+    db.prepare(
+        "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+    ).run(tenantId, tenantId, new Date().toISOString());
     return tenantContextStorage.run(
         {
             tenant_id: tenantId,
@@ -97,6 +100,7 @@ after(() => {
     db.prepare("DELETE FROM metric_baselines WHERE tenant_id LIKE ?").run(`${TENANT_NS}%`);
     db.prepare("DELETE FROM circuit_breakers WHERE tenant_id LIKE ?").run(`${TENANT_NS}%`);
     db.prepare("DELETE FROM session_checkpoints WHERE tenant_id LIKE ?").run(`${TENANT_NS}%`);
+    db.prepare("DELETE FROM tenants WHERE tenant_id LIKE ?").run(`${TENANT_NS}%`);
 });
 
 describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {

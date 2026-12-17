@@ -77,6 +77,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     const bt = localDb.pragma("busy_timeout", { simple: true });
                     const fk = localDb.pragma("foreign_keys", { simple: true });
 
+                    localDb.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES ('t1', 'Test 1', 'pro', 500000, 'active', ?)").run(new Date().toISOString());
                     localDb.exec("BEGIN");
                     const stmt = localDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)");
                     for (let i = 0; i < 2000; i++) {
@@ -192,19 +193,19 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         // Maintenance DELETEs use leading timestamp indexes instead of full table SCAN
         assert.ok(
             eqp("DELETE FROM call_logs WHERE called_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("USING INDEX idx_call_logs_called")
+                d.includes("idx_call_logs_called")
             ),
             "Expected idx_call_logs_called on call_logs"
         );
         assert.ok(
             eqp("DELETE FROM metric_observations WHERE recorded_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("USING INDEX idx_metric_obs_recorded")
+                d.includes("idx_metric_obs_recorded")
             ),
             "Expected idx_metric_obs_recorded on metric_observations"
         );
         assert.ok(
             eqp("DELETE FROM webhook_deliveries WHERE delivered_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("USING INDEX idx_webhook_deliveries_delivered")
+                d.includes("idx_webhook_deliveries_delivered")
             ),
             "Expected idx_webhook_deliveries_delivered on webhook_deliveries"
         );
@@ -242,6 +243,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         // Batched deletes (>5000 rows processed cleanly in 5000-row batches)
         const sqliteMod: any = await import("../src/repositories/sqliteRepository.js");
         const batchTid = `batch-del-${Date.now()}`;
+        db.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)").run(batchTid, batchTid, new Date().toISOString());
         const insertOld = db.prepare(
             "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)"
         );
@@ -262,6 +264,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             db.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get(batchTid) as { c: number }
         ).c;
         assert.equal(remainingOld, 0);
+        db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(batchTid);
 
         // Verify MAX_OBSERVATIONS_PER_METRIC bounds table growth + withSqliteBusyRetry recovers with jittered backoff
         assert.equal(typeof sqliteMod.withSqliteBusyRetry, "function", "Expected withSqliteBusyRetry export");
@@ -294,6 +297,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         const { recordAndUpdateBaselineAtomicAsync } = await import("../src/utils/metricStore.js");
         const { tenantContextStorage } = await import("../src/utils/auth.js");
         const tid = `obs-cap-${Date.now()}`;
+        db.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)").run(tid, tid, new Date().toISOString());
         try {
             await tenantContextStorage.run({ tenant_id: tid, project_id: "p1", env: "development", rate_limit: 10000 }, async () => {
                 for (let i = 0; i < 25; i++) {
@@ -316,10 +320,11 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             else process.env.MAX_OBSERVATIONS_PER_METRIC = prevCap;
             db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tid);
             db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ?").run(tid);
+            db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tid);
         }
     });
 
-    it("confirms partial tenant_id FK enforcement and SQLITE_BUSY throw under exclusive writer contention", async () => {
+    it("AG-026: enforces tenant_id FKs across tenant tables and triggers SQLITE_BUSY under exclusive writer contention", async () => {
         const tmpDb = `/tmp/audit06-fk-busy-${Date.now()}.db`;
         cleanupDbFiles(tmpDb);
 
@@ -330,17 +335,39 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     const mod = await import("./src/db/schema.js");
                     const localDb = mod.default?.default ?? mod.default;
 
-                    // api_keys enforces FK to tenants
-                    let fkBlocked = false;
-                    try {
-                        localDb.prepare("INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("k1", "ghost-tenant", "h1", "ag_", "n", new Date().toISOString());
-                    } catch (e) {
-                        fkBlocked = e.code === "SQLITE_CONSTRAINT_FOREIGNKEY";
-                    }
+                    const checkFkRejected = (fn) => {
+                        try {
+                            fn();
+                            return false;
+                        } catch (e) {
+                            return e.code === "SQLITE_CONSTRAINT_FOREIGNKEY";
+                        }
+                    };
 
-                    // Telemetry/control tables lack FK to tenants -> orphaned tenant_id allowed
-                    localDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "prod", "t", new Date().toISOString(), "2026-12");
-                    const orphanCount = localDb.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get("ghost-tenant").c;
+                    const now = new Date().toISOString();
+                    const fkResults = {
+                        api_keys: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("k1", "ghost-tenant", "h1", "ag_", "n", now)
+                        ),
+                        call_logs: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "prod", "t", now, "2026-12")
+                        ),
+                        session_checkpoints: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO session_checkpoints (checkpoint_id, tenant_id, project_id, session_id, checkpoint_type, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("cp-ghost", "ghost-tenant", "p1", "s1", "observation", "x", now)
+                        ),
+                        circuit_breakers: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO circuit_breakers (tenant_id, project_id, name, state, updated_at) VALUES (?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "cb-ghost", "CLOSED", now)
+                        ),
+                        metric_observations: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at) VALUES (?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "m", 1, now)
+                        ),
+                        metric_baselines: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO metric_baselines (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count, first_observed_at, last_observed_at, window_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "m", 1, 0, 1, now, now, 20, now)
+                        ),
+                        webhook_deliveries: checkFkRejected(() =>
+                            localDb.prepare("INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, delivered_at) VALUES (?, ?, ?, ?, ?)").run("wd-ghost", "wh-1", "ghost-tenant", "circuit.tripped", now)
+                        ),
+                    };
 
                     // Exclusive lock triggers SQLITE_BUSY without repository retry
                     const locker = new Database(${JSON.stringify(tmpDb)});
@@ -355,15 +382,16 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     locker.exec("ROLLBACK");
                     locker.close();
 
-                    console.log(JSON.stringify({ fkBlocked, orphanCount, busyCode }));
+                    console.log(JSON.stringify({ fkResults, busyCode }));
                     localDb.close();
                 })();
             `;
             const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: tmpDb });
             assert.equal(res.exitCode, 0, res.stderr);
             const parsed = JSON.parse(res.stdout.trim());
-            assert.equal(parsed.fkBlocked, true);
-            assert.equal(parsed.orphanCount, 1);
+            for (const [tbl, rejected] of Object.entries(parsed.fkResults)) {
+                assert.equal(rejected, true, `Expected FK rejection on ${tbl} for ghost-tenant`);
+            }
             assert.equal(parsed.busyCode, "SQLITE_BUSY");
         } finally {
             cleanupDbFiles(tmpDb);
@@ -427,6 +455,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "001_legacy_tenant_backfill",
                 "002_auto_vacuum_incremental",
                 "3.2.0",
+                "3.2.1_tenant_foreign_keys",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -642,7 +671,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;

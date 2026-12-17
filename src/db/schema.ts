@@ -207,6 +207,29 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         transactional: true,
         up(database) {
             database.exec(`
+                CREATE TABLE IF NOT EXISTS tenants (
+                    tenant_id     TEXT PRIMARY KEY,
+                    name          TEXT NOT NULL,
+                    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
+                    monthly_quota INTEGER NOT NULL DEFAULT 1000,
+                    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+                    created_at    TEXT NOT NULL,
+                    email         TEXT,
+                    notes         TEXT
+                )
+            `);
+
+            ensureColumnsExist("tenants", [
+                { name: "email", type: "TEXT" },
+                { name: "notes", type: "TEXT" },
+            ]);
+
+            database.prepare(`
+                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', ?)
+            `).run(new Date().toISOString());
+
+            database.exec(`
                 CREATE TABLE IF NOT EXISTS session_checkpoints (
                     checkpoint_id        TEXT PRIMARY KEY,
                     tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
@@ -221,6 +244,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     tags_json            TEXT,
                     payload_json         TEXT,
                     created_at           TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE,
                     FOREIGN KEY (parent_checkpoint_id) REFERENCES session_checkpoints(checkpoint_id) ON DELETE SET NULL
                 )
             `);
@@ -260,7 +284,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     last_error              TEXT,
                     last_response_time_ms   REAL,
                     updated_at              TEXT NOT NULL,
-                    PRIMARY KEY (tenant_id, project_id, name)
+                    PRIMARY KEY (tenant_id, project_id, name),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 )
             `);
 
@@ -282,7 +307,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     project_id    TEXT NOT NULL DEFAULT 'default-project',
                     metric_name   TEXT NOT NULL,
                     value         REAL NOT NULL,
-                    recorded_at   TEXT NOT NULL
+                    recorded_at   TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 )
             `);
 
@@ -313,7 +339,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     last_observed_at  TEXT NOT NULL,
                     window_size       INTEGER NOT NULL DEFAULT 20,
                     updated_at        TEXT NOT NULL,
-                    PRIMARY KEY (tenant_id, project_id, metric_name)
+                    PRIMARY KEY (tenant_id, project_id, metric_name),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 )
             `);
 
@@ -335,36 +362,14 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     response_time_ms INTEGER,
                     error_code       TEXT,
                     called_at        TEXT NOT NULL,
-                    month_key        TEXT NOT NULL
+                    month_key        TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_call_logs_tenant ON call_logs(tenant_id, month_key);
                 CREATE INDEX IF NOT EXISTS idx_call_logs_month ON call_logs(month_key);
                 CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name);
                 CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at);
             `);
-
-            database.exec(`
-                CREATE TABLE IF NOT EXISTS tenants (
-                    tenant_id     TEXT PRIMARY KEY,
-                    name          TEXT NOT NULL,
-                    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
-                    monthly_quota INTEGER NOT NULL DEFAULT 1000,
-                    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
-                    created_at    TEXT NOT NULL,
-                    email         TEXT,
-                    notes         TEXT
-                )
-            `);
-
-            ensureColumnsExist("tenants", [
-                { name: "email", type: "TEXT" },
-                { name: "notes", type: "TEXT" },
-            ]);
-
-            database.prepare(`
-                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-                VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', ?)
-            `).run(new Date().toISOString());
 
             database.exec(`
                 CREATE TABLE IF NOT EXISTS api_keys (
@@ -416,7 +421,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     success       INTEGER NOT NULL DEFAULT 0,
                     attempt       INTEGER NOT NULL DEFAULT 1,
                     error_message TEXT,
-                    delivered_at  TEXT NOT NULL
+                    delivered_at  TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered ON webhook_deliveries(delivered_at);
@@ -442,6 +448,189 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC);
             `);
+        },
+    },
+    {
+        version: "3.2.1_tenant_foreign_keys",
+        description: "Ensure tenant_id foreign keys on all tenant-owned tables via non-destructive copy-and-rename",
+        transactional: false,
+        up(database) {
+            const hasTenantFk = (table: string): boolean => {
+                const fks = database.prepare(`PRAGMA foreign_key_list(${table})`).all() as { table: string; from: string }[];
+                return fks.some((fk) => fk.table === "tenants" && fk.from === "tenant_id");
+            };
+
+            const tableSpecs: Array<{ name: string; createV2: string; indexes: string }> = [
+                {
+                    name: "session_checkpoints",
+                    createV2: `
+                        CREATE TABLE session_checkpoints_v2 (
+                            checkpoint_id        TEXT PRIMARY KEY,
+                            tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
+                            project_id           TEXT NOT NULL DEFAULT 'default-project',
+                            session_id           TEXT NOT NULL,
+                            parent_checkpoint_id TEXT,
+                            checkpoint_type      TEXT NOT NULL,
+                            tool_name            TEXT,
+                            status               TEXT,
+                            content              TEXT NOT NULL,
+                            metadata_json        TEXT,
+                            tags_json            TEXT,
+                            payload_json         TEXT,
+                            created_at           TEXT NOT NULL,
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                            FOREIGN KEY (parent_checkpoint_id) REFERENCES session_checkpoints(checkpoint_id) ON DELETE SET NULL
+                        );
+                    `,
+                    indexes: `
+                        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_session_time ON session_checkpoints (tenant_id, project_id, session_id, created_at);
+                        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_parent ON session_checkpoints (tenant_id, project_id, parent_checkpoint_id);
+                        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_type ON session_checkpoints (tenant_id, project_id, session_id, checkpoint_type);
+                        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created ON session_checkpoints (created_at);
+                        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_parent ON session_checkpoints (parent_checkpoint_id);
+                    `,
+                },
+                {
+                    name: "circuit_breakers",
+                    createV2: `
+                        CREATE TABLE circuit_breakers_v2 (
+                            tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
+                            project_id              TEXT NOT NULL DEFAULT 'default-project',
+                            name                    TEXT NOT NULL,
+                            state                   TEXT NOT NULL DEFAULT 'CLOSED' CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
+                            failure_count           INTEGER NOT NULL DEFAULT 0,
+                            success_count           INTEGER NOT NULL DEFAULT 0,
+                            half_open_success_count INTEGER NOT NULL DEFAULT 0,
+                            last_failure_at         TEXT,
+                            last_success_at         TEXT,
+                            opened_at               TEXT,
+                            half_opened_at          TEXT,
+                            last_error              TEXT,
+                            last_response_time_ms   REAL,
+                            updated_at              TEXT NOT NULL,
+                            PRIMARY KEY (tenant_id, project_id, name),
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                        );
+                    `,
+                    indexes: `CREATE INDEX IF NOT EXISTS idx_circuit_breakers_state ON circuit_breakers (state);`,
+                },
+                {
+                    name: "metric_observations",
+                    createV2: `
+                        CREATE TABLE metric_observations_v2 (
+                            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                            tenant_id     TEXT NOT NULL DEFAULT 'default-tenant',
+                            project_id    TEXT NOT NULL DEFAULT 'default-project',
+                            metric_name   TEXT NOT NULL,
+                            value         REAL NOT NULL,
+                            recorded_at   TEXT NOT NULL,
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                        );
+                    `,
+                    indexes: `
+                        CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_time ON metric_observations (tenant_id, project_id, metric_name, recorded_at);
+                        CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded ON metric_observations (recorded_at);
+                    `,
+                },
+                {
+                    name: "metric_baselines",
+                    createV2: `
+                        CREATE TABLE metric_baselines_v2 (
+                            tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
+                            project_id        TEXT NOT NULL DEFAULT 'default-project',
+                            metric_name       TEXT NOT NULL,
+                            ema_mean          REAL NOT NULL,
+                            ema_variance      REAL NOT NULL,
+                            observation_count INTEGER NOT NULL DEFAULT 0,
+                            status            TEXT NOT NULL DEFAULT 'learning' CHECK (status IN ('learning', 'active', 'degraded')),
+                            winsorized_count  INTEGER NOT NULL DEFAULT 0,
+                            first_observed_at TEXT NOT NULL,
+                            last_observed_at  TEXT NOT NULL,
+                            window_size       INTEGER NOT NULL DEFAULT 20,
+                            updated_at        TEXT NOT NULL,
+                            PRIMARY KEY (tenant_id, project_id, metric_name),
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                        );
+                    `,
+                    indexes: "",
+                },
+                {
+                    name: "call_logs",
+                    createV2: `
+                        CREATE TABLE call_logs_v2 (
+                            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                            tenant_id        TEXT NOT NULL,
+                            project_id       TEXT NOT NULL,
+                            env              TEXT NOT NULL,
+                            tool_name        TEXT NOT NULL,
+                            success          INTEGER NOT NULL DEFAULT 1,
+                            response_time_ms INTEGER,
+                            error_code       TEXT,
+                            called_at        TEXT NOT NULL,
+                            month_key        TEXT NOT NULL,
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                        );
+                    `,
+                    indexes: `
+                        CREATE INDEX IF NOT EXISTS idx_call_logs_tenant ON call_logs(tenant_id, month_key);
+                        CREATE INDEX IF NOT EXISTS idx_call_logs_month ON call_logs(month_key);
+                        CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name);
+                        CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at);
+                    `,
+                },
+                {
+                    name: "webhook_deliveries",
+                    createV2: `
+                        CREATE TABLE webhook_deliveries_v2 (
+                            id            TEXT PRIMARY KEY,
+                            webhook_id    TEXT NOT NULL,
+                            tenant_id     TEXT NOT NULL,
+                            event         TEXT NOT NULL,
+                            status_code   INTEGER,
+                            success       INTEGER NOT NULL DEFAULT 0,
+                            attempt       INTEGER NOT NULL DEFAULT 1,
+                            error_message TEXT,
+                            delivered_at  TEXT NOT NULL,
+                            FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                        );
+                    `,
+                    indexes: `
+                        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered ON webhook_deliveries(delivered_at);
+                    `,
+                },
+            ];
+
+            const pending = tableSpecs.filter((s) => !hasTenantFk(s.name));
+            if (pending.length === 0) return;
+
+            const seedOrphanTenant = database.prepare(`
+                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                VALUES (?, ?, 'free', 1000, 'active', ?)
+            `);
+
+            database.pragma("foreign_keys = OFF");
+            try {
+                database.transaction(() => {
+                    const now = new Date().toISOString();
+                    for (const spec of pending) {
+                        const orphans = database
+                            .prepare(`SELECT DISTINCT tenant_id FROM ${spec.name}`)
+                            .all() as { tenant_id: string }[];
+                        for (const o of orphans) {
+                            if (o.tenant_id) seedOrphanTenant.run(o.tenant_id, o.tenant_id, now);
+                        }
+                        database.exec(`DROP TABLE IF EXISTS ${spec.name}_v2`);
+                        database.exec(spec.createV2);
+                        database.exec(`INSERT INTO ${spec.name}_v2 SELECT * FROM ${spec.name}`);
+                        database.exec(`DROP TABLE ${spec.name}`);
+                        database.exec(`ALTER TABLE ${spec.name}_v2 RENAME TO ${spec.name}`);
+                        if (spec.indexes) database.exec(spec.indexes);
+                    }
+                })();
+            } finally {
+                database.pragma("foreign_keys = ON");
+            }
         },
     },
 ];
