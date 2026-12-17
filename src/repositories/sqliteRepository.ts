@@ -713,14 +713,14 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
                 SELECT c.checkpoint_id, c.parent_checkpoint_id, l.depth + 1
                 FROM session_checkpoints c
                 JOIN lineage l ON c.checkpoint_id = l.parent_checkpoint_id
-                WHERE l.parent_checkpoint_id IS NOT NULL AND l.depth < 100 AND c.tenant_id = ? AND c.project_id = ?
+                WHERE l.parent_checkpoint_id IS NOT NULL AND l.depth < 100 AND c.tenant_id = ? AND c.project_id = ? AND c.session_id = ?
             )
             SELECT DISTINCT c.* FROM session_checkpoints c
             JOIN lineage l ON c.checkpoint_id = l.checkpoint_id
             ORDER BY c.created_at ASC
         `;
 
-        const rows = db.prepare(query).all(...failedCheckpointIds, tid, pid, sessionId, tid, pid) as CheckpointRow[];
+        const rows = db.prepare(query).all(...failedCheckpointIds, tid, pid, sessionId, tid, pid, sessionId) as CheckpointRow[];
         return rows.map(mapRowToEntry);
     }
 

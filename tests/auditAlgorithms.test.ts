@@ -473,7 +473,7 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
 });
 
 describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
-    it("isolates tenants via CTE predicate, reproduces cross-session parent leak, and handles cycles safely", async () => {
+    it("AG-021: isolates tenants and sessions via CTE predicate, and handles cycles safely", async () => {
         const repo = getCausalTraceRepository();
         const tools = createToolHarness();
         const tidA = `${TENANT_NS}-cte-A`;
@@ -501,9 +501,10 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                 created_at: "2026-01-01T00:00:02Z",
             });
 
-            // Cross-session leak within same tenant+project (CTE omits AND c.session_id = ?)
+            // Cross-session leak within same tenant+project must be blocked by CTE c.session_id predicate
             const crossSessionLineage = await repo.getLineageForFailures("sess-B", [`${TENANT_NS}-cp-same-tenant-leaf`]);
-            assert.equal(crossSessionLineage.some((r: any) => r.session_id === "sess-A"), true);
+            assert.equal(crossSessionLineage.some((r: any) => r.session_id === "sess-A"), false);
+            assert.equal(crossSessionLineage.length, 1);
 
             // Cycle termination (2-node cycle created via UPDATE)
             await repo.append("sess-cyc", {

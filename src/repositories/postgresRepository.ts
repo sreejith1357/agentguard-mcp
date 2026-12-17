@@ -1218,7 +1218,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
                 SELECT c.checkpoint_id, c.parent_checkpoint_id, l.depth + 1
                 FROM session_checkpoints c
                 JOIN lineage l ON c.checkpoint_id = l.parent_checkpoint_id
-                WHERE l.parent_checkpoint_id IS NOT NULL AND l.depth < 100 AND c.tenant_id = $1 AND c.project_id = $2
+                WHERE l.parent_checkpoint_id IS NOT NULL AND l.depth < 100 AND c.tenant_id = $1 AND c.project_id = $2 AND c.session_id = $3
             )
             SELECT DISTINCT c.* FROM session_checkpoints c
             JOIN lineage l ON c.checkpoint_id = l.checkpoint_id
