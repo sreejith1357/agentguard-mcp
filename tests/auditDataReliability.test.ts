@@ -947,4 +947,74 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         assert.equal(adminGuide.includes("403 Forbidden"), false, "Admin guide should state suspended keys return 401 Unauthorized");
         assert.equal(adminGuide.includes("< 10ms"), false, "Admin guide should not state unbenchmarked <10ms DB claim");
     });
+
+    it("AG-024: requires atomic transactional methods on baseline and circuit repositories with no non-atomic fallback", async () => {
+        const { RepositoryFactory } = await import("../src/repositories/factory.js");
+        const { recordAndUpdateBaselineAtomicAsync } = await import("../src/utils/metricStore.js");
+        const {
+            recordCircuitResultAtomicAsync,
+            tryTransitionOpenToHalfOpenAsync,
+            tryRecoverStaleHalfOpenAsync,
+        } = await import("../src/utils/circuitStore.js");
+        const { tenantContextStorage } = await import("../src/utils/auth.js");
+
+        const ifaceSource = fs.readFileSync("src/repositories/interfaces.ts", "utf8");
+        assert.equal(/recordResultAtomic\?\s*\(/.test(ifaceSource), false, "ICircuitBreakerRepository.recordResultAtomic must be required");
+        assert.equal(/tryTransitionOpenToHalfOpen\?\s*\(/.test(ifaceSource), false, "tryTransitionOpenToHalfOpen must be required");
+        assert.equal(/tryRecoverStaleHalfOpen\?\s*\(/.test(ifaceSource), false, "tryRecoverStaleHalfOpen must be required");
+        assert.equal(/recordAndUpdateBaselineAtomic\?\s*\(/.test(ifaceSource), false, "IBaselineRepository.recordAndUpdateBaselineAtomic must be required");
+
+        const factory = RepositoryFactory.getInstance() as any;
+        const origCb = factory.cbRepo;
+        const origBase = factory.baselineRepo;
+        try {
+            factory.cbRepo = {
+                async get() { return undefined; },
+                async upsert() {},
+                async getAll() { return []; },
+                async delete() {},
+            };
+            factory.baselineRepo = {
+                async get() { return undefined; },
+                async upsert() {},
+                async recordObservation() {},
+                async reset() {},
+                async getRecentObservations() { return []; },
+                async getObservationCount() { return 0; },
+                async getStats() { return { total_metrics_tracked: 0, confident_baselines: 0 }; },
+            };
+
+            await tenantContextStorage.run(
+                { tenant_id: "default-tenant", project_id: "default-project", env: "development", rate_limit: 1000 },
+                async () => {
+                    await assert.rejects(
+                        () => recordAndUpdateBaselineAtomicAsync({
+                            metricName: "ag024",
+                            value: 1,
+                            defaultWindowSize: 20,
+                            outlierSigmaFactor: 4,
+                            minActiveSamples: 50,
+                            staleDays: 14,
+                        }),
+                        /atomic/i
+                    );
+                    await assert.rejects(
+                        () => recordCircuitResultAtomicAsync({
+                            name: "ag024",
+                            success: true,
+                            failureThreshold: 3,
+                            cooldownSeconds: 30,
+                            successThreshold: 2,
+                        }),
+                        /atomic/i
+                    );
+                    await assert.rejects(() => tryTransitionOpenToHalfOpenAsync("ag024", 30), /atomic/i);
+                    await assert.rejects(() => tryRecoverStaleHalfOpenAsync("ag024", 30), /atomic/i);
+                }
+            );
+        } finally {
+            factory.cbRepo = origCb;
+            factory.baselineRepo = origBase;
+        }
+    });
 });

@@ -67,14 +67,14 @@ export interface AtomicCircuitTransitionResult {
 export interface ICircuitBreakerRepository {
     get(name: string, tenantId?: string, projectId?: string): Promise<CircuitRow | undefined> | CircuitRow | undefined;
     upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): Promise<void> | void;
-    recordResultAtomic?(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> | AtomicCircuitRecordResult;
-    tryTransitionOpenToHalfOpen?(
+    recordResultAtomic(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> | AtomicCircuitRecordResult;
+    tryTransitionOpenToHalfOpen(
         name: string,
         cooldownSeconds: number,
         tenantId?: string,
         projectId?: string
     ): Promise<AtomicCircuitTransitionResult> | AtomicCircuitTransitionResult;
-    tryRecoverStaleHalfOpen?(
+    tryRecoverStaleHalfOpen(
         name: string,
         halfOpenTimeoutSeconds: number,
         tenantId?: string,
@@ -111,7 +111,7 @@ export interface IBaselineRepository {
     get(metricName: string, tenantId?: string, projectId?: string): Promise<BaselineRow | undefined> | BaselineRow | undefined;
     upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): Promise<void> | void;
     recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): Promise<void> | void;
-    recordAndUpdateBaselineAtomic?(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> | AtomicBaselineUpdateResult;
+    recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> | AtomicBaselineUpdateResult;
     reset(metricName: string, hardDelete?: boolean, tenantId?: string, projectId?: string): Promise<void> | void;
     getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): Promise<ObservationRow[]> | ObservationRow[];
     getObservationCount(metricName: string, tenantId?: string, projectId?: string): Promise<number> | number;

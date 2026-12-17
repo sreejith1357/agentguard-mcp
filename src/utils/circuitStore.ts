@@ -2,7 +2,6 @@
 import type { CircuitRow, CircuitState } from "../types/index.js";
 import type { AtomicCircuitRecordParams, AtomicCircuitRecordResult, AtomicCircuitTransitionResult } from "../repositories/interfaces.js";
 import { getCircuitBreakerRepository } from "../repositories/factory.js";
-import { getTenantContext } from "./auth.js";
 
 /**
  * Pure state-transition helper shared across SQLite, PostgreSQL, and fallback paths.
@@ -106,23 +105,12 @@ export function computeNextCircuitRow(
 
 export async function recordCircuitResultAtomicAsync(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> {
     const repo = getCircuitBreakerRepository();
-    if (repo.recordResultAtomic) {
-        return await repo.recordResultAtomic(params);
+    if (typeof repo.recordResultAtomic !== "function") {
+        throw new Error(
+            "Circuit breaker repository must implement atomic transactional method recordResultAtomic()."
+        );
     }
-    const existing = await repo.get(params.name, params.tenantId, params.projectId);
-    const ctx = getTenantContext();
-    const result = computeNextCircuitRow(existing, {
-        tenant_id: params.tenantId ?? existing?.tenant_id ?? ctx.tenant_id,
-        project_id: params.projectId ?? existing?.project_id ?? ctx.project_id,
-        name: params.name,
-        success: params.success,
-        error_message: params.error_message,
-        response_time_ms: params.response_time_ms,
-        failureThreshold: params.failureThreshold,
-        successThreshold: params.successThreshold,
-    });
-    await repo.upsert(params.name, result.row, params.tenantId, params.projectId);
-    return result;
+    return await repo.recordResultAtomic(params);
 }
 
 export async function tryTransitionOpenToHalfOpenAsync(
@@ -132,20 +120,12 @@ export async function tryTransitionOpenToHalfOpenAsync(
     projectId?: string
 ): Promise<AtomicCircuitTransitionResult> {
     const repo = getCircuitBreakerRepository();
-    if (repo.tryTransitionOpenToHalfOpen) {
-        return await repo.tryTransitionOpenToHalfOpen(name, cooldownSeconds, tenantId, projectId);
+    if (typeof repo.tryTransitionOpenToHalfOpen !== "function") {
+        throw new Error(
+            "Circuit breaker repository must implement atomic transactional method tryTransitionOpenToHalfOpen()."
+        );
     }
-    const circuit = await repo.get(name, tenantId, projectId);
-    if (!circuit || circuit.state !== "OPEN" || !circuit.opened_at) {
-        return { transitioned: false, row: circuit };
-    }
-    const elapsed = (Date.now() - new Date(circuit.opened_at).getTime()) / 1000;
-    if (elapsed < cooldownSeconds) {
-        return { transitioned: false, row: circuit };
-    }
-    const now = new Date().toISOString();
-    await repo.upsert(name, { state: "HALF_OPEN", half_opened_at: now, half_open_success_count: 0 }, tenantId, projectId);
-    return { transitioned: true, row: await repo.get(name, tenantId, projectId) };
+    return await repo.tryTransitionOpenToHalfOpen(name, cooldownSeconds, tenantId, projectId);
 }
 
 export async function tryRecoverStaleHalfOpenAsync(
@@ -155,20 +135,12 @@ export async function tryRecoverStaleHalfOpenAsync(
     projectId?: string
 ): Promise<AtomicCircuitTransitionResult> {
     const repo = getCircuitBreakerRepository();
-    if (repo.tryRecoverStaleHalfOpen) {
-        return await repo.tryRecoverStaleHalfOpen(name, halfOpenTimeoutSeconds, tenantId, projectId);
+    if (typeof repo.tryRecoverStaleHalfOpen !== "function") {
+        throw new Error(
+            "Circuit breaker repository must implement atomic transactional method tryRecoverStaleHalfOpen()."
+        );
     }
-    const circuit = await repo.get(name, tenantId, projectId);
-    if (!circuit || circuit.state !== "HALF_OPEN" || !circuit.half_opened_at) {
-        return { transitioned: false, row: circuit };
-    }
-    const elapsed = (Date.now() - new Date(circuit.half_opened_at).getTime()) / 1000;
-    if (elapsed < halfOpenTimeoutSeconds) {
-        return { transitioned: false, row: circuit };
-    }
-    const now = new Date().toISOString();
-    await repo.upsert(name, { state: "OPEN", opened_at: now, half_opened_at: null, half_open_success_count: 0 }, tenantId, projectId);
-    return { transitioned: true, row: await repo.get(name, tenantId, projectId) };
+    return await repo.tryRecoverStaleHalfOpen(name, halfOpenTimeoutSeconds, tenantId, projectId);
 }
 
 /**

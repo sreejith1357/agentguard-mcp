@@ -9,7 +9,6 @@
 import type { BaselineRow, BaselineStatus, ObservationRow } from "../types/index.js";
 import type { AtomicBaselineUpdateParams, AtomicBaselineUpdateResult } from "../repositories/interfaces.js";
 import { getBaselineRepository } from "../repositories/factory.js";
-import { getTenantContext } from "./auth.js";
 
 /**
  * Check whether an adaptive baseline has become degraded due to outlier poisoning or staleness.
@@ -133,19 +132,12 @@ export async function recordAndUpdateBaselineAtomicAsync(
     params: AtomicBaselineUpdateParams
 ): Promise<AtomicBaselineUpdateResult> {
     const repo = getBaselineRepository();
-    if (repo.recordAndUpdateBaselineAtomic) {
-        return await repo.recordAndUpdateBaselineAtomic(params);
+    if (typeof repo.recordAndUpdateBaselineAtomic !== "function") {
+        throw new Error(
+            "Baseline repository must implement atomic transactional method recordAndUpdateBaselineAtomic()."
+        );
     }
-    await repo.recordObservation(params.metricName, params.value, params.tenantId, params.projectId);
-    const existing = await repo.get(params.metricName, params.tenantId, params.projectId);
-    const ctx = getTenantContext();
-    const result = computeNextBaselineRow(existing, {
-        ...params,
-        tenant_id: params.tenantId ?? existing?.tenant_id ?? ctx.tenant_id,
-        project_id: params.projectId ?? existing?.project_id ?? ctx.project_id,
-    });
-    await repo.upsert(params.metricName, result.row, params.tenantId, params.projectId);
-    return result;
+    return await repo.recordAndUpdateBaselineAtomic(params);
 }
 
 export function clearMetricCache(): void {
