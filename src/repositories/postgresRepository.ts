@@ -1460,17 +1460,19 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     }
 
     async deleteTenantCascade(tenant_id: string): Promise<boolean> {
-        await this.pool.query(`DELETE FROM call_logs WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM session_checkpoints WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM circuit_breakers WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM metric_observations WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM metric_baselines WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM webhook_deliveries WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
-        await this.pool.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [tenant_id, `__quota:${tenant_id}:%`]);
-        const res = await this.pool.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
-        return (res.rowCount ?? res.rows.length) > 0;
+        return this.pool.runInTransaction(async (exec) => {
+            await exec.query(`DELETE FROM call_logs WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM session_checkpoints WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM circuit_breakers WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM metric_observations WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM metric_baselines WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM webhook_deliveries WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [tenant_id, `__quota:${tenant_id}:%`]);
+            const res = await exec.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
+            return (res.rowCount ?? res.rows.length) > 0;
+        });
     }
 
     async getTenant(tenant_id: string): Promise<ControlPlaneTenantRecord | null> {

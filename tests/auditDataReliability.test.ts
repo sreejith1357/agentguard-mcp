@@ -322,28 +322,39 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         await poolWrapper.close();
     });
 
-    it("leaves partial tenant deletion in PostgresControlPlaneRepository.deleteTenantCascade on mid-way query error", async () => {
+    it("AG-026: executes PostgresControlPlaneRepository.deleteTenantCascade atomically inside BEGIN/COMMIT and rolls back on mid-way failure", async () => {
         const executed: string[] = [];
+        const clientQueries: string[] = [];
         const mockExecutor: PgQueryExecutor = {
             async query(text: string) {
                 if (text.trim() === "SELECT 1" || text.includes("CREATE TABLE IF NOT EXISTS")) {
                     return { rows: [{ ok: 1 }], rowCount: 1 };
                 }
                 executed.push(text.trim());
-                if (text.includes("DELETE FROM circuit_breakers")) {
-                    throw new Error("Simulated PG connection reset mid-cascade");
-                }
                 return { rows: [], rowCount: 1 };
+            },
+            async connect() {
+                return {
+                    async query(text: string) {
+                        clientQueries.push(text.trim());
+                        if (text.includes("DELETE FROM circuit_breakers")) {
+                            throw new Error("Simulated PG connection reset mid-cascade");
+                        }
+                        return { rows: [], rowCount: 1 };
+                    },
+                    release() {},
+                };
             },
         };
         const poolWrapper = new PostgresConnectionPool("postgres://mock", 5, mockExecutor);
         const repo = new PostgresControlPlaneRepository(poolWrapper);
 
         await assert.rejects(() => repo.deleteTenantCascade("t-victim"), /Simulated PG connection reset/);
-        // call_logs and session_checkpoints were already deleted outside any BEGIN/COMMIT transaction
-        assert.equal(executed.length, 3);
-        assert.ok(executed[0].includes("DELETE FROM call_logs"));
-        assert.ok(executed[1].includes("DELETE FROM session_checkpoints"));
+        assert.equal(executed.length, 0, "Expected no standalone pool queries outside transaction");
+        assert.equal(clientQueries[0], "BEGIN");
+        assert.ok(clientQueries.some((q) => q.includes("DELETE FROM call_logs")));
+        assert.equal(clientQueries[clientQueries.length - 1], "ROLLBACK");
+        assert.ok(!clientQueries.includes("COMMIT"));
     });
 
     it("AG-004: verifies SQLite SELECT 1 health check on closed DB, /livez, /readyz, and SIGTERM drain", async () => {
