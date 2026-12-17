@@ -539,19 +539,19 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
             assert.match(cycRes.analysis_summary, /Circular parent references detected/i);
         });
 
-        // Cross-tenant parent link blocked by AND c.tenant_id = ? AND c.project_id = ?
+        // Cross-tenant parent link blocked even when both tenants share the same session_id ("sess-shared")
         await withTenant(tidB, "p1", async () => {
-            await repo.append("sess-B2", {
-                id: `${TENANT_NS}-cp-B-leaf`,
+            await repo.append("sess-shared", {
+                id: `${TENANT_NS}-cp-B-shared-leaf`,
                 checkpoint_type: "error",
                 status: "failure",
-                content: "Tenant B error referencing Tenant A root",
+                content: "Tenant B error referencing Tenant A root under identical session_id",
                 parent_checkpoint_id: `${TENANT_NS}-cp-A-root`,
                 created_at: "2026-01-01T00:00:03Z",
             });
-            const isolatedLineage = await repo.getLineageForFailures("sess-B2", [`${TENANT_NS}-cp-B-leaf`]);
+            const isolatedLineage = await repo.getLineageForFailures("sess-shared", [`${TENANT_NS}-cp-B-shared-leaf`]);
             assert.equal(isolatedLineage.length, 1);
-            assert.equal(isolatedLineage[0].id, `${TENANT_NS}-cp-B-leaf`);
+            assert.equal(isolatedLineage[0].id, `${TENANT_NS}-cp-B-shared-leaf`);
         });
     });
 

@@ -497,9 +497,13 @@ describe("PostgreSQL Repository Implementation", () => {
         assert.ok(queries.some((q) => q.text.includes("ORDER BY created_at DESC LIMIT")));
 
         await traceRepo.getLineageForFailures("s1", ["cp-2"], "t1", "p1");
-        const cteQuery = queries.find((q) => q.text.includes("WITH RECURSIVE lineage"));
-        assert.ok(cteQuery);
-        assert.ok(!cteQuery.text.includes("UNION ALL"));
+        await traceRepo.getLineageForFailures("s1", ["cp-2"], "t2", "p1");
+        const cteQueries = queries.filter((q) => q.text.includes("WITH RECURSIVE lineage"));
+        assert.equal(cteQueries.length, 2);
+        assert.ok(!cteQueries[0].text.includes("UNION ALL"));
+        assert.match(cteQueries[0].text, /c\.tenant_id = \$1 AND c\.project_id = \$2 AND c\.session_id = \$3/);
+        assert.deepEqual(cteQueries[0].values, ["t1", "p1", "s1", "cp-2"]);
+        assert.deepEqual(cteQueries[1].values, ["t2", "p1", "s1", "cp-2"]);
     });
 });
 
