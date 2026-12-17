@@ -931,32 +931,28 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     ): { allowed: boolean; countAfter: number } {
         let allowed = true;
         let countAfter = units;
-        try {
-            const tx = db.transaction(() => {
-                const existing = db
-                    .prepare("SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = ?")
-                    .get(tenant_id) as { window_start: number; count: number } | undefined;
+        const tx = db.transaction(() => {
+            const existing = db
+                .prepare("SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = ?")
+                .get(tenant_id) as { window_start: number; count: number } | undefined;
 
-                const currentCount = !existing || existing.window_start !== windowStart ? 0 : existing.count;
-                const projected = currentCount + units;
+            const currentCount = !existing || existing.window_start !== windowStart ? 0 : existing.count;
+            const projected = currentCount + units;
 
-                if (projected > perMinuteLimit) {
-                    allowed = false;
-                    countAfter = currentCount;
-                    return;
-                }
+            if (projected > perMinuteLimit) {
+                allowed = false;
+                countAfter = currentCount;
+                return;
+            }
 
-                db.prepare(`
-                    INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
-                `).run(tenant_id, windowStart, projected, projected);
-                countAfter = projected;
-            });
-            tx();
-        } catch {
-            allowed = true;
-        }
+            db.prepare(`
+                INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
+            `).run(tenant_id, windowStart, projected, projected);
+            countAfter = projected;
+        });
+        tx();
         return { allowed, countAfter };
     }
 

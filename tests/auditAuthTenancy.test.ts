@@ -18,6 +18,8 @@ import * as authMod from "../src/utils/auth.js";
 import { enforceHttpMcpGovernance } from "../src/middleware/requestLogger.js";
 import { createTenant, createApiKey, revokeApiKeyAsync, hashApiKey } from "../src/utils/apiKeyStore.js";
 import { clearRateLimitState, checkTenantRateLimitAsync } from "../src/utils/rateLimiter.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
+import { PostgresConnectionPool } from "../src/repositories/postgresRepository.js";
 import db from "../src/db/schema.js";
 
 describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
@@ -361,5 +363,44 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         );
         const directAllowed = directChecks.filter((c) => c.allowed).length;
         assert.equal(directAllowed, 1, `Expected atomic quota reservation to allow 1 of 5 parallel checks, allowed ${directAllowed}`);
+    });
+
+    it("AG-013: uses bounded in-memory fallback limiter or fails closed on DB outage", async () => {
+        const factory = RepositoryFactory.getInstance();
+        const prevBackend = factory.getBackend();
+        const prevRpm = process.env.TENANT_RPM_LIMIT;
+        const prevFailMode = process.env.RATE_LIMIT_FAIL_MODE;
+
+        const failingPool = new PostgresConnectionPool("postgres://mock", 2, {
+            async query() {
+                throw new Error("Simulated DB outage");
+            },
+        });
+
+        try {
+            clearRateLimitState();
+            factory.setBackend("postgres", failingPool);
+            process.env.TENANT_RPM_LIMIT = "2";
+            delete process.env.RATE_LIMIT_FAIL_MODE;
+
+            const r1 = await checkTenantRateLimitAsync("outage-tenant", 1);
+            const r2 = await checkTenantRateLimitAsync("outage-tenant", 1);
+            const r3 = await checkTenantRateLimitAsync("outage-tenant", 1);
+            assert.equal(r1.allowed, true);
+            assert.equal(r2.allowed, true);
+            assert.equal(r3.allowed, false);
+            assert.equal(r3.reason, "per_minute_rate_exceeded");
+
+            process.env.RATE_LIMIT_FAIL_MODE = "closed";
+            const closedRes = await checkTenantRateLimitAsync("closed-tenant", 1);
+            assert.equal(closedRes.allowed, false);
+        } finally {
+            factory.setBackend(prevBackend);
+            if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevRpm;
+            if (prevFailMode === undefined) delete process.env.RATE_LIMIT_FAIL_MODE;
+            else process.env.RATE_LIMIT_FAIL_MODE = prevFailMode;
+            clearRateLimitState();
+        }
     });
 });

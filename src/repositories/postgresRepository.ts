@@ -1477,38 +1477,34 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         units: number,
         perMinuteLimit: number
     ): Promise<{ allowed: boolean; countAfter: number }> {
-        try {
-            const res = await this.pool.query<{ count: string | number }>(
-                `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
-                 SELECT $1, $2, $3 WHERE $3 <= $4
-                 ON CONFLICT (tenant_id) DO UPDATE SET
-                    window_start = EXCLUDED.window_start,
-                    count = CASE
-                        WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
-                        ELSE rate_limit_buckets.count + EXCLUDED.count
-                    END
-                 WHERE (CASE
+        const res = await this.pool.query<{ count: string | number }>(
+            `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+             SELECT $1, $2, $3 WHERE $3 <= $4
+             ON CONFLICT (tenant_id) DO UPDATE SET
+                window_start = EXCLUDED.window_start,
+                count = CASE
                     WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
                     ELSE rate_limit_buckets.count + EXCLUDED.count
-                 END) <= $4
-                 RETURNING count`,
-                [tenant_id, windowStart, units, perMinuteLimit]
-            );
+                END
+             WHERE (CASE
+                WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
+                ELSE rate_limit_buckets.count + EXCLUDED.count
+             END) <= $4
+             RETURNING count`,
+            [tenant_id, windowStart, units, perMinuteLimit]
+        );
 
-            if (res.rows.length > 0) {
-                return { allowed: true, countAfter: Number(res.rows[0].count) };
-            }
-
-            const existing = await this.pool.query<{ window_start: string | number; count: string | number }>(
-                `SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = $1`,
-                [tenant_id]
-            );
-            const row = existing.rows[0];
-            const currentCount = row && Number(row.window_start) === windowStart ? Number(row.count) : 0;
-            return { allowed: false, countAfter: currentCount };
-        } catch {
-            return { allowed: true, countAfter: units };
+        if (res.rows.length > 0) {
+            return { allowed: true, countAfter: Number(res.rows[0].count) };
         }
+
+        const existing = await this.pool.query<{ window_start: string | number; count: string | number }>(
+            `SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = $1`,
+            [tenant_id]
+        );
+        const row = existing.rows[0];
+        const currentCount = row && Number(row.window_start) === windowStart ? Number(row.count) : 0;
+        return { allowed: false, countAfter: currentCount };
     }
 
     async consumeMonthlyQuotaUnit(
