@@ -239,6 +239,14 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
+
+INSERT INTO schema_migrations (version, description, applied_at)
+VALUES (
+    '3.2.0',
+    'Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets',
+    CURRENT_TIMESTAMP::text
+)
+ON CONFLICT (version) DO NOTHING;
 `;
 
 export class PostgresConnectionPool {

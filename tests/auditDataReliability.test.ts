@@ -249,7 +249,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         }
     });
 
-    it("reproduces destructive DROP TABLE migration wiping legacy circuit_breakers rows", async () => {
+    it("AG-006: migrates legacy circuit_breakers and metric_baselines without data loss via versioned schema_migrations", async () => {
         const legDb = `/tmp/audit06-legacy-${Date.now()}.db`;
         cleanupDbFiles(legDb);
 
@@ -260,7 +260,18 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "legacy_tool",
                 "OPEN",
                 7,
-                new Date().toISOString()
+                "2025-01-01T00:00:00.000Z"
+            );
+            seed.exec("CREATE TABLE metric_baselines (metric_name TEXT PRIMARY KEY, ema_mean REAL NOT NULL, ema_variance REAL NOT NULL, observation_count INTEGER NOT NULL DEFAULT 0, first_observed_at TEXT NOT NULL, last_observed_at TEXT NOT NULL, window_size INTEGER NOT NULL DEFAULT 20, updated_at TEXT NOT NULL)");
+            seed.prepare("INSERT INTO metric_baselines (metric_name, ema_mean, ema_variance, observation_count, first_observed_at, last_observed_at, window_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+                "legacy_latency",
+                42.5,
+                5.0,
+                12,
+                "2025-01-01T00:00:00.000Z",
+                "2025-01-02T00:00:00.000Z",
+                20,
+                "2025-01-02T00:00:00.000Z"
             );
             seed.close();
 
@@ -268,14 +279,31 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 (async () => {
                     const mod = await import("./src/db/schema.js");
                     const localDb = mod.default?.default ?? mod.default;
-                    const rows = localDb.prepare("SELECT * FROM circuit_breakers").all();
-                    console.log(JSON.stringify({ rowCount: rows.length }));
+                    const initFn = mod.initializeDatabase ?? mod.default?.initializeDatabase;
+                    if (typeof initFn === "function") initFn(true); // test idempotency
+                    const cbRows = localDb.prepare("SELECT * FROM circuit_breakers").all();
+                    const mbRows = localDb.prepare("SELECT * FROM metric_baselines").all();
+                    const migrations = localDb.prepare("SELECT version FROM schema_migrations ORDER BY applied_at ASC, version ASC").all();
+                    console.log(JSON.stringify({ cbRows, mbRows, versions: migrations.map(m => m.version) }));
                     localDb.close();
                 })();
             `;
             const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: legDb });
             assert.equal(res.exitCode, 0, res.stderr);
-            assert.equal(JSON.parse(res.stdout.trim()).rowCount, 0);
+            const parsed = JSON.parse(res.stdout.trim());
+            assert.equal(parsed.cbRows.length, 1);
+            assert.equal(parsed.cbRows[0].tenant_id, "default-tenant");
+            assert.equal(parsed.cbRows[0].project_id, "default-project");
+            assert.equal(parsed.cbRows[0].name, "legacy_tool");
+            assert.equal(parsed.cbRows[0].state, "OPEN");
+            assert.equal(parsed.cbRows[0].failure_count, 7);
+
+            assert.equal(parsed.mbRows.length, 1);
+            assert.equal(parsed.mbRows[0].tenant_id, "default-tenant");
+            assert.equal(parsed.mbRows[0].metric_name, "legacy_latency");
+            assert.equal(parsed.mbRows[0].ema_mean, 42.5);
+            assert.ok(parsed.versions.includes("001_legacy_tenant_backfill"));
+            assert.ok(parsed.versions.includes("3.2.0"));
         } finally {
             cleanupDbFiles(legDb);
         }

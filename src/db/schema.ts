@@ -83,6 +83,120 @@ function ensureColumnsExist(
     } catch { /* ignore if table doesn't exist yet */ }
 }
 
+function applyMigration(version: string, description: string, fn: () => void): void {
+    const existing = db.prepare(`SELECT 1 FROM schema_migrations WHERE version = ?`).get(version);
+    if (existing) return;
+    db.transaction(() => {
+        fn();
+        db.prepare(`
+            INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
+            VALUES (?, ?, ?)
+        `).run(version, description, new Date().toISOString());
+    })();
+}
+
+function migrateLegacyCircuitBreakers(): void {
+    const cbInfo = db.prepare(`PRAGMA table_info(circuit_breakers)`).all() as { name: string }[];
+    if (cbInfo.length === 0 || cbInfo.some((c) => c.name === "tenant_id")) return;
+
+    const cols = new Set(cbInfo.map((c) => c.name));
+    const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+
+    db.exec(`
+        DROP TABLE IF EXISTS circuit_breakers_v2;
+        CREATE TABLE circuit_breakers_v2 (
+            tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
+            project_id              TEXT NOT NULL DEFAULT 'default-project',
+            name                    TEXT NOT NULL,
+            state                   TEXT NOT NULL DEFAULT 'CLOSED'
+                                    CHECK (state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
+            failure_count           INTEGER NOT NULL DEFAULT 0,
+            success_count           INTEGER NOT NULL DEFAULT 0,
+            half_open_success_count INTEGER NOT NULL DEFAULT 0,
+            last_failure_at         TEXT,
+            last_success_at         TEXT,
+            opened_at               TEXT,
+            half_opened_at          TEXT,
+            last_error              TEXT,
+            last_response_time_ms   REAL,
+            updated_at              TEXT NOT NULL,
+            PRIMARY KEY (tenant_id, project_id, name)
+        );
+        INSERT INTO circuit_breakers_v2 (
+            tenant_id, project_id, name, state, failure_count, success_count,
+            half_open_success_count, last_failure_at, last_success_at, opened_at,
+            half_opened_at, last_error, last_response_time_ms, updated_at
+        )
+        SELECT
+            'default-tenant',
+            ${cols.has("project_id") ? "COALESCE(project_id, 'default-project')" : "'default-project'"},
+            name,
+            ${sel("state", "'CLOSED'")},
+            ${sel("failure_count", "0")},
+            ${sel("success_count", "0")},
+            ${sel("half_open_success_count", "0")},
+            ${sel("last_failure_at", "NULL")},
+            ${sel("last_success_at", "NULL")},
+            ${sel("opened_at", "NULL")},
+            ${sel("half_opened_at", "NULL")},
+            ${sel("last_error", "NULL")},
+            ${sel("last_response_time_ms", "NULL")},
+            ${sel("updated_at", "datetime('now')")}
+        FROM circuit_breakers;
+        DROP TABLE circuit_breakers;
+        ALTER TABLE circuit_breakers_v2 RENAME TO circuit_breakers;
+    `);
+}
+
+function migrateLegacyMetricBaselines(): void {
+    const mbInfo = db.prepare(`PRAGMA table_info(metric_baselines)`).all() as { name: string }[];
+    if (mbInfo.length === 0 || mbInfo.some((c) => c.name === "tenant_id")) return;
+
+    const cols = new Set(mbInfo.map((c) => c.name));
+    const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+
+    db.exec(`
+        DROP TABLE IF EXISTS metric_baselines_v2;
+        CREATE TABLE metric_baselines_v2 (
+            tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
+            project_id        TEXT NOT NULL DEFAULT 'default-project',
+            metric_name       TEXT NOT NULL,
+            ema_mean          REAL NOT NULL,
+            ema_variance      REAL NOT NULL,
+            observation_count INTEGER NOT NULL DEFAULT 0,
+            status            TEXT NOT NULL DEFAULT 'learning'
+                              CHECK (status IN ('learning', 'active', 'degraded')),
+            winsorized_count  INTEGER NOT NULL DEFAULT 0,
+            first_observed_at TEXT NOT NULL,
+            last_observed_at  TEXT NOT NULL,
+            window_size       INTEGER NOT NULL DEFAULT 20,
+            updated_at        TEXT NOT NULL,
+            PRIMARY KEY (tenant_id, project_id, metric_name)
+        );
+        INSERT INTO metric_baselines_v2 (
+            tenant_id, project_id, metric_name, ema_mean, ema_variance,
+            observation_count, status, winsorized_count, first_observed_at,
+            last_observed_at, window_size, updated_at
+        )
+        SELECT
+            'default-tenant',
+            ${cols.has("project_id") ? "COALESCE(project_id, 'default-project')" : "'default-project'"},
+            metric_name,
+            ${sel("ema_mean", "0")},
+            ${sel("ema_variance", "0")},
+            ${sel("observation_count", "0")},
+            ${sel("status", "'learning'")},
+            ${sel("winsorized_count", "0")},
+            ${sel("first_observed_at", "datetime('now')")},
+            ${sel("last_observed_at", "datetime('now')")},
+            ${sel("window_size", "20")},
+            ${sel("updated_at", "datetime('now')")}
+        FROM metric_baselines;
+        DROP TABLE metric_baselines;
+        ALTER TABLE metric_baselines_v2 RENAME TO metric_baselines;
+    `);
+}
+
 export function initializeDatabase(force: boolean = false): void {
     if (schemaInitialized && !force) return;
 
@@ -144,18 +258,20 @@ export function initializeDatabase(force: boolean = false): void {
     `);
 
     // -----------------------------------------------------------------------
+    // Ordered idempotent legacy table upgrades (non-destructive copy-and-swap)
+    // -----------------------------------------------------------------------
+    applyMigration(
+        "001_legacy_tenant_backfill",
+        "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
+        () => {
+            migrateLegacyCircuitBreakers();
+            migrateLegacyMetricBaselines();
+        }
+    );
+
+    // -----------------------------------------------------------------------
     // Table: circuit_breakers
     // -----------------------------------------------------------------------
-    // Check if circuit_breakers needs migration (e.g. primary key update)
-    try {
-        const cbInfo = db.prepare(`PRAGMA table_info(circuit_breakers)`).all() as { name: string; pk: number }[];
-        if (cbInfo.length > 0) {
-            const hasTenant = cbInfo.some((c) => c.name === "tenant_id");
-            if (!hasTenant) {
-                db.exec(`DROP TABLE circuit_breakers;`);
-            }
-        }
-    } catch { /* ignore */ }
 
     db.exec(`
         CREATE TABLE IF NOT EXISTS circuit_breakers (
@@ -221,15 +337,6 @@ export function initializeDatabase(force: boolean = false): void {
     // -----------------------------------------------------------------------
     // Table: metric_baselines
     // -----------------------------------------------------------------------
-    try {
-        const mbInfo = db.prepare(`PRAGMA table_info(metric_baselines)`).all() as { name: string; pk: number }[];
-        if (mbInfo.length > 0) {
-            const hasTenant = mbInfo.some((c) => c.name === "tenant_id");
-            if (!hasTenant) {
-                db.exec(`DROP TABLE metric_baselines;`);
-            }
-        }
-    } catch { /* ignore */ }
 
     db.exec(`
         CREATE TABLE IF NOT EXISTS metric_baselines (
@@ -428,11 +535,12 @@ export function initializeDatabase(force: boolean = false): void {
         CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC)
     `);
 
-    // Record schema migration version
-    db.prepare(`
-        INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
-        VALUES (?, ?, ?)
-    `).run("3.2.0", "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, and rate limit buckets", new Date().toISOString());
+    // Record schema migration version idempotently
+    applyMigration(
+        "3.2.0",
+        "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
+        () => {}
+    );
 
     schemaInitialized = true;
 }
