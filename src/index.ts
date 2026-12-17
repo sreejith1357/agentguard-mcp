@@ -740,6 +740,8 @@ const sseReaperInterval = setInterval(() => {
 sseReaperInterval.unref();
 
 app.get("/sse", enforceMcpAuth, async (req: Request, res: Response) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     if (sseSessions.size >= MAX_SSE_SESSIONS) {
         res.status(503).json({
             error: "TOO_MANY_SSE_SESSIONS",
@@ -1432,7 +1434,41 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 // Startup (HTTP or Stdio transport)
 // ---------------------------------------------------------------------------
 
+let processErrorHooksRegistered = false;
+
+export function registerProcessErrorHooks(): void {
+    if (processErrorHooksRegistered) return;
+    processErrorHooksRegistered = true;
+    process.on("unhandledRejection", (reason) => {
+        const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
+        console.error("[AgentGuard] Unhandled promise rejection:", msg);
+    });
+    process.on("uncaughtExceptionMonitor", (err) => {
+        console.error(
+            "[AgentGuard] Uncaught exception:",
+            err instanceof Error ? err.stack || err.message : String(err)
+        );
+    });
+}
+
+export function applyHttpServerTimeouts(srv: {
+    requestTimeout: number;
+    headersTimeout: number;
+    keepAliveTimeout: number;
+}): void {
+    const requestTimeout = parseEnvInt("HTTP_REQUEST_TIMEOUT_MS", 30_000, 1_000, 600_000);
+    const keepAliveTimeout = parseEnvInt("HTTP_KEEP_ALIVE_TIMEOUT_MS", 5_000, 1_000, 120_000);
+    const headersTimeout = Math.min(
+        Math.max(parseEnvInt("HTTP_HEADERS_TIMEOUT_MS", 15_000, 1_000, 120_000), keepAliveTimeout + 1_000),
+        Math.max(1_000, requestTimeout - 1_000)
+    );
+    srv.requestTimeout = requestTimeout;
+    srv.headersTimeout = headersTimeout;
+    srv.keepAliveTimeout = keepAliveTimeout;
+}
+
 async function startStdioMode(): Promise<void> {
+    registerProcessErrorHooks();
     assertDistinctAuthKeys();
     initializeDatabase();
     runDatabaseMaintenance().catch((err) => console.error("[AgentGuard] Maintenance error:", err));
@@ -1442,6 +1478,7 @@ async function startStdioMode(): Promise<void> {
 }
 
 function startHttpMode(): void {
+    registerProcessErrorHooks();
     assertDistinctAuthKeys();
     setRequireExplicitTenantContext(true);
     initializeDatabase();
@@ -1519,6 +1556,7 @@ function startHttpMode(): void {
             console.log("[AgentGuard] ✅  Admin Console protected by AGENTGUARD_ADMIN_KEY");
         }
     });
+    applyHttpServerTimeouts(httpServer);
 
     function shutdown(signal: string): void {
         if (isShuttingDown) return;
@@ -1556,7 +1594,16 @@ function startHttpMode(): void {
 
         setTimeout(() => {
             console.error("[AgentGuard] Forced shutdown after 10s timeout.");
-            process.exit(1);
+            httpServer.closeIdleConnections?.();
+            Promise.resolve()
+                .then(() => RepositoryFactory.getInstance().close())
+                .catch(() => {})
+                .finally(() => {
+                    try {
+                        db.close();
+                    } catch { /* ignore */ }
+                    process.exit(1);
+                });
         }, 10_000 + drainGraceMs).unref();
     }
 

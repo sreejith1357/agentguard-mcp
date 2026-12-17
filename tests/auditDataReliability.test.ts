@@ -700,15 +700,31 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
 });
 
 describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
-    it("configures bounded pool defaults and lacks error listener on pg.Pool", async () => {
+    it("AG-025: configures pg.Pool error listener, statement_timeout, HTTP server timeouts, and unhandledRejection hook", async () => {
         const poolWrapper = new PostgresConnectionPool("postgres://127.0.0.1:59999/agentguard", 15);
         const internalPool = (poolWrapper as any).pool;
         assert.equal(internalPool.options.max, 15);
         assert.equal(internalPool.options.idleTimeoutMillis, 30_000);
         assert.equal(internalPool.options.connectionTimeoutMillis, 5_000);
-        assert.equal(internalPool.options.statement_timeout, undefined);
-        assert.equal(internalPool.listenerCount("error"), 0);
+        assert.equal(typeof internalPool.options.statement_timeout, "number");
+        assert.ok(internalPool.options.statement_timeout >= 500);
+        assert.ok(internalPool.listenerCount("error") >= 1, "Expected pool.on('error') listener");
+        // Emitting pool error must be handled safely without throwing ERR_UNHANDLED_ERROR
+        internalPool.emit("error", new Error("Simulated idle client disconnect"));
+        assert.equal(poolWrapper.isConnected(), false);
         await poolWrapper.close();
+
+        // Check HTTP server timeout defaults and unhandledRejection hook in src/index.ts
+        const indexMod: any = await import("../src/index.js");
+        assert.equal(typeof indexMod.applyHttpServerTimeouts, "function");
+        assert.equal(typeof indexMod.registerProcessErrorHooks, "function");
+        const dummySrv: any = {};
+        indexMod.applyHttpServerTimeouts(dummySrv);
+        assert.ok(dummySrv.requestTimeout > 0 && dummySrv.requestTimeout <= 600_000);
+        assert.ok(dummySrv.headersTimeout > 0 && dummySrv.headersTimeout < dummySrv.requestTimeout);
+        assert.ok(dummySrv.keepAliveTimeout > 0);
+        indexMod.registerProcessErrorHooks();
+        assert.ok(process.listenerCount("unhandledRejection") >= 1);
     });
 
     it("AG-026: executes PostgresControlPlaneRepository.deleteTenantCascade atomically inside BEGIN/COMMIT and rolls back on mid-way failure", async () => {

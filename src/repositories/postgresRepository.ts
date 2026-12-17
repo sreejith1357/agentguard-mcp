@@ -439,6 +439,8 @@ export class PostgresConnectionPool {
                 max: this.maxPoolSize,
                 idleTimeoutMillis: 30_000,
                 connectionTimeoutMillis: 5_000,
+                statement_timeout: parseEnvInt("PG_STATEMENT_TIMEOUT_MS", 15_000, 500, 300_000),
+                query_timeout: parseEnvInt("PG_QUERY_TIMEOUT_MS", 15_000, 500, 300_000),
                 ...(useSsl
                     ? {
                           ssl: {
@@ -449,7 +451,13 @@ export class PostgresConnectionPool {
                       }
                     : {}),
             };
-            this.pool = new Pool(config);
+            const pgPool = new Pool(config);
+            pgPool.on("error", (err) => {
+                this.connected = false;
+                this.lastError = err instanceof Error ? err.message : String(err);
+                console.error("[AgentGuard] PostgreSQL pool error:", this.lastError);
+            });
+            this.pool = pgPool;
         }
     }
 
