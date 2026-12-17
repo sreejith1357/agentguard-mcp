@@ -307,7 +307,7 @@ describe("PostgreSQL Repository Implementation", () => {
                     audits.push({ id: values[0], action: values[1], tenant_id: values[2] });
                     return { rows: [], rowCount: 1 };
                 }
-                if (text.includes("DELETE FROM call_logs WHERE called_at < $1")) {
+                if (text.includes("DELETE FROM call_logs") && text.includes("called_at < $1")) {
                     return { rows: [], rowCount: callLogs.length };
                 }
                 if (text.includes("DELETE FROM tenants WHERE tenant_id = $1")) {

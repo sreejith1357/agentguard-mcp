@@ -138,6 +138,11 @@ export function initializeDatabase(force: boolean = false): void {
             ON session_checkpoints (tenant_id, project_id, session_id, checkpoint_type)
     `);
 
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created
+            ON session_checkpoints (created_at)
+    `);
+
     // -----------------------------------------------------------------------
     // Table: circuit_breakers
     // -----------------------------------------------------------------------
@@ -208,6 +213,11 @@ export function initializeDatabase(force: boolean = false): void {
             ON metric_observations (tenant_id, project_id, metric_name, recorded_at)
     `);
 
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded
+            ON metric_observations (recorded_at)
+    `);
+
     // -----------------------------------------------------------------------
     // Table: metric_baselines
     // -----------------------------------------------------------------------
@@ -275,6 +285,10 @@ export function initializeDatabase(force: boolean = false): void {
 
     db.exec(`
         CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name)
+    `);
+
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at)
     `);
 
     // -----------------------------------------------------------------------
@@ -377,6 +391,10 @@ export function initializeDatabase(force: boolean = false): void {
         CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC)
     `);
 
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered ON webhook_deliveries(delivered_at)
+    `);
+
     // -----------------------------------------------------------------------
     // Table: rate_limit_buckets
     // -----------------------------------------------------------------------
@@ -386,6 +404,10 @@ export function initializeDatabase(force: boolean = false): void {
             window_start INTEGER NOT NULL,
             count        INTEGER NOT NULL DEFAULT 0
         )
+    `);
+
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window ON rate_limit_buckets(window_start)
     `);
 
     // -----------------------------------------------------------------------

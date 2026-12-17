@@ -34,8 +34,40 @@ import { getTenantContext } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
+import { parseEnvInt } from "../utils/validation.js";
 
 const MAX_CACHE_SIZE = 10_000;
+const MAINTENANCE_BATCH_SIZE = 5_000;
+const BUSY_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/** Retries synchronous SQLite operations when transient SQLITE_BUSY contention occurs. */
+export function withSqliteBusyRetry<T>(fn: () => T, maxRetries: number = 3, baseDelayMs: number = 15): T {
+    let attempt = 0;
+    while (true) {
+        try {
+            return fn();
+        } catch (err: unknown) {
+            const code = typeof err === "object" && err !== null && "code" in err ? (err as { code?: string }).code : undefined;
+            if (code !== "SQLITE_BUSY" || attempt >= maxRetries) {
+                throw err;
+            }
+            const delayMs = Math.min(200, baseDelayMs * (attempt + 1));
+            Atomics.wait(BUSY_WAIT_BUFFER, 0, 0, delayMs);
+            attempt++;
+        }
+    }
+}
+
+function deleteInBatches(table: string, predicateSql: string, cutoff: string | number): number {
+    const stmt = db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${predicateSql} LIMIT ?)`);
+    let total = 0;
+    while (true) {
+        const res = withSqliteBusyRetry(() => db.transaction(() => stmt.run(cutoff, MAINTENANCE_BATCH_SIZE))());
+        total += res.changes;
+        if (res.changes < MAINTENANCE_BATCH_SIZE) break;
+    }
+    return total;
+}
 
 // ===========================================================================
 // 1. SqliteCircuitBreakerRepository
@@ -320,6 +352,14 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     private stmtCountObs = db.prepare<[string, string, string], { count: number }>(
         "SELECT COUNT(*) AS count FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ?"
     );
+    private stmtTrimObs = db.prepare<[string, string, string, number]>(
+        "DELETE FROM metric_observations WHERE id IN (SELECT id FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ? ORDER BY id DESC LIMIT -1 OFFSET ?)"
+    );
+
+    private trimObservations(tid: string, pid: string, metricName: string): void {
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
+        this.stmtTrimObs.run(tid, pid, metricName, cap);
+    }
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -334,13 +374,18 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         const tid = tenantId ?? ctx.tenant_id;
         const pid = projectId ?? ctx.project_id;
 
-        this.stmtInsertObs.run({
-            tenant_id: tid,
-            project_id: pid,
-            metric_name: metricName,
-            value,
-            recorded_at: new Date().toISOString(),
-        });
+        withSqliteBusyRetry(() =>
+            db.transaction(() => {
+                this.stmtInsertObs.run({
+                    tenant_id: tid,
+                    project_id: pid,
+                    metric_name: metricName,
+                    value,
+                    recorded_at: new Date().toISOString(),
+                });
+                this.trimObservations(tid, pid, metricName);
+            })()
+        );
     }
 
     get(metricName: string, tenantId?: string, projectId?: string): BaselineRow | undefined {
@@ -441,6 +486,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                 value: params.value,
                 recorded_at: now,
             });
+            this.trimObservations(tid, pid, params.metricName);
             const existing = this.stmtGetBaseline.get(tid, pid, params.metricName);
             const result = computeNextBaselineRow(existing, {
                 ...params,
@@ -453,7 +499,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
             return result;
         });
 
-        return tx();
+        return withSqliteBusyRetry(() => tx());
     }
 
     reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): void {
@@ -1288,22 +1334,14 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         auditCutoff: string;
         rateBucketCutoffMs: number;
     }): ControlPlaneMaintenanceResult {
-        const deleted = db.transaction(() => {
-            const cp = db.prepare(`DELETE FROM session_checkpoints WHERE created_at < ?`).run(cutoffs.sessionCutoff);
-            const obs = db.prepare(`DELETE FROM metric_observations WHERE recorded_at < ?`).run(cutoffs.sessionCutoff);
-            const calls = db.prepare(`DELETE FROM call_logs WHERE called_at < ?`).run(cutoffs.callLogCutoff);
-            const audit = db.prepare(`DELETE FROM admin_audit_logs WHERE created_at < ?`).run(cutoffs.auditCutoff);
-            const whd = db.prepare(`DELETE FROM webhook_deliveries WHERE delivered_at < ?`).run(cutoffs.sessionCutoff);
-            const rl = db.prepare(`DELETE FROM rate_limit_buckets WHERE window_start < ?`).run(cutoffs.rateBucketCutoffMs);
-            return {
-                checkpoints: cp.changes,
-                observations: obs.changes,
-                call_logs: calls.changes,
-                audit_logs: audit.changes,
-                webhook_deliveries: whd.changes,
-                rate_buckets: rl.changes,
-            };
-        })();
+        const deleted = {
+            checkpoints: deleteInBatches("session_checkpoints", "created_at < ?", cutoffs.sessionCutoff),
+            observations: deleteInBatches("metric_observations", "recorded_at < ?", cutoffs.sessionCutoff),
+            call_logs: deleteInBatches("call_logs", "called_at < ?", cutoffs.callLogCutoff),
+            audit_logs: deleteInBatches("admin_audit_logs", "created_at < ?", cutoffs.auditCutoff),
+            webhook_deliveries: deleteInBatches("webhook_deliveries", "delivered_at < ?", cutoffs.sessionCutoff),
+            rate_buckets: deleteInBatches("rate_limit_buckets", "window_start < ?", cutoffs.rateBucketCutoffMs),
+        };
 
         let vacuumExecuted = false;
         try {

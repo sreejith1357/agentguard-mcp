@@ -90,6 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_session_time
 CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_parent
     ON session_checkpoints (tenant_id, project_id, parent_checkpoint_id);
 
+CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_created
+    ON session_checkpoints (created_at);
+
 CREATE TABLE IF NOT EXISTS circuit_breakers (
     tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
     project_id              TEXT NOT NULL DEFAULT 'default-project',
@@ -122,6 +125,9 @@ CREATE TABLE IF NOT EXISTS metric_observations (
 
 CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_metric_time
     ON metric_observations (tenant_id, project_id, metric_name, recorded_at);
+
+CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_recorded
+    ON metric_observations (recorded_at);
 
 CREATE TABLE IF NOT EXISTS metric_baselines (
     tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
@@ -195,6 +201,7 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_webhook_deliveries_delivered ON webhook_deliveries(delivered_at);
 
 CREATE TABLE IF NOT EXISTS call_logs (
     id               BIGSERIAL PRIMARY KEY,
@@ -212,12 +219,15 @@ CREATE TABLE IF NOT EXISTS call_logs (
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant ON call_logs(tenant_id, month_key);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_month ON call_logs(month_key);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tool ON call_logs(tenant_id, tool_name);
+CREATE INDEX IF NOT EXISTS idx_pg_call_logs_called ON call_logs(called_at);
 
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     tenant_id    TEXT PRIMARY KEY,
     window_start BIGINT NOT NULL,
     count        INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_pg_rate_limit_buckets_window ON rate_limit_buckets(window_start);
 
 CREATE TABLE IF NOT EXISTS admin_audit_logs (
     id          TEXT PRIMARY KEY,
@@ -765,12 +775,24 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const ctx = getTenantContext();
         const tid = tenantId ?? ctx.tenant_id;
         const pid = projectId ?? ctx.project_id;
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
 
-        await this.pool.query(
-            `INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
-             VALUES ($1, $2, $3, $4, $5)`,
-            [tid, pid, metricName, value, new Date().toISOString()]
-        );
+        await this.pool.runInTransaction(async (exec) => {
+            await exec.query(
+                `INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [tid, pid, metricName, value, new Date().toISOString()]
+            );
+            await exec.query(
+                `DELETE FROM metric_observations
+                 WHERE id IN (
+                    SELECT id FROM metric_observations
+                    WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3
+                    ORDER BY id DESC OFFSET $4
+                 )`,
+                [tid, pid, metricName, cap]
+            );
+        });
     }
 
     async get(metricName: string, tenantId?: string, projectId?: string): Promise<BaselineRow | undefined> {
@@ -870,12 +892,22 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const pid = params.projectId ?? ctx.project_id;
         const key = this.getCacheKey(tid, pid, params.metricName);
 
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
         const result = await this.pool.runInTransaction(async (exec) => {
             const now = new Date().toISOString();
             await exec.query(
                 `INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
                  VALUES ($1, $2, $3, $4, $5)`,
                 [tid, pid, params.metricName, params.value, now]
+            );
+            await exec.query(
+                `DELETE FROM metric_observations
+                 WHERE id IN (
+                    SELECT id FROM metric_observations
+                    WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3
+                    ORDER BY id DESC OFFSET $4
+                 )`,
+                [tid, pid, params.metricName, cap]
             );
 
             const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
@@ -1817,20 +1849,35 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         auditCutoff: string;
         rateBucketCutoffMs: number;
     }): Promise<ControlPlaneMaintenanceResult> {
-        const cp = await this.pool.query(`DELETE FROM session_checkpoints WHERE created_at < $1`, [cutoffs.sessionCutoff]);
-        const obs = await this.pool.query(`DELETE FROM metric_observations WHERE recorded_at < $1`, [cutoffs.sessionCutoff]);
-        const calls = await this.pool.query(`DELETE FROM call_logs WHERE called_at < $1`, [cutoffs.callLogCutoff]);
-        const audit = await this.pool.query(`DELETE FROM admin_audit_logs WHERE created_at < $1`, [cutoffs.auditCutoff]);
-        const whd = await this.pool.query(`DELETE FROM webhook_deliveries WHERE delivered_at < $1`, [cutoffs.sessionCutoff]);
-        const rl = await this.pool.query(`DELETE FROM rate_limit_buckets WHERE window_start < $1`, [cutoffs.rateBucketCutoffMs]);
+        const batchSize = 5000;
+        const deleteBatched = async (table: string, predicateSql: string, cutoff: string | number): Promise<number> => {
+            let total = 0;
+            while (true) {
+                const res = await this.pool.query(
+                    `DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM ${table} WHERE ${predicateSql} LIMIT $2)`,
+                    [cutoff, batchSize]
+                );
+                const count = res.rowCount ?? 0;
+                total += count;
+                if (count < batchSize) break;
+            }
+            return total;
+        };
+
+        const deletedCheckpoints = await deleteBatched("session_checkpoints", "created_at < $1", cutoffs.sessionCutoff);
+        const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);
+        const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
+        const deletedAuditLogs = await deleteBatched("admin_audit_logs", "created_at < $1", cutoffs.auditCutoff);
+        const deletedWebhookDeliveries = await deleteBatched("webhook_deliveries", "delivered_at < $1", cutoffs.sessionCutoff);
+        const deletedRateBuckets = await deleteBatched("rate_limit_buckets", "window_start < $1", cutoffs.rateBucketCutoffMs);
 
         return {
-            deleted_checkpoints: cp.rowCount ?? 0,
-            deleted_observations: obs.rowCount ?? 0,
-            deleted_call_logs: calls.rowCount ?? 0,
-            deleted_audit_logs: audit.rowCount ?? 0,
-            deleted_webhook_deliveries: whd.rowCount ?? 0,
-            deleted_rate_buckets: rl.rowCount ?? 0,
+            deleted_checkpoints: deletedCheckpoints,
+            deleted_observations: deletedObservations,
+            deleted_call_logs: deletedCallLogs,
+            deleted_audit_logs: deletedAuditLogs,
+            deleted_webhook_deliveries: deletedWebhookDeliveries,
+            deleted_rate_buckets: deletedRateBuckets,
             vacuum_executed: false, // PostgreSQL autovacuum manages MVCC space automatically
             timestamp: new Date().toISOString(),
         };

@@ -110,7 +110,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         }
     });
 
-    it("verifies indexed hot paths vs full table scans in runMaintenance via EXPLAIN QUERY PLAN", () => {
+    it("AG-005: uses retention indexes in EXPLAIN QUERY PLAN, caps metric_observations, and retries SQLITE_BUSY", async () => {
         const eqp = (sql: string, params: unknown[] = []): string[] =>
             (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]).map((r) => r.detail);
 
@@ -126,23 +126,76 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         );
         assert.ok(usagePlan.some((d) => d.includes("COVERING INDEX idx_call_logs_tenant")));
 
-        // Maintenance DELETEs scan entire tables because retention timestamp columns lack leading indexes
-        assert.ok(eqp("DELETE FROM call_logs WHERE called_at < ?", ["2026-01-01"]).some((d) => d.includes("SCAN call_logs")));
+        // Maintenance DELETEs use leading timestamp indexes instead of full table SCAN
+        assert.ok(
+            eqp("DELETE FROM call_logs WHERE called_at < ?", ["2026-01-01"]).some((d) =>
+                d.includes("USING INDEX idx_call_logs_called")
+            ),
+            "Expected idx_call_logs_called on call_logs"
+        );
         assert.ok(
             eqp("DELETE FROM metric_observations WHERE recorded_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("SCAN metric_observations")
-            )
+                d.includes("USING INDEX idx_metric_obs_recorded")
+            ),
+            "Expected idx_metric_obs_recorded on metric_observations"
         );
         assert.ok(
             eqp("DELETE FROM webhook_deliveries WHERE delivered_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("SCAN webhook_deliveries")
-            )
+                d.includes("USING INDEX idx_webhook_deliveries_delivered")
+            ),
+            "Expected idx_webhook_deliveries_delivered on webhook_deliveries"
         );
         assert.ok(
             eqp("DELETE FROM session_checkpoints WHERE created_at < ?", ["2026-01-01"]).some((d) =>
-                d.includes("SCAN session_checkpoints")
-            )
+                d.includes("idx_session_checkpoints_created")
+            ),
+            "Expected idx_session_checkpoints_created on session_checkpoints"
         );
+
+        // Verify MAX_OBSERVATIONS_PER_METRIC bounds table growth + withSqliteBusyRetry recovers from transient busy lock
+        const sqliteMod: any = await import("../src/repositories/sqliteRepository.js");
+        assert.equal(typeof sqliteMod.withSqliteBusyRetry, "function", "Expected withSqliteBusyRetry export");
+        let attempts = 0;
+        const val = sqliteMod.withSqliteBusyRetry(() => {
+            attempts++;
+            if (attempts < 2) {
+                const err: any = new Error("database is locked");
+                err.code = "SQLITE_BUSY";
+                throw err;
+            }
+            return "recovered";
+        });
+        assert.equal(val, "recovered");
+        assert.equal(attempts, 2);
+
+        const prevCap = process.env.MAX_OBSERVATIONS_PER_METRIC;
+        process.env.MAX_OBSERVATIONS_PER_METRIC = "10";
+        const { recordAndUpdateBaselineAtomicAsync } = await import("../src/utils/metricStore.js");
+        const { tenantContextStorage } = await import("../src/utils/auth.js");
+        const tid = `obs-cap-${Date.now()}`;
+        try {
+            await tenantContextStorage.run({ tenant_id: tid, project_id: "p1", env: "development", rate_limit: 10000 }, async () => {
+                for (let i = 0; i < 25; i++) {
+                    await recordAndUpdateBaselineAtomicAsync({
+                        metricName: "bounded_metric",
+                        value: i + 1,
+                        defaultWindowSize: 20,
+                        outlierSigmaFactor: 3.5,
+                        minActiveSamples: 50,
+                        staleDays: 7,
+                    });
+                }
+            });
+            const rowCount = (
+                db.prepare("SELECT COUNT(*) AS c FROM metric_observations WHERE tenant_id = ?").get(tid) as { c: number }
+            ).c;
+            assert.ok(rowCount <= 10, `Expected <= 10 stored observations, got ${rowCount}`);
+        } finally {
+            if (prevCap === undefined) delete process.env.MAX_OBSERVATIONS_PER_METRIC;
+            else process.env.MAX_OBSERVATIONS_PER_METRIC = prevCap;
+            db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tid);
+            db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ?").run(tid);
+        }
     });
 
     it("confirms partial tenant_id FK enforcement and SQLITE_BUSY throw under exclusive writer contention", async () => {
