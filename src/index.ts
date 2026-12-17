@@ -481,7 +481,64 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     cors({ origin: resolvedOrigin })(req, res, next);
 });
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
-app.use(express.json({ limit: "2mb" }));
+
+const MAX_JSON_BODY_DEPTH = 64;
+
+function exceedsJsonNestingDepth(buf: Buffer, maxDepth: number): boolean {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (b === 0x5c /* \\ */) {
+                escaped = true;
+            } else if (b === 0x22 /* " */) {
+                inString = false;
+            }
+            continue;
+        }
+        if (b === 0x22 /* " */) {
+            inString = true;
+        } else if (b === 0x7b /* { */ || b === 0x5b /* [ */) {
+            depth++;
+            if (depth > maxDepth) {
+                return true;
+            }
+        } else if (b === 0x7d /* } */ || b === 0x5d /* ] */) {
+            if (depth > 0) depth--;
+        }
+    }
+    return false;
+}
+
+app.use(
+    express.json({
+        limit: "2mb",
+        verify: (_req, _res, buf) => {
+            if (exceedsJsonNestingDepth(buf, MAX_JSON_BODY_DEPTH)) {
+                throw Object.assign(
+                    new Error(`JSON nesting depth exceeds maximum of ${MAX_JSON_BODY_DEPTH} levels.`),
+                    { type: "entity.depth.exceeded" }
+                );
+            }
+        },
+    })
+);
+
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (err?.type === "entity.depth.exceeded") {
+        res.status(400).json({
+            error: "JSON_DEPTH_EXCEEDED",
+            message: `JSON nesting depth exceeds maximum allowed depth of ${MAX_JSON_BODY_DEPTH} levels.`,
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    next(err);
+});
 
 // Reject array/object query parameters (e.g., ?tenant_id=a&tenant_id=b) with 400
 app.use((req: Request, res: Response, next: NextFunction) => {

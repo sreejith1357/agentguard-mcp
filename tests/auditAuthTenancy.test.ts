@@ -563,4 +563,50 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tid);
         }
     });
+
+    it("AG-016: rejects JSON request bodies nested deeper than 64 levels with HTTP 400", async () => {
+        // 70 nested objects: { "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "d": ... } }
+        let nested: Record<string, unknown> = { leaf: true };
+        for (let i = 0; i < 68; i++) {
+            nested = { a: nested };
+        }
+        const deepRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${API_KEY}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/list",
+                params: nested,
+            }),
+        });
+        assert.equal(deepRes.status, 400);
+        const deepBody: any = await deepRes.json();
+        assert.equal(deepBody.error, "JSON_DEPTH_EXCEEDED");
+
+        // Exactly 64 levels (root=1, params=2, 62 nested objects=64) must NOT be rejected for depth
+        let okNested: Record<string, unknown> = { leaf: true };
+        for (let i = 0; i < 61; i++) {
+            okNested = { a: okNested };
+        }
+        const okRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${API_KEY}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/list",
+                params: okNested,
+            }),
+        });
+        assert.equal(okRes.status, 200);
+    });
 });
