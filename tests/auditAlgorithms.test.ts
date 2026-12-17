@@ -404,7 +404,7 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
         }
     });
 
-    it("reproduces HALF_OPEN concurrent probe stampede and non-atomic reset_circuit overwrite race", async () => {
+    it("AG-023: grants single probe_leased token on concurrent HALF_OPEN transitions (and documents reset_circuit race)", async () => {
         const tools = createToolHarness();
         const tid = `${TENANT_NS}-cb-race`;
 
@@ -415,7 +415,7 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                 opened_at: new Date(Date.now() - 65_000).toISOString(),
             });
 
-            // Concurrent callers all get told to probe (no single-probe lease)
+            // Concurrent callers: exactly one receives the HALF_OPEN probe lease; others are told to wait
             const results = await Promise.all([
                 tools.call("get_circuit_state", { tool_name: "probe_svc", check_cooldown: true }),
                 tools.call("get_circuit_state", { tool_name: "probe_svc", check_cooldown: true }),
@@ -425,6 +425,12 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                 results.map((r) => r.data.state),
                 ["HALF_OPEN", "HALF_OPEN", "HALF_OPEN"]
             );
+            const leased = results.filter((r) => r.data.probe_leased === true);
+            const waiting = results.filter((r) => r.data.probe_leased === false && r.data.probe_in_flight === true);
+            assert.equal(leased.length, 1, "Expected strictly one caller to acquire the HALF_OPEN probe lease");
+            assert.equal(waiting.length, 2, "Expected concurrent callers to be blocked from stampeding HALF_OPEN");
+            assert.match(leased[0].data.recommendation, /call once/i);
+            assert.match(waiting[0].data.recommendation, /already in flight/i);
 
             // reset_circuit read-then-upsert interleaving overwrites concurrent report_tool_result trip to OPEN
             await upsertCircuitAsync("reset_race_svc", {

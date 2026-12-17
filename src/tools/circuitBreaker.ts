@@ -175,11 +175,16 @@ export function circuitBreakerTools(server: McpServer): void {
                     });
                 }
 
+                let probeLeased = false;
+
                 // Auto-transition OPEN → HALF_OPEN atomically if cooldown has elapsed
                 if (check_cooldown && circuit.state === "OPEN" && circuit.opened_at) {
                     const transition = await tryTransitionOpenToHalfOpenAsync(tool_name, COOLDOWN_SECONDS);
                     if (transition.row) {
                         circuit = transition.row;
+                    }
+                    if (transition.transitioned) {
+                        probeLeased = true;
                     }
                 } else if (check_cooldown && circuit.state === "HALF_OPEN" && circuit.half_opened_at) {
                     // Recover stale HALF_OPEN probes atomically
@@ -195,11 +200,14 @@ export function circuitBreakerTools(server: McpServer): void {
                     seconds_until_half_open = Math.max(0, Math.ceil(COOLDOWN_SECONDS - elapsedSeconds));
                 }
 
-                const recommendations: Record<CircuitState, string> = {
-                    CLOSED: "✅ Circuit is healthy — proceed normally",
-                    OPEN: "🔴 Circuit is OPEN — do not call this tool",
-                    HALF_OPEN: "🟡 Circuit is testing — call once and report result",
-                };
+                const recommendation =
+                    circuit.state === "CLOSED"
+                        ? "✅ Circuit is healthy — proceed normally"
+                        : circuit.state === "OPEN"
+                        ? "🔴 Circuit is OPEN — do not call this tool"
+                        : probeLeased
+                        ? "🟡 Circuit is testing — call once and report result"
+                        : "🟠 HALF_OPEN probe already in flight — wait before calling this tool";
 
                 return buildResponse({
                     tool_name,
@@ -210,6 +218,9 @@ export function circuitBreakerTools(server: McpServer): void {
                     last_success_at: circuit.last_success_at,
                     opened_at: circuit.opened_at,
                     half_opened_at: circuit.half_opened_at,
+                    ...(circuit.state === "HALF_OPEN"
+                        ? { probe_leased: probeLeased, ...(!probeLeased ? { probe_in_flight: true } : {}) }
+                        : {}),
                     ...(circuit.last_error ? { last_error: circuit.last_error } : {}),
                     ...(circuit.last_response_time_ms !== null && circuit.last_response_time_ms !== undefined
                         ? { last_response_time_ms: circuit.last_response_time_ms }
@@ -217,7 +228,7 @@ export function circuitBreakerTools(server: McpServer): void {
                     ...(seconds_until_half_open !== undefined && { seconds_until_half_open }),
                     failure_threshold: FAILURE_THRESHOLD,
                     cooldown_seconds: COOLDOWN_SECONDS,
-                    recommendation: recommendations[circuit.state],
+                    recommendation,
                     timestamp: now,
                 });
             } catch (error) {
