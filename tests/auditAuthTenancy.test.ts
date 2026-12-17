@@ -303,18 +303,47 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.ok(parB.entries.every((e: any) => e.content.startsWith("only-B-")));
     });
 
-    it("AG-001: fails closed when HTTP tenant context is missing (no default-tenant fallback)", async () => {
-        const setStrict = (authMod as any).setRequireExplicitTenantContext;
-        assert.equal(typeof setStrict, "function", "Expected setRequireExplicitTenantContext helper to exist");
-        setStrict(true);
+    it("AG-001: fails closed with MissingTenantContextError in HTTP mode, allows default-tenant only in --stdio, and isolates two tenants", async () => {
+        // HTTP app loaded -> non-stdio getTenantContext() fails closed by default without needing startHttpMode()
+        assert.throws(
+            () => authMod.getTenantContext(),
+            (err: any) => err?.name === "MissingTenantContextError"
+        );
+
+        // --stdio mode explicitly permits default-tenant fallback
+        const prevTransport = process.env.MCP_TRANSPORT;
+        process.env.MCP_TRANSPORT = "stdio";
         try {
-            assert.throws(
-                () => authMod.getTenantContext(),
-                (err: any) => err?.name === "MissingTenantContextError"
-            );
+            const stdioCtx = authMod.getTenantContext();
+            assert.equal(stdioCtx.tenant_id, "default-tenant");
         } finally {
-            setStrict(false);
+            if (prevTransport === undefined) delete process.env.MCP_TRANSPORT;
+            else process.env.MCP_TRANSPORT = prevTransport;
         }
+
+        // Two-tenant HTTP regression: Tenant A and Tenant B execute in isolated contexts,
+        // and subsequent unauthenticated ingress fails closed (401 MISSING_TENANT_CONTEXT)
+        const ts = Date.now();
+        const tidA = `ag001-a-${ts}`;
+        const tidB = `ag001-b-${ts}`;
+        createTenant({ tenant_id: tidA, name: "AG001 Tenant A", plan: "free" });
+        createTenant({ tenant_id: tidB, name: "AG001 Tenant B", plan: "free" });
+        const keyA = createApiKey({ tenant_id: tidA, name: "kA" }).key;
+        const keyB = createApiKey({ tenant_id: tidB, name: "kB" }).key;
+
+        const [resA, resB] = await Promise.all([
+            callToolAs(keyA, "log_checkpoint", { session_id: `s-${ts}`, checkpoint_type: "reasoning", content: "iso-A" }),
+            callToolAs(keyB, "log_checkpoint", { session_id: `s-${ts}`, checkpoint_type: "reasoning", content: "iso-B" }),
+        ]);
+        assert.equal(resA.logged, true);
+        assert.equal(resB.logged, true);
+
+        const histA = await callToolAs(keyA, "get_session_history", { session_id: `s-${ts}` });
+        const histB = await callToolAs(keyB, "get_session_history", { session_id: `s-${ts}` });
+        assert.equal(histA.entries.length, 1);
+        assert.equal(histA.entries[0].content, "iso-A");
+        assert.equal(histB.entries.length, 1);
+        assert.equal(histB.entries[0].content, "iso-B");
 
         let statusCode = 200;
         let jsonBody: any = null;

@@ -213,6 +213,25 @@ export function getTenantContext(): TenantIdentity {
 }
 
 /**
+ * Resolves `(tenant_id, project_id)` without requiring ALS context when both IDs
+ * are explicitly supplied (e.g., cross-tenant /admin routes), while still failing
+ * closed via `getTenantContext()` if either ID is omitted.
+ */
+export function resolveTenantScope(
+    tenantId?: string,
+    projectId?: string
+): { tenant_id: string; project_id: string } {
+    if (tenantId !== undefined && projectId !== undefined) {
+        return { tenant_id: tenantId, project_id: projectId };
+    }
+    const ctx = getTenantContext();
+    return {
+        tenant_id: tenantId ?? ctx.tenant_id,
+        project_id: projectId ?? ctx.project_id,
+    };
+}
+
+/**
  * Constant-time UTF-8 string comparison to avoid length/byte timing leaks.
  */
 function safeTokenEqual(a: string, b: string): boolean {

@@ -11,7 +11,7 @@ import type { Request, Response } from "express";
 import { logCallAsync } from "../utils/callLogger.js";
 import { checkTenantRateLimitAsync } from "../utils/rateLimiter.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
-import type { TenantIdentity } from "../utils/auth.js";
+import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js";
 
 export interface ExtractedRpcBatch {
     items: any[];
@@ -125,7 +125,10 @@ export function attachMcpCallTelemetry(
     toolCallNames: string[]
 ): void {
     const startTime = Date.now();
-    const tenantId = tenantCtx.tenant_id || "default-tenant";
+    if (!tenantCtx?.tenant_id) {
+        throw new MissingTenantContextError("Missing active tenant context for HTTP MCP telemetry.");
+    }
+    const tenantId = tenantCtx.tenant_id;
     const projectId = tenantCtx.project_id || "default-project";
     const env = tenantCtx.env || (process.env.AGENTGUARD_API_KEY ? "production" : "development");
 

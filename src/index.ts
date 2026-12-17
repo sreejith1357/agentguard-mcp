@@ -387,6 +387,9 @@ export function createMcpServer(): McpServer {
 }
 
 const server = createMcpServer();
+if (!(process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio")) {
+    setRequireExplicitTenantContext(true);
+}
 
 // ---------------------------------------------------------------------------
 // Express HTTP Application Setup

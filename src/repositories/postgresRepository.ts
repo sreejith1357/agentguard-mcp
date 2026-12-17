@@ -34,7 +34,7 @@ import type {
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { parseEnvInt } from "../utils/validation.js";
-import { getTenantContext } from "../utils/auth.js";
+import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
@@ -439,9 +439,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
     }
 
     async get(name: string, tenantId?: string, projectId?: string): Promise<CircuitRow | undefined> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
 
         const cached = this.getCached(key);
@@ -463,9 +461,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
     }
 
     async upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
 
@@ -544,9 +540,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
     }
 
     async recordResultAtomic(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> {
-        const ctx = getTenantContext();
-        const tid = params.tenantId ?? ctx.tenant_id;
-        const pid = params.projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.name);
 
         const result = await this.pool.runInTransaction(async (exec) => {
@@ -621,9 +615,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         tenantId?: string,
         projectId?: string
     ): Promise<AtomicCircuitTransitionResult> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
         const cutoffIso = new Date(Date.now() - cooldownSeconds * 1000).toISOString();
@@ -654,9 +646,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         tenantId?: string,
         projectId?: string
     ): Promise<AtomicCircuitTransitionResult> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
         const cutoffIso = new Date(Date.now() - halfOpenTimeoutSeconds * 1000).toISOString();
@@ -682,9 +672,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
     }
 
     async getAll(tenantId?: string, projectId?: string): Promise<CircuitRow[]> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const res = await this.pool.query<CircuitRow>(
             `SELECT * FROM circuit_breakers
              WHERE tenant_id = $1 AND project_id = $2
@@ -727,9 +715,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
     }
 
     async delete(name: string, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         this.cache.delete(this.getCacheKey(tid, pid, name));
         await this.pool.query(
             `DELETE FROM circuit_breakers WHERE tenant_id = $1 AND project_id = $2 AND name = $3`,
@@ -781,9 +767,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
 
         await this.pool.runInTransaction(async (exec) => {
@@ -805,9 +789,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async get(metricName: string, tenantId?: string, projectId?: string): Promise<BaselineRow | undefined> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
         const cached = this.getCached(key);
@@ -826,9 +808,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
         const now = new Date().toISOString();
 
@@ -896,9 +876,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> {
-        const ctx = getTenantContext();
-        const tid = params.tenantId ?? ctx.tenant_id;
-        const pid = params.projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.metricName);
 
         const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
@@ -971,9 +949,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
         await this.pool.query(
@@ -1011,9 +987,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): Promise<ObservationRow[]> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<ObservationRow>(
             `SELECT id, tenant_id, project_id, metric_name, value, recorded_at
@@ -1027,9 +1001,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async getObservationCount(metricName: string, tenantId?: string, projectId?: string): Promise<number> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<{ count: string | number }>(
             `SELECT COUNT(*)::int AS count
@@ -1041,9 +1013,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
     }
 
     async getStats(tenantId?: string, projectId?: string): Promise<{ total_metrics_tracked: number; confident_baselines: number }> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<{ total: string | number; confident: string | number | null }>(
             `SELECT
@@ -1109,9 +1079,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
     constructor(private pool: PostgresConnectionPool) {}
 
     async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
 
@@ -1145,9 +1113,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<PgCheckpointRow>(
             `SELECT * FROM session_checkpoints
@@ -1243,9 +1209,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
 
     async getLineageForFailures(sessionId: string, failedCheckpointIds: string[], tenantId?: string, projectId?: string): Promise<CheckpointEntry[]> {
         if (failedCheckpointIds.length === 0) return [];
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const placeholders = failedCheckpointIds.map((_, i) => `$${i + 4}`).join(",");
         const query = `
@@ -1271,9 +1235,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async countRecords(sessionId: string, tenantId?: string, projectId?: string): Promise<number> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<{ count: string | number }>(
             `SELECT COUNT(*)::int AS count FROM session_checkpoints
@@ -1284,9 +1246,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async getStats(tenantId?: string, projectId?: string): Promise<{ total_sessions: number; total_checkpoints: number }> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<{ total_sessions: string | number; total_checkpoints: string | number }>(
             `SELECT COUNT(DISTINCT session_id)::int AS total_sessions, COUNT(*)::int AS total_checkpoints

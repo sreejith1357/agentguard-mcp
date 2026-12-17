@@ -31,7 +31,7 @@ import type {
     AtomicBaselineUpdateParams,
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
-import { getTenantContext } from "../utils/auth.js";
+import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
@@ -125,9 +125,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     }
 
     get(name: string, tenantId?: string, projectId?: string): CircuitRow | undefined {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
 
         if (this.cache.has(key)) {
@@ -140,9 +138,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     }
 
     upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): void {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
 
@@ -177,9 +173,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     }
 
     recordResultAtomic(params: AtomicCircuitRecordParams): AtomicCircuitRecordResult {
-        const ctx = getTenantContext();
-        const tid = params.tenantId ?? ctx.tenant_id;
-        const pid = params.projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.name);
 
         const tx = db.transaction(() => {
@@ -208,9 +202,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         tenantId?: string,
         projectId?: string
     ): AtomicCircuitTransitionResult {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
 
         const tx = db.transaction(() => {
@@ -246,9 +238,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         tenantId?: string,
         projectId?: string
     ): AtomicCircuitTransitionResult {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
 
         const tx = db.transaction(() => {
@@ -280,9 +270,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     }
 
     getAll(tenantId?: string, projectId?: string): CircuitRow[] {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         return this.stmtGetAll.all(tid, pid);
     }
 
@@ -311,9 +299,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     }
 
     delete(name: string, tenantId?: string, projectId?: string): void {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
 
         this.cache.delete(key);
@@ -371,9 +357,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): void {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         withSqliteBusyRetry(() =>
             db.transaction(() => {
@@ -390,9 +374,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     get(metricName: string, tenantId?: string, projectId?: string): BaselineRow | undefined {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
         if (this.cache.has(key)) {
@@ -437,9 +419,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): void {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
         const now = new Date().toISOString();
 
@@ -473,9 +453,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): AtomicBaselineUpdateResult {
-        const ctx = getTenantContext();
-        const tid = params.tenantId ?? ctx.tenant_id;
-        const pid = params.projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.metricName);
 
         const tx = db.transaction(() => {
@@ -504,9 +482,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): void {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
         db.prepare("DELETE FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ?").run(tid, pid, metricName);
@@ -539,24 +515,18 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     }
 
     getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): ObservationRow[] {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         return this.stmtGetRecentObs.all(tid, pid, metricName, limit);
     }
 
     getObservationCount(metricName: string, tenantId?: string, projectId?: string): number {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const row = this.stmtCountObs.get(tid, pid, metricName);
         return row?.count ?? 0;
     }
 
     getStats(tenantId?: string, projectId?: string): { total_metrics_tracked: number; confident_baselines: number } {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const row = db
             .prepare<[string, string], { total: number; confident: number }>(
@@ -639,9 +609,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     );
 
     async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
 
@@ -669,9 +637,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const rows = this.stmtReadAll.all(tid, pid, sessionId) as CheckpointRow[];
         return rows.map((r) => mapRowToEntry(r) as unknown as T);
     }
@@ -744,9 +710,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
 
     getLineageForFailures(sessionId: string, failedCheckpointIds: string[], tenantId?: string, projectId?: string): CheckpointEntry[] {
         if (failedCheckpointIds.length === 0) return [];
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const placeholders = failedCheckpointIds.map(() => "?").join(",");
         const query = `
@@ -772,17 +736,13 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async countRecords(sessionId: string, tenantId?: string, projectId?: string): Promise<number> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const row = this.stmtCount.get(tid, pid, sessionId) as { count: number };
         return row?.count ?? 0;
     }
 
     async getStats(tenantId?: string, projectId?: string): Promise<{ total_sessions: number; total_checkpoints: number }> {
-        const ctx = getTenantContext();
-        const tid = tenantId ?? ctx.tenant_id;
-        const pid = projectId ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const row = this.stmtStats.get(tid, pid) as { total_sessions: number; total_checkpoints: number };
         return {
             total_sessions: row?.total_sessions || 0,

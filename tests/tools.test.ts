@@ -926,7 +926,7 @@ describe("MCP Server End-to-End Integration", () => {
             observation_count: 60,
             status: "degraded",
             winsorized_count: 30,
-        });
+        }, "default-tenant", "default-project");
         const degJson = await callTool("detect_anomaly", {
             value: 50,
             metric_name: degradedMetric,
