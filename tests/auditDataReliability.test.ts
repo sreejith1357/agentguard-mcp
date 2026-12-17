@@ -788,12 +788,12 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             cleanupDbFiles(tmpDb);
         }
 
-        // 2. Config validation gaps & SIGTERM drain with active SSE + keep-alive socket
+        // 2. AG-027 fail-fast config validation & SIGTERM drain with active SSE + keep-alive socket
         const port = await getFreePort();
         const sigDb = `/tmp/audit06-sig-${Date.now()}.db`;
         cleanupDbFiles(sigDb);
         try {
-            // Invalid STORAGE_BACKEND=typo_db does NOT fail fast and falls back to sqlite
+            // Invalid STORAGE_BACKEND=typo_db must fail fast with non-zero exit and never create SQLite DB
             const badBackendPort = await getFreePort();
             const badDb = `/tmp/audit06-bad-backend-${Date.now()}.db`;
             const badProc = spawn(process.execPath, ["dist/index.js"], {
@@ -807,12 +807,77 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 },
                 stdio: ["ignore", "pipe", "pipe"],
             });
-            await new Promise((r) => setTimeout(r, 500));
-            assert.equal(badProc.exitCode, null);
-            assert.equal(fs.existsSync(badDb), true);
-            badProc.kill("SIGKILL");
-            await new Promise((r) => badProc.on("close", r));
+            const badBackendExit = await new Promise<number | null>((resolve) => {
+                const timer = setTimeout(() => {
+                    badProc.kill("SIGKILL");
+                    resolve(null);
+                }, 1500);
+                badProc.on("close", (code) => {
+                    clearTimeout(timer);
+                    resolve(code);
+                });
+            });
+            assert.ok(badBackendExit !== null && badBackendExit !== 0, `Expected fail-fast exit for typo_db, got ${badBackendExit}`);
+            assert.equal(fs.existsSync(badDb), false, "Expected invalid STORAGE_BACKEND not to create SQLite file");
             cleanupDbFiles(badDb);
+
+            // Invalid PORT=notaport must fail fast with non-zero exit
+            const badPortProc = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    ...process.env,
+                    HOST: "127.0.0.1",
+                    PORT: "notaport",
+                    AGENTGUARD_DB_PATH: badDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            const badPortExit = await new Promise<number | null>((resolve) => {
+                const timer = setTimeout(() => {
+                    badPortProc.kill("SIGKILL");
+                    resolve(null);
+                }, 1500);
+                badPortProc.on("close", (code) => {
+                    clearTimeout(timer);
+                    resolve(code);
+                });
+            });
+            assert.ok(badPortExit !== null && badPortExit !== 0, `Expected fail-fast exit for PORT=notaport, got ${badPortExit}`);
+            assert.equal(fs.existsSync(badDb), false);
+
+            // Unreachable STORAGE_BACKEND=postgres must fail fast before listening (await pg connect)
+            const pgFailPort = await getFreePort();
+            const pgFailProc = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    ...process.env,
+                    HOST: "127.0.0.1",
+                    PORT: String(pgFailPort),
+                    STORAGE_BACKEND: "postgres",
+                    DATABASE_URL: "postgres://127.0.0.1:59999/agentguard",
+                    AGENTGUARD_DB_PATH: badDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            const pgFailExit = await new Promise<number | null>((resolve) => {
+                const timer = setTimeout(() => {
+                    pgFailProc.kill("SIGKILL");
+                    resolve(null);
+                }, 7000);
+                pgFailProc.on("close", (code) => {
+                    clearTimeout(timer);
+                    resolve(code);
+                });
+            });
+            assert.ok(pgFailExit !== null && pgFailExit !== 0, `Expected fail-fast exit for unreachable postgres, got ${pgFailExit}`);
+            assert.equal(fs.existsSync(badDb), false, "Expected postgres startup failure not to initialize SQLite DB");
+
+            const valMod: any = await import("../src/utils/validation.js");
+            assert.equal(typeof valMod.validateStartupEnv, "function");
+            assert.throws(() => valMod.validateStartupEnv({ STORAGE_BACKEND: "mysql" }));
+            assert.throws(() => valMod.validateStartupEnv({ PORT: "notaport" }));
+            assert.throws(() => valMod.validateStartupEnv({ PORT: "70000" }));
+            assert.throws(() => valMod.validateStartupEnv({ STORAGE_BACKEND: "postgres", DATABASE_URL: "not-a-url" }));
 
             // Real server SIGTERM drain with keep-alive, SSE stream, and /readyz returning 503 during drain
             const srv = spawn(process.execPath, ["dist/index.js"], {

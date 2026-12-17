@@ -21,48 +21,63 @@ import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
 // CJS __dirname = dist/db/ or src/db/ depending on dev vs prod
 // ---------------------------------------------------------------------------
 
-const rawDbPath = process.env.AGENTGUARD_DB_PATH || process.env.DB_PATH || path.resolve(__dirname, "..", "..", "agentguard.db");
-
-let DB_PATH = rawDbPath;
-if (fs.existsSync(rawDbPath) && fs.statSync(rawDbPath).isDirectory()) {
-    DB_PATH = path.join(rawDbPath, "agentguard.sqlite");
-}
-
-const dbDir = path.dirname(DB_PATH);
-if (!fs.existsSync(dbDir)) {
-    fs.mkdirSync(dbDir, { recursive: true });
-}
-
 // ---------------------------------------------------------------------------
-// Open database
+// Lazy database handle — opened & migrated only when SQLite is actually used
 // ---------------------------------------------------------------------------
 
-const db = new Database(DB_PATH);
-
-// Busy timeout of 5000ms for concurrent writer safety
-db.pragma("busy_timeout = 5000");
-
-// Set auto_vacuum = INCREMENTAL before WAL initialization or table creation (brand-new DBs)
-db.pragma("auto_vacuum = INCREMENTAL");
-
-// WAL mode for concurrent read performance and crash safety
-db.pragma("journal_mode = WAL");
-
-// Enforce relational integrity on all foreign key constraints
-db.pragma("foreign_keys = ON");
-
-// ---------------------------------------------------------------------------
-// Schema initialisation & migration tracking
-// ---------------------------------------------------------------------------
-
+let _db: Database.Database | null = null;
 let schemaInitialized = false;
+
+export function isSqliteOpened(): boolean {
+    return _db !== null;
+}
+
+function resolveDbPath(): string {
+    const rawDbPath = process.env.AGENTGUARD_DB_PATH || process.env.DB_PATH || path.resolve(__dirname, "..", "..", "agentguard.db");
+    let targetPath = rawDbPath;
+    if (fs.existsSync(rawDbPath) && fs.statSync(rawDbPath).isDirectory()) {
+        targetPath = path.join(rawDbPath, "agentguard.sqlite");
+    }
+    const dbDir = path.dirname(targetPath);
+    if (!fs.existsSync(dbDir)) {
+        fs.mkdirSync(dbDir, { recursive: true });
+    }
+    return targetPath;
+}
+
+function ensureRawSqliteOpened(): Database.Database {
+    if (_db) return _db;
+
+    const instance = new Database(resolveDbPath());
+    // Busy timeout of 5000ms for concurrent writer safety
+    instance.pragma("busy_timeout = 5000");
+    // Set auto_vacuum = INCREMENTAL before WAL initialization or table creation (brand-new DBs)
+    instance.pragma("auto_vacuum = INCREMENTAL");
+    // WAL mode for concurrent read performance and crash safety
+    instance.pragma("journal_mode = WAL");
+    // Enforce relational integrity on all foreign key constraints
+    instance.pragma("foreign_keys = ON");
+
+    _db = instance;
+    return instance;
+}
+
+const db = new Proxy({} as Database.Database, {
+    get(_target, prop) {
+        initializeDatabase();
+        const real = _db!;
+        const val = Reflect.get(real, prop);
+        return typeof val === "function" ? val.bind(real) : val;
+    },
+});
 
 function ensureColumnsExist(
     table: string,
-    columns: { name: string; type: string; defaultVal?: string; notNull?: boolean }[]
+    columns: { name: string; type: string; defaultVal?: string; notNull?: boolean }[],
+    database: Database.Database = ensureRawSqliteOpened()
 ): void {
     try {
-        const tableInfo = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+        const tableInfo = database.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
         const existing = new Set(tableInfo.map((col) => col.name));
 
         for (const col of columns) {
@@ -72,20 +87,20 @@ function ensureColumnsExist(
                     : col.defaultVal !== undefined
                         ? ` DEFAULT '${col.defaultVal}'`
                         : "";
-                db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.type}${nullClause}`);
+                database.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.type}${nullClause}`);
             }
         }
     } catch { /* ignore if table doesn't exist yet */ }
 }
 
-function migrateLegacyCircuitBreakers(): void {
-    const cbInfo = db.prepare(`PRAGMA table_info(circuit_breakers)`).all() as { name: string }[];
+function migrateLegacyCircuitBreakers(database: Database.Database): void {
+    const cbInfo = database.prepare(`PRAGMA table_info(circuit_breakers)`).all() as { name: string }[];
     if (cbInfo.length === 0 || cbInfo.some((c) => c.name === "tenant_id")) return;
 
     const cols = new Set(cbInfo.map((c) => c.name));
     const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
 
-    db.exec(`
+    database.exec(`
         DROP TABLE IF EXISTS circuit_breakers_v2;
         CREATE TABLE circuit_breakers_v2 (
             tenant_id               TEXT NOT NULL DEFAULT 'default-tenant',
@@ -131,14 +146,14 @@ function migrateLegacyCircuitBreakers(): void {
     `);
 }
 
-function migrateLegacyMetricBaselines(): void {
-    const mbInfo = db.prepare(`PRAGMA table_info(metric_baselines)`).all() as { name: string }[];
+function migrateLegacyMetricBaselines(database: Database.Database): void {
+    const mbInfo = database.prepare(`PRAGMA table_info(metric_baselines)`).all() as { name: string }[];
     if (mbInfo.length === 0 || mbInfo.some((c) => c.name === "tenant_id")) return;
 
     const cols = new Set(mbInfo.map((c) => c.name));
     const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
 
-    db.exec(`
+    database.exec(`
         DROP TABLE IF EXISTS metric_baselines_v2;
         CREATE TABLE metric_baselines_v2 (
             tenant_id         TEXT NOT NULL DEFAULT 'default-tenant',
@@ -185,9 +200,9 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         version: "001_legacy_tenant_backfill",
         description: "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
         transactional: true,
-        up() {
-            migrateLegacyCircuitBreakers();
-            migrateLegacyMetricBaselines();
+        up(database) {
+            migrateLegacyCircuitBreakers(database);
+            migrateLegacyMetricBaselines(database);
         },
     },
     {
@@ -650,20 +665,19 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
 ];
 
 export function initializeDatabase(force: boolean = false): void {
+    const rawDb = ensureRawSqliteOpened();
     if (schemaInitialized && !force) return;
-    runSqliteMigrations(db, SQLITE_MIGRATIONS);
+    runSqliteMigrations(rawDb, SQLITE_MIGRATIONS);
     schemaInitialized = true;
 }
 
-// Run immediately when the module is first imported
-initializeDatabase();
-
-/** Execute a SQLite WAL checkpoint safely (no-op if DB is closed). */
+/** Execute a SQLite WAL checkpoint safely (no-op if DB is unopened or closed). */
 export function runWalCheckpoint(
     mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"
 ): void {
+    if (!_db) return;
     try {
-        db.pragma(`wal_checkpoint(${mode})`);
+        _db.pragma(`wal_checkpoint(${mode})`);
     } catch {
         /* non-fatal if closed or transiently locked */
     }

@@ -7,7 +7,7 @@
  * Performs connection pooling, health probes, and automatic reconnect logic.
  */
 
-import db from "../db/schema.js";
+import db, { initializeDatabase } from "../db/schema.js";
 import type {
     ICircuitBreakerRepository,
     IBaselineRepository,
@@ -43,13 +43,17 @@ export class RepositoryFactory {
     private pgPool?: PostgresConnectionPool;
 
     private constructor() {
-        const envBackend = (process.env.STORAGE_BACKEND || "sqlite").toLowerCase();
-        this.backend = envBackend === "postgres" ? "postgres" : "sqlite";
+        const rawBackend = process.env.STORAGE_BACKEND?.trim().toLowerCase();
+        if (rawBackend && rawBackend !== "sqlite" && rawBackend !== "postgres") {
+            throw new Error(
+                `Invalid STORAGE_BACKEND "${process.env.STORAGE_BACKEND}". Expected "sqlite" or "postgres".`
+            );
+        }
+        this.backend = rawBackend === "postgres" ? "postgres" : "sqlite";
 
         if (this.backend === "postgres") {
             const pgUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
             this.pgPool = new PostgresConnectionPool(pgUrl);
-            this.pgPool.connect().catch((err) => console.error("[AgentGuard] PostgreSQL connect error:", err));
 
             this.cbRepo = new PostgresCircuitBreakerRepository(this.pgPool);
             this.baselineRepo = new PostgresBaselineRepository(this.pgPool);
@@ -61,6 +65,25 @@ export class RepositoryFactory {
             this.traceRepo = new SqliteCausalTraceRepository();
             this.controlPlaneRepo = new SqliteControlPlaneRepository();
         }
+    }
+
+    /**
+     * Initialize and verify readiness of the configured backend before serving traffic.
+     */
+    public async initialize(): Promise<void> {
+        if (this.backend === "postgres") {
+            if (!this.pgPool) {
+                throw new Error("PostgreSQL connection pool was not initialized");
+            }
+            const ok = await this.pgPool.connect();
+            if (!ok) {
+                throw new Error(
+                    `Failed to connect to PostgreSQL backend: ${this.pgPool.getLastError() || "connection refused"}`
+                );
+            }
+            return;
+        }
+        initializeDatabase();
     }
 
     public static getInstance(): RepositoryFactory {

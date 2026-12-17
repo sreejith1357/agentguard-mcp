@@ -24,7 +24,7 @@ import { causalChainTools } from "./tools/causalChain.js";
 import { adaptiveBaselineTools } from "./tools/adaptiveBaseline.js";
 
 // Infrastructure & Utilities
-import { initializeDatabase, runWalCheckpoint } from "./db/schema.js";
+import { isSqliteOpened, runWalCheckpoint } from "./db/schema.js";
 import db from "./db/schema.js";
 import { RepositoryFactory } from "./repositories/factory.js";
 import { getStorageStats } from "./utils/storage.js";
@@ -77,7 +77,7 @@ import {
 } from "./utils/webhookDispatcher.js";
 import { logAdminActionAsync, listAdminAuditLogsAsync } from "./utils/auditLogger.js";
 import { attachMcpCallTelemetry, enforceHttpMcpGovernance, isToolAllowedByScopes } from "./middleware/requestLogger.js";
-import { parseEnvInt } from "./utils/validation.js";
+import { parseEnvInt, validateStartupEnv } from "./utils/validation.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
 export const SERVER_VERSION = "3.2.0";
@@ -1469,20 +1469,23 @@ export function applyHttpServerTimeouts(srv: {
 
 async function startStdioMode(): Promise<void> {
     registerProcessErrorHooks();
+    validateStartupEnv(process.env);
     assertDistinctAuthKeys();
-    initializeDatabase();
+    await RepositoryFactory.getInstance().initialize();
     runDatabaseMaintenance().catch((err) => console.error("[AgentGuard] Maintenance error:", err));
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error(`[AgentGuard] ${SERVER_NAME} v${SERVER_VERSION} running on stdio transport`);
 }
 
-function startHttpMode(): void {
+async function startHttpMode(): Promise<void> {
     registerProcessErrorHooks();
+    const startupEnv = validateStartupEnv(process.env);
     assertDistinctAuthKeys();
     setRequireExplicitTenantContext(true);
-    initializeDatabase();
-    const activeBackend = RepositoryFactory.getInstance().getBackend();
+    const repoFactory = RepositoryFactory.getInstance();
+    await repoFactory.initialize();
+    const activeBackend = repoFactory.getBackend();
     console.log(`[AgentGuard] Storage schema verified (active backend: ${activeBackend.toUpperCase()})`);
     runDatabaseMaintenance().catch((err) =>
         console.error("[AgentGuard] Maintenance error:", err)
@@ -1505,8 +1508,8 @@ function startHttpMode(): void {
     }, walCheckpointIntervalMs);
     walCheckpointInterval.unref();
 
-    const PORT = parseInt(process.env.PORT || "3000", 10);
-    const HOST = process.env.HOST?.trim() || (process.env.AGENTGUARD_DEV_MODE === "true" ? "127.0.0.1" : "0.0.0.0");
+    const PORT = startupEnv.PORT;
+    const HOST = startupEnv.HOST || (process.env.AGENTGUARD_DEV_MODE === "true" ? "127.0.0.1" : "0.0.0.0");
     setServerListenHost(HOST);
 
     const boxWidth = 50;
@@ -1574,9 +1577,11 @@ function startHttpMode(): void {
         const closeHttpServer = () => {
             httpServer.close(async (err) => {
                 await RepositoryFactory.getInstance().close().catch(() => {});
-                try {
-                    db.close();
-                } catch { /* ignore if already closed */ }
+                if (isSqliteOpened()) {
+                    try {
+                        db.close();
+                    } catch { /* ignore if already closed */ }
+                }
                 if (err) {
                     console.error("[AgentGuard] Error during shutdown:", err);
                     process.exit(1);
@@ -1599,9 +1604,11 @@ function startHttpMode(): void {
                 .then(() => RepositoryFactory.getInstance().close())
                 .catch(() => {})
                 .finally(() => {
-                    try {
-                        db.close();
-                    } catch { /* ignore */ }
+                    if (isSqliteOpened()) {
+                        try {
+                            db.close();
+                        } catch { /* ignore */ }
+                    }
                     process.exit(1);
                 });
         }, 10_000 + drainGraceMs).unref();
@@ -1619,6 +1626,9 @@ if (require.main === module) {
             process.exit(1);
         });
     } else {
-        startHttpMode();
+        startHttpMode().catch((err) => {
+            console.error("[AgentGuard] Fatal startup error:", err instanceof Error ? err.message : String(err));
+            process.exit(1);
+        });
     }
 }

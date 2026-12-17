@@ -569,6 +569,10 @@ export class PostgresConnectionPool {
     isConnected(): boolean {
         return this.connected;
     }
+
+    getLastError(): string | undefined {
+        return this.lastError;
+    }
 }
 
 // ===========================================================================
