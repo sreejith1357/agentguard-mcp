@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP v2.1.0 — Multi-Tenant SQLite Database Layer
  *
@@ -40,16 +39,10 @@ if (!fs.existsSync(dbDir)) {
 const db = new Database(DB_PATH);
 
 // Busy timeout of 5000ms for concurrent writer safety
-db.pragma("timeout = 5000");
+db.pragma("busy_timeout = 5000");
 
-// Set auto_vacuum = INCREMENTAL before WAL initialization or table creation
+// Set auto_vacuum = INCREMENTAL before WAL initialization or table creation (brand-new DBs)
 db.pragma("auto_vacuum = INCREMENTAL");
-if (db.pragma("auto_vacuum", { simple: true }) !== 2) {
-    try {
-        db.pragma("auto_vacuum = INCREMENTAL");
-        db.exec("VACUUM;");
-    } catch { /* non-fatal if locked */ }
-}
 
 // WAL mode for concurrent read performance and crash safety
 db.pragma("journal_mode = WAL");
@@ -76,8 +69,8 @@ function ensureColumnsExist(
                 const nullClause = col.notNull && col.defaultVal !== undefined
                     ? ` NOT NULL DEFAULT '${col.defaultVal}'`
                     : col.defaultVal !== undefined
-                    ? ` DEFAULT '${col.defaultVal}'`
-                    : "";
+                        ? ` DEFAULT '${col.defaultVal}'`
+                        : "";
                 db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.type}${nullClause}`);
             }
         }
@@ -211,6 +204,29 @@ export function initializeDatabase(force: boolean = false): void {
             applied_at  TEXT NOT NULL
         )
     `);
+
+    // One-time VACUUM migration for existing databases created before auto_vacuum=INCREMENTAL
+    const autoVacuumMigration = db
+        .prepare(`SELECT 1 FROM schema_migrations WHERE version = ?`)
+        .get("002_auto_vacuum_incremental");
+    if (!autoVacuumMigration) {
+        try {
+            if (db.pragma("auto_vacuum", { simple: true }) !== 2) {
+                db.pragma("auto_vacuum = INCREMENTAL");
+                db.exec("VACUUM;");
+            }
+            db.prepare(`
+                INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
+                VALUES (?, ?, ?)
+            `).run(
+                "002_auto_vacuum_incremental",
+                "One-time VACUUM migration to enable auto_vacuum=INCREMENTAL on existing databases",
+                new Date().toISOString()
+            );
+        } catch {
+            /* non-fatal if DB is transiently locked; will retry on next startup */
+        }
+    }
     // -----------------------------------------------------------------------
     // Table: session_checkpoints
     // -----------------------------------------------------------------------
@@ -540,7 +556,7 @@ export function initializeDatabase(force: boolean = false): void {
     applyMigration(
         "3.2.0",
         "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
-        () => {}
+        () => { }
     );
 
     schemaInitialized = true;
@@ -548,6 +564,17 @@ export function initializeDatabase(force: boolean = false): void {
 
 // Run immediately when the module is first imported
 initializeDatabase();
+
+/** Execute a SQLite WAL checkpoint safely (no-op if DB is closed). */
+export function runWalCheckpoint(
+    mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"
+): void {
+    try {
+        db.pragma(`wal_checkpoint(${mode})`);
+    } catch {
+        /* non-fatal if closed or transiently locked */
+    }
+}
 
 export default db;
 

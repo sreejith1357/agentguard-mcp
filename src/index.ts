@@ -24,7 +24,7 @@ import { causalChainTools } from "./tools/causalChain.js";
 import { adaptiveBaselineTools } from "./tools/adaptiveBaseline.js";
 
 // Infrastructure & Utilities
-import { initializeDatabase } from "./db/schema.js";
+import { initializeDatabase, runWalCheckpoint } from "./db/schema.js";
 import db from "./db/schema.js";
 import { RepositoryFactory } from "./repositories/factory.js";
 import { getStorageStats } from "./utils/storage.js";
@@ -1459,6 +1459,15 @@ function startHttpMode(): void {
     }, 6 * 60 * 60 * 1000);
     maintenanceInterval.unref();
 
+    // Periodic SQLite WAL checkpoint to prevent unbounded WAL growth between maintenance runs
+    const walCheckpointIntervalMs = parseEnvInt("WAL_CHECKPOINT_INTERVAL_MS", 60_000, 10);
+    const walCheckpointInterval = setInterval(() => {
+        if (RepositoryFactory.getInstance().getBackend() === "sqlite") {
+            runWalCheckpoint("PASSIVE");
+        }
+    }, walCheckpointIntervalMs);
+    walCheckpointInterval.unref();
+
     const PORT = parseInt(process.env.PORT || "3000", 10);
     const HOST = process.env.HOST?.trim() || (process.env.AGENTGUARD_DEV_MODE === "true" ? "127.0.0.1" : "0.0.0.0");
     setServerListenHost(HOST);
@@ -1516,6 +1525,7 @@ function startHttpMode(): void {
         isShuttingDown = true;
         console.log(`\n[AgentGuard] Received ${signal}. Shutting down gracefully…`);
         clearInterval(maintenanceInterval);
+        clearInterval(walCheckpointInterval);
         clearInterval(sseReaperInterval);
         for (const session of sseSessions.values()) {
             session.server.close().catch(() => {});

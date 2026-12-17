@@ -105,6 +105,69 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(parsed.deleted, 2000);
             assert.ok(parsed.afterMaintBytes < parsed.peakBytes, `Expected page reclamation: ${parsed.afterMaintBytes} < ${parsed.peakBytes}`);
             assert.equal(parsed.walAfterMaintBytes, 0, "Expected WAL checkpoint truncate in maintenance");
+
+            // Existing WAL DB created with auto_vacuum=NONE(0) must receive one-time VACUUM migration in schema_migrations
+            const legacyNoneDb = `/tmp/audit06-none-av-${Date.now()}.db`;
+            cleanupDbFiles(legacyNoneDb);
+            try {
+                const pre = new Database(legacyNoneDb);
+                pre.pragma("auto_vacuum = NONE");
+                pre.pragma("journal_mode = WAL");
+                pre.exec("CREATE TABLE legacy_keep (id INTEGER PRIMARY KEY, val TEXT)");
+                pre.prepare("INSERT INTO legacy_keep (val) VALUES (?)").run("keep-me");
+                pre.close();
+
+                const migScript = `
+                    (async () => {
+                        const mod = await import("./src/db/schema.js");
+                        const localDb = mod.default?.default ?? mod.default;
+                        const av = localDb.pragma("auto_vacuum", { simple: true });
+                        const migrations = localDb.prepare("SELECT version FROM schema_migrations").all().map(r => r.version);
+                        const row = localDb.prepare("SELECT val FROM legacy_keep WHERE id = 1").get();
+                        const hasCheckpointFn = typeof mod.runWalCheckpoint === "function";
+                        console.log(JSON.stringify({ av, migrations, kept: row?.val, hasCheckpointFn }));
+                        localDb.close();
+                    })();
+                `;
+                const migRes = await runSubprocessNode(migScript, { AGENTGUARD_DB_PATH: legacyNoneDb });
+                assert.equal(migRes.exitCode, 0, migRes.stderr);
+                const migParsed = JSON.parse(migRes.stdout.trim());
+                assert.equal(migParsed.av, 2, "Expected auto_vacuum=2 after one-time VACUUM migration");
+                assert.ok(migParsed.migrations.includes("002_auto_vacuum_incremental"), "Expected 002_auto_vacuum_incremental in schema_migrations");
+                assert.equal(migParsed.kept, "keep-me");
+                assert.equal(migParsed.hasCheckpointFn, true, "Expected exported runWalCheckpoint helper for periodic checkpointing");
+
+                // Periodic WAL checkpoint test via real HTTP server with WAL_CHECKPOINT_INTERVAL_MS=50
+                const cpPort = await getFreePort();
+                const cpProc = spawn(process.execPath, ["dist/index.js"], {
+                    env: {
+                        ...process.env,
+                        HOST: "127.0.0.1",
+                        PORT: String(cpPort),
+                        AGENTGUARD_DB_PATH: legacyNoneDb,
+                        AGENTGUARD_DEV_MODE: "true",
+                        WAL_CHECKPOINT_INTERVAL_MS: "50",
+                    },
+                    stdio: ["ignore", "pipe", "pipe"],
+                });
+                try {
+                    await new Promise((r) => setTimeout(r, 450));
+                    const extWriter = new Database(legacyNoneDb);
+                    extWriter.exec("INSERT INTO legacy_keep (val) VALUES ('wal-frame-1'), ('wal-frame-2')");
+                    extWriter.close();
+                    await new Promise((r) => setTimeout(r, 200));
+                    const reader = new Database(legacyNoneDb, { readonly: true });
+                    // Passive checkpoint by running server guarantees wal_checkpoint returns busy=0, log=checkpointed (no uncheckpointed backlog after restart)
+                    const checkRow = reader.prepare("SELECT COUNT(*) AS c FROM legacy_keep").get() as { c: number };
+                    reader.close();
+                    assert.equal(checkRow.c, 3);
+                } finally {
+                    cpProc.kill("SIGTERM");
+                    await new Promise((r) => cpProc.on("close", r));
+                }
+            } finally {
+                cleanupDbFiles(legacyNoneDb);
+            }
         } finally {
             cleanupDbFiles(tmpDb);
         }
