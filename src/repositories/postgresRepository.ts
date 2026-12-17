@@ -13,20 +13,61 @@ import type {
     ICircuitBreakerRepository,
     IBaselineRepository,
     ICausalTraceRepository,
+    IControlPlaneRepository,
+    ControlPlaneTenantRecord,
+    ControlPlaneApiKeyRow,
+    ControlPlaneVerifiedKey,
+    ControlPlaneCallLogInput,
+    ControlPlaneUsageStats,
+    ControlPlaneWebhookRow,
+    ControlPlaneWebhookDelivery,
+    ControlPlaneAuditLog,
+    ControlPlaneMaintenanceResult,
     IDatabaseHealth,
     QueryHistoryOptions,
     QueryHistoryResult,
+    AtomicCircuitRecordParams,
+    AtomicCircuitRecordResult,
+    AtomicCircuitTransitionResult,
+    AtomicBaselineUpdateParams,
+    AtomicBaselineUpdateResult,
 } from "./interfaces.js";
+import { parseEnvInt } from "../utils/validation.js";
 import { getTenantContext } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { computeNextCircuitRow } from "../utils/circuitStore.js";
+import { computeNextBaselineRow } from "../utils/metricStore.js";
+
+const MAX_PG_L1_CACHE_SIZE = 10_000;
+
+function getPgL1CacheTtlMs(): number {
+    return parseEnvInt("PG_L1_CACHE_TTL_MS", 2000, 0, 300_000);
+}
+
+interface PgTimedCacheEntry<T> {
+    row: T | null;
+    cachedAt: number;
+}
+
+export interface PgClientExecutor {
+    query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
+    release(): void;
+}
 
 /** Minimal structural interface compatible with `pg.Pool` (and test mocks). */
 export interface PgQueryExecutor {
     query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
+    connect?(): Promise<PgClientExecutor>;
     end?(): Promise<void>;
 }
 
-const POSTGRES_SCHEMA_SQL = `
+export const POSTGRES_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version     TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    applied_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS session_checkpoints (
     checkpoint_id        TEXT PRIMARY KEY,
     tenant_id            TEXT NOT NULL DEFAULT 'default-tenant',
@@ -97,6 +138,97 @@ CREATE TABLE IF NOT EXISTS metric_baselines (
     updated_at        TEXT NOT NULL,
     PRIMARY KEY (tenant_id, project_id, metric_name)
 );
+
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id     TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    plan          TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'starter', 'pro', 'team')),
+    monthly_quota INTEGER NOT NULL DEFAULT 1000,
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    created_at    TEXT NOT NULL,
+    email         TEXT,
+    notes         TEXT
+);
+
+INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', '${new Date().toISOString()}')
+ON CONFLICT (tenant_id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id           TEXT PRIMARY KEY,
+    tenant_id    TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    key_hash     TEXT NOT NULL UNIQUE,
+    prefix       TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at   TEXT,
+    scopes_json  TEXT,
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_api_keys_hash ON api_keys(key_hash);
+CREATE INDEX IF NOT EXISTS idx_pg_api_keys_tenant ON api_keys(tenant_id);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    url         TEXT NOT NULL,
+    secret      TEXT NOT NULL,
+    events_json TEXT NOT NULL,
+    is_active   BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_webhooks_tenant ON webhooks(tenant_id);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id            TEXT PRIMARY KEY,
+    webhook_id    TEXT NOT NULL,
+    tenant_id     TEXT NOT NULL,
+    event         TEXT NOT NULL,
+    status_code   INTEGER,
+    success       BOOLEAN NOT NULL DEFAULT FALSE,
+    attempt       INTEGER NOT NULL DEFAULT 1,
+    error_message TEXT,
+    delivered_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_webhook_deliveries_tenant ON webhook_deliveries(tenant_id, delivered_at DESC);
+
+CREATE TABLE IF NOT EXISTS call_logs (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL,
+    project_id       TEXT NOT NULL,
+    env              TEXT NOT NULL,
+    tool_name        TEXT NOT NULL,
+    success          BOOLEAN NOT NULL DEFAULT TRUE,
+    response_time_ms DOUBLE PRECISION,
+    error_code       TEXT,
+    called_at        TEXT NOT NULL,
+    month_key        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant ON call_logs(tenant_id, month_key);
+CREATE INDEX IF NOT EXISTS idx_pg_call_logs_month ON call_logs(month_key);
+CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tool ON call_logs(tenant_id, tool_name);
+
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    tenant_id    TEXT PRIMARY KEY,
+    window_start BIGINT NOT NULL,
+    count        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    id          TEXT PRIMARY KEY,
+    action      TEXT NOT NULL,
+    tenant_id   TEXT,
+    details     TEXT,
+    ip_address  TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
 `;
 
 export class PostgresConnectionPool {
@@ -113,16 +245,31 @@ export class PostgresConnectionPool {
             process.env.DATABASE_URL ||
             process.env.POSTGRES_URL ||
             "postgres://localhost:5432/agentguard";
-        this.maxPoolSize = maxPoolSize;
+        this.maxPoolSize = parseEnvInt("PG_POOL_MAX", maxPoolSize, 1, 200);
 
         if (customPool) {
             this.pool = customPool;
         } else {
+            const sslMode = (process.env.PGSSLMODE || "").toLowerCase();
+            const useSsl =
+                process.env.DATABASE_SSL === "true" ||
+                (sslMode !== "" && sslMode !== "disable") ||
+                (/sslmode=(require|verify-ca|verify-full|no-verify)/i.test(this.connectionString));
+
             const config: PoolConfig = {
                 connectionString: this.connectionString,
                 max: this.maxPoolSize,
                 idleTimeoutMillis: 30_000,
                 connectionTimeoutMillis: 5_000,
+                ...(useSsl
+                    ? {
+                          ssl: {
+                              rejectUnauthorized:
+                                  process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" &&
+                                  sslMode !== "no-verify",
+                          },
+                      }
+                    : {}),
             };
             this.pool = new Pool(config);
         }
@@ -136,6 +283,36 @@ export class PostgresConnectionPool {
             }
         }
         return this.pool.query<R>(text, values);
+    }
+
+    hasTransactionalClients(): boolean {
+        return typeof this.pool.connect === "function";
+    }
+
+    async runInTransaction<T>(fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>): Promise<T> {
+        if (!this.connected) {
+            const ok = await this.connect();
+            if (!ok) {
+                throw new Error(this.lastError || "PostgreSQL connection pool is offline");
+            }
+        }
+
+        if (typeof this.pool.connect === "function") {
+            const client = await this.pool.connect();
+            try {
+                await client.query("BEGIN");
+                const result = await fn(client);
+                await client.query("COMMIT");
+                return result;
+            } catch (err) {
+                await client.query("ROLLBACK").catch(() => {});
+                throw err;
+            } finally {
+                client.release();
+            }
+        }
+
+        return fn(this.pool);
     }
 
     async connect(): Promise<boolean> {
@@ -205,12 +382,37 @@ export class PostgresConnectionPool {
 // ===========================================================================
 
 export class PostgresCircuitBreakerRepository implements ICircuitBreakerRepository {
-    private cache = new Map<string, CircuitRow | null>();
+    private cache = new Map<string, PgTimedCacheEntry<CircuitRow>>();
 
     constructor(private pool: PostgresConnectionPool) {}
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
+    }
+
+    private getCached(key: string): CircuitRow | null | undefined {
+        const ttlMs = getPgL1CacheTtlMs();
+        if (ttlMs <= 0) {
+            this.cache.clear();
+            return undefined;
+        }
+        const entry = this.cache.get(key);
+        if (!entry) return undefined;
+        if (Date.now() - entry.cachedAt > ttlMs) {
+            this.cache.delete(key);
+            return undefined;
+        }
+        return entry.row;
+    }
+
+    private setCached(key: string, row: CircuitRow | null): void {
+        const ttlMs = getPgL1CacheTtlMs();
+        if (ttlMs <= 0) return;
+        if (this.cache.size >= MAX_PG_L1_CACHE_SIZE && !this.cache.has(key)) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) this.cache.delete(oldest);
+        }
+        this.cache.set(key, { row, cachedAt: Date.now() });
     }
 
     clearCache(): void {
@@ -223,8 +425,9 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         const pid = projectId ?? ctx.project_id;
         const key = this.getCacheKey(tid, pid, name);
 
-        if (this.cache.has(key)) {
-            return this.cache.get(key) ?? undefined;
+        const cached = this.getCached(key);
+        if (cached !== undefined) {
+            return cached ?? undefined;
         }
 
         const res = await this.pool.query<CircuitRow>(
@@ -236,7 +439,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
             [tid, pid, name]
         );
         const row = res.rows[0];
-        this.cache.set(key, row ?? null);
+        this.setCached(key, row ?? null);
         return row;
     }
 
@@ -247,66 +450,216 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
 
-        const existing = await this.get(name, tid, pid);
-        const merged: CircuitRow = Object.assign(
-            {
+        const merged = await this.pool.runInTransaction(async (exec) => {
+            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<CircuitRow>(
+                `SELECT tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
+                        last_failure_at, last_success_at, opened_at, half_opened_at,
+                        last_error, last_response_time_ms, updated_at
+                 FROM circuit_breakers
+                 WHERE tenant_id = $1 AND project_id = $2 AND name = $3${forUpdateSuffix}`,
+                [tid, pid, name]
+            );
+            const existing = existingRes.rows[0];
+            const nextRow: CircuitRow = Object.assign(
+                {
+                    tenant_id: tid,
+                    project_id: pid,
+                    name,
+                    state: "CLOSED" as const,
+                    failure_count: 0,
+                    success_count: 0,
+                    half_open_success_count: 0,
+                    last_failure_at: null,
+                    last_success_at: null,
+                    opened_at: null,
+                    half_opened_at: null,
+                    last_error: null,
+                    last_response_time_ms: null,
+                    updated_at: now,
+                },
+                existing ?? {},
+                data,
+                { updated_at: now, tenant_id: tid, project_id: pid }
+            );
+
+            await exec.query(
+                `INSERT INTO circuit_breakers
+                    (tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
+                     last_failure_at, last_success_at, opened_at, half_opened_at,
+                     last_error, last_response_time_ms, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (tenant_id, project_id, name) DO UPDATE SET
+                    state                   = EXCLUDED.state,
+                    failure_count           = EXCLUDED.failure_count,
+                    success_count           = EXCLUDED.success_count,
+                    half_open_success_count = EXCLUDED.half_open_success_count,
+                    last_failure_at         = EXCLUDED.last_failure_at,
+                    last_success_at         = EXCLUDED.last_success_at,
+                    opened_at               = EXCLUDED.opened_at,
+                    half_opened_at          = EXCLUDED.half_opened_at,
+                    last_error              = EXCLUDED.last_error,
+                    last_response_time_ms   = EXCLUDED.last_response_time_ms,
+                    updated_at              = EXCLUDED.updated_at`,
+                [
+                    tid,
+                    pid,
+                    name,
+                    nextRow.state,
+                    nextRow.failure_count,
+                    nextRow.success_count,
+                    nextRow.half_open_success_count ?? 0,
+                    nextRow.last_failure_at,
+                    nextRow.last_success_at,
+                    nextRow.opened_at,
+                    nextRow.half_opened_at,
+                    nextRow.last_error ?? null,
+                    nextRow.last_response_time_ms ?? null,
+                    nextRow.updated_at,
+                ]
+            );
+            return nextRow;
+        });
+
+        this.setCached(key, merged);
+    }
+
+    async recordResultAtomic(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> {
+        const ctx = getTenantContext();
+        const tid = params.tenantId ?? ctx.tenant_id;
+        const pid = params.projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, params.name);
+
+        const result = await this.pool.runInTransaction(async (exec) => {
+            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<CircuitRow>(
+                `SELECT tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
+                        last_failure_at, last_success_at, opened_at, half_opened_at,
+                        last_error, last_response_time_ms, updated_at
+                 FROM circuit_breakers
+                 WHERE tenant_id = $1 AND project_id = $2 AND name = $3${forUpdateSuffix}`,
+                [tid, pid, params.name]
+            );
+            const existing = existingRes.rows[0];
+            const computed = computeNextCircuitRow(existing, {
                 tenant_id: tid,
                 project_id: pid,
-                name,
-                state: "CLOSED" as const,
-                failure_count: 0,
-                success_count: 0,
-                half_open_success_count: 0,
-                last_failure_at: null,
-                last_success_at: null,
-                opened_at: null,
-                half_opened_at: null,
-                last_error: null,
-                last_response_time_ms: null,
-                updated_at: now,
-            },
-            existing ?? {},
-            data,
-            { updated_at: now, tenant_id: tid, project_id: pid }
+                name: params.name,
+                success: params.success,
+                error_message: params.error_message,
+                response_time_ms: params.response_time_ms,
+                failureThreshold: params.failureThreshold,
+                successThreshold: params.successThreshold,
+            });
+            const r = computed.row;
+
+            await exec.query(
+                `INSERT INTO circuit_breakers
+                    (tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
+                     last_failure_at, last_success_at, opened_at, half_opened_at,
+                     last_error, last_response_time_ms, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (tenant_id, project_id, name) DO UPDATE SET
+                    state                   = EXCLUDED.state,
+                    failure_count           = EXCLUDED.failure_count,
+                    success_count           = EXCLUDED.success_count,
+                    half_open_success_count = EXCLUDED.half_open_success_count,
+                    last_failure_at         = EXCLUDED.last_failure_at,
+                    last_success_at         = EXCLUDED.last_success_at,
+                    opened_at               = EXCLUDED.opened_at,
+                    half_opened_at          = EXCLUDED.half_opened_at,
+                    last_error              = EXCLUDED.last_error,
+                    last_response_time_ms   = EXCLUDED.last_response_time_ms,
+                    updated_at              = EXCLUDED.updated_at`,
+                [
+                    tid,
+                    pid,
+                    params.name,
+                    r.state,
+                    r.failure_count,
+                    r.success_count,
+                    r.half_open_success_count ?? 0,
+                    r.last_failure_at,
+                    r.last_success_at,
+                    r.opened_at,
+                    r.half_opened_at,
+                    r.last_error ?? null,
+                    r.last_response_time_ms ?? null,
+                    r.updated_at,
+                ]
+            );
+
+            return computed;
+        });
+
+        this.setCached(key, result.row);
+        return result;
+    }
+
+    async tryTransitionOpenToHalfOpen(
+        name: string,
+        cooldownSeconds: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<AtomicCircuitTransitionResult> {
+        const ctx = getTenantContext();
+        const tid = tenantId ?? ctx.tenant_id;
+        const pid = projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, name);
+        const now = new Date().toISOString();
+        const cutoffIso = new Date(Date.now() - cooldownSeconds * 1000).toISOString();
+
+        const updatedRes = await this.pool.query<CircuitRow>(
+            `UPDATE circuit_breakers
+             SET state = 'HALF_OPEN', half_opened_at = $4, half_open_success_count = 0, updated_at = $4
+             WHERE tenant_id = $1 AND project_id = $2 AND name = $3
+               AND state = 'OPEN' AND opened_at IS NOT NULL AND opened_at <= $5
+             RETURNING *`,
+            [tid, pid, name, now, cutoffIso]
         );
 
-        await this.pool.query(
-            `INSERT INTO circuit_breakers
-                (tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
-                 last_failure_at, last_success_at, opened_at, half_opened_at,
-                 last_error, last_response_time_ms, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT (tenant_id, project_id, name) DO UPDATE SET
-                state                   = EXCLUDED.state,
-                failure_count           = EXCLUDED.failure_count,
-                success_count           = EXCLUDED.success_count,
-                half_open_success_count = EXCLUDED.half_open_success_count,
-                last_failure_at         = EXCLUDED.last_failure_at,
-                last_success_at         = EXCLUDED.last_success_at,
-                opened_at               = EXCLUDED.opened_at,
-                half_opened_at          = EXCLUDED.half_opened_at,
-                last_error              = EXCLUDED.last_error,
-                last_response_time_ms   = EXCLUDED.last_response_time_ms,
-                updated_at              = EXCLUDED.updated_at`,
-            [
-                tid,
-                pid,
-                name,
-                merged.state,
-                merged.failure_count,
-                merged.success_count,
-                merged.half_open_success_count ?? 0,
-                merged.last_failure_at,
-                merged.last_success_at,
-                merged.opened_at,
-                merged.half_opened_at,
-                merged.last_error ?? null,
-                merged.last_response_time_ms ?? null,
-                merged.updated_at,
-            ]
+        if (updatedRes.rows.length > 0) {
+            const row = updatedRes.rows[0];
+            this.setCached(key, row);
+            return { transitioned: true, row };
+        }
+
+        this.cache.delete(key);
+        const current = await this.get(name, tid, pid);
+        return { transitioned: false, row: current };
+    }
+
+    async tryRecoverStaleHalfOpen(
+        name: string,
+        halfOpenTimeoutSeconds: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<AtomicCircuitTransitionResult> {
+        const ctx = getTenantContext();
+        const tid = tenantId ?? ctx.tenant_id;
+        const pid = projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, name);
+        const now = new Date().toISOString();
+        const cutoffIso = new Date(Date.now() - halfOpenTimeoutSeconds * 1000).toISOString();
+
+        const updatedRes = await this.pool.query<CircuitRow>(
+            `UPDATE circuit_breakers
+             SET state = 'OPEN', opened_at = $4, half_opened_at = NULL, half_open_success_count = 0, updated_at = $4
+             WHERE tenant_id = $1 AND project_id = $2 AND name = $3
+               AND state = 'HALF_OPEN' AND half_opened_at IS NOT NULL AND half_opened_at <= $5
+             RETURNING *`,
+            [tid, pid, name, now, cutoffIso]
         );
 
-        this.cache.set(key, merged);
+        if (updatedRes.rows.length > 0) {
+            const row = updatedRes.rows[0];
+            this.setCached(key, row);
+            return { transitioned: true, row };
+        }
+
+        this.cache.delete(key);
+        const current = await this.get(name, tid, pid);
+        return { transitioned: false, row: current };
     }
 
     async getAll(tenantId?: string, projectId?: string): Promise<CircuitRow[]> {
@@ -320,6 +673,38 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
             [tid, pid]
         );
         return res.rows;
+    }
+
+    async getAllAcrossTenants(tenantId?: string, projectId?: string): Promise<CircuitRow[]> {
+        if (tenantId && tenantId !== "all") {
+            if (projectId) {
+                const res = await this.pool.query<CircuitRow>(
+                    `SELECT * FROM circuit_breakers WHERE tenant_id = $1 AND project_id = $2 ORDER BY name ASC`,
+                    [tenantId, projectId]
+                );
+                return res.rows;
+            }
+            const res = await this.pool.query<CircuitRow>(
+                `SELECT * FROM circuit_breakers WHERE tenant_id = $1 ORDER BY project_id ASC, name ASC`,
+                [tenantId]
+            );
+            return res.rows;
+        }
+        const res = await this.pool.query<CircuitRow>(
+            `SELECT * FROM circuit_breakers ORDER BY tenant_id ASC, project_id ASC, name ASC`
+        );
+        return res.rows;
+    }
+
+    async getStateCounts(): Promise<{ state: string; cnt: number }[]> {
+        try {
+            const res = await this.pool.query<{ state: string; cnt: string | number }>(
+                `SELECT state, COUNT(*)::int AS cnt FROM circuit_breakers GROUP BY state`
+            );
+            return res.rows.map((r) => ({ state: r.state, cnt: Number(r.cnt) }));
+        } catch {
+            return [];
+        }
     }
 
     async delete(name: string, tenantId?: string, projectId?: string): Promise<void> {
@@ -339,12 +724,37 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
 // ===========================================================================
 
 export class PostgresBaselineRepository implements IBaselineRepository {
-    private cache = new Map<string, BaselineRow | null>();
+    private cache = new Map<string, PgTimedCacheEntry<BaselineRow>>();
 
     constructor(private pool: PostgresConnectionPool) {}
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
+    }
+
+    private getCached(key: string): BaselineRow | null | undefined {
+        const ttlMs = getPgL1CacheTtlMs();
+        if (ttlMs <= 0) {
+            this.cache.clear();
+            return undefined;
+        }
+        const entry = this.cache.get(key);
+        if (!entry) return undefined;
+        if (Date.now() - entry.cachedAt > ttlMs) {
+            this.cache.delete(key);
+            return undefined;
+        }
+        return entry.row;
+    }
+
+    private setCached(key: string, row: BaselineRow | null): void {
+        const ttlMs = getPgL1CacheTtlMs();
+        if (ttlMs <= 0) return;
+        if (this.cache.size >= MAX_PG_L1_CACHE_SIZE && !this.cache.has(key)) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) this.cache.delete(oldest);
+        }
+        this.cache.set(key, { row, cachedAt: Date.now() });
     }
 
     clearCache(): void {
@@ -369,8 +779,9 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const pid = projectId ?? ctx.project_id;
         const key = this.getCacheKey(tid, pid, metricName);
 
-        if (this.cache.has(key)) {
-            return this.cache.get(key) ?? undefined;
+        const cached = this.getCached(key);
+        if (cached !== undefined) {
+            return cached ?? undefined;
         }
 
         const res = await this.pool.query<BaselineRow>(
@@ -379,7 +790,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
             [tid, pid, metricName]
         );
         const row = res.rows[0];
-        this.cache.set(key, row ?? null);
+        this.setCached(key, row ?? null);
         return row;
     }
 
@@ -390,58 +801,132 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const key = this.getCacheKey(tid, pid, metricName);
         const now = new Date().toISOString();
 
-        const existing = await this.get(metricName, tid, pid);
-        const merged: BaselineRow = Object.assign(
-            {
+        const merged = await this.pool.runInTransaction(async (exec) => {
+            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<BaselineRow>(
+                `SELECT * FROM metric_baselines
+                 WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3${forUpdateSuffix}`,
+                [tid, pid, metricName]
+            );
+            const existing = existingRes.rows[0];
+            const nextRow: BaselineRow = Object.assign(
+                {
+                    tenant_id: tid,
+                    project_id: pid,
+                    metric_name: metricName,
+                    ema_mean: 0,
+                    ema_variance: 0,
+                    observation_count: 0,
+                    status: "learning" as const,
+                    winsorized_count: 0,
+                    first_observed_at: now,
+                    last_observed_at: now,
+                    window_size: 20,
+                    updated_at: now,
+                },
+                existing ?? {},
+                data,
+                { updated_at: now, tenant_id: tid, project_id: pid }
+            );
+
+            await exec.query(
+                `INSERT INTO metric_baselines
+                    (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
+                     status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 ON CONFLICT (tenant_id, project_id, metric_name) DO UPDATE SET
+                    ema_mean          = EXCLUDED.ema_mean,
+                    ema_variance      = EXCLUDED.ema_variance,
+                    observation_count = EXCLUDED.observation_count,
+                    status            = EXCLUDED.status,
+                    winsorized_count  = EXCLUDED.winsorized_count,
+                    last_observed_at  = EXCLUDED.last_observed_at,
+                    window_size       = EXCLUDED.window_size,
+                    updated_at        = EXCLUDED.updated_at`,
+                [
+                    tid,
+                    pid,
+                    metricName,
+                    nextRow.ema_mean,
+                    nextRow.ema_variance,
+                    nextRow.observation_count,
+                    nextRow.status,
+                    nextRow.winsorized_count,
+                    nextRow.first_observed_at,
+                    nextRow.last_observed_at,
+                    nextRow.window_size,
+                    nextRow.updated_at,
+                ]
+            );
+            return nextRow;
+        });
+
+        this.setCached(key, merged);
+    }
+
+    async recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> {
+        const ctx = getTenantContext();
+        const tid = params.tenantId ?? ctx.tenant_id;
+        const pid = params.projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, params.metricName);
+
+        const result = await this.pool.runInTransaction(async (exec) => {
+            const now = new Date().toISOString();
+            await exec.query(
+                `INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [tid, pid, params.metricName, params.value, now]
+            );
+
+            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<BaselineRow>(
+                `SELECT * FROM metric_baselines
+                 WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3${forUpdateSuffix}`,
+                [tid, pid, params.metricName]
+            );
+            const existing = existingRes.rows[0];
+            const computed = computeNextBaselineRow(existing, {
+                ...params,
                 tenant_id: tid,
                 project_id: pid,
-                metric_name: metricName,
-                ema_mean: 0,
-                ema_variance: 0,
-                observation_count: 0,
-                status: "learning" as const,
-                winsorized_count: 0,
-                first_observed_at: now,
-                last_observed_at: now,
-                window_size: 20,
-                updated_at: now,
-            },
-            existing ?? {},
-            data,
-            { updated_at: now, tenant_id: tid, project_id: pid }
-        );
+                now,
+            });
+            const r = computed.row;
 
-        await this.pool.query(
-            `INSERT INTO metric_baselines
-                (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
-                 status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT (tenant_id, project_id, metric_name) DO UPDATE SET
-                ema_mean          = EXCLUDED.ema_mean,
-                ema_variance      = EXCLUDED.ema_variance,
-                observation_count = EXCLUDED.observation_count,
-                status            = EXCLUDED.status,
-                winsorized_count  = EXCLUDED.winsorized_count,
-                last_observed_at  = EXCLUDED.last_observed_at,
-                window_size       = EXCLUDED.window_size,
-                updated_at        = EXCLUDED.updated_at`,
-            [
-                tid,
-                pid,
-                metricName,
-                merged.ema_mean,
-                merged.ema_variance,
-                merged.observation_count,
-                merged.status,
-                merged.winsorized_count,
-                merged.first_observed_at,
-                merged.last_observed_at,
-                merged.window_size,
-                merged.updated_at,
-            ]
-        );
+            await exec.query(
+                `INSERT INTO metric_baselines
+                    (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
+                     status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 ON CONFLICT (tenant_id, project_id, metric_name) DO UPDATE SET
+                    ema_mean          = EXCLUDED.ema_mean,
+                    ema_variance      = EXCLUDED.ema_variance,
+                    observation_count = EXCLUDED.observation_count,
+                    status            = EXCLUDED.status,
+                    winsorized_count  = EXCLUDED.winsorized_count,
+                    last_observed_at  = EXCLUDED.last_observed_at,
+                    window_size       = EXCLUDED.window_size,
+                    updated_at        = EXCLUDED.updated_at`,
+                [
+                    tid,
+                    pid,
+                    params.metricName,
+                    r.ema_mean,
+                    r.ema_variance,
+                    r.observation_count,
+                    r.status,
+                    r.winsorized_count,
+                    r.first_observed_at,
+                    r.last_observed_at,
+                    r.window_size,
+                    r.updated_at,
+                ]
+            );
+            return computed;
+        });
 
-        this.cache.set(key, merged);
+        this.setCached(key, result.row);
+        return result;
     }
 
     async reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): Promise<void> {
@@ -465,7 +950,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
             const now = new Date().toISOString();
             const existing = await this.get(metricName, tid, pid);
             if (existing) {
-                this.cache.set(key, {
+                this.setCached(key, {
                     ...existing,
                     ema_mean: 0,
                     ema_variance: 0,
@@ -647,33 +1132,63 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             tag_match = "all",
         } = options;
 
-        let sql = `SELECT * FROM session_checkpoints WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3`;
+        let whereClause = `WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3`;
         const params: unknown[] = [tid, pid, session_id];
         let idx = 4;
 
         if (checkpoint_type) {
-            sql += ` AND checkpoint_type = $${idx++}`;
+            whereClause += ` AND checkpoint_type = $${idx++}`;
             params.push(checkpoint_type);
         }
         if (since_timestamp) {
-            sql += ` AND created_at >= $${idx++}`;
+            whereClause += ` AND created_at >= $${idx++}`;
             params.push(since_timestamp);
         }
         if (until_timestamp) {
-            sql += ` AND created_at <= $${idx++}`;
+            whereClause += ` AND created_at <= $${idx++}`;
             params.push(until_timestamp);
         }
-        sql += ` ORDER BY created_at ASC`;
 
-        const res = await this.pool.query<PgCheckpointRow>(sql, params);
+        if (!tags || tags.length === 0) {
+            const countRes = await this.pool.query<{ count: string | number }>(
+                `SELECT COUNT(*)::int AS count FROM session_checkpoints ${whereClause}`,
+                params
+            );
+            const totalFound = Number(countRes.rows[0]?.count ?? 0);
+
+            let rows: PgCheckpointRow[];
+            if (offset > 0) {
+                const res = await this.pool.query<PgCheckpointRow>(
+                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC LIMIT $${idx} OFFSET $${idx + 1}`,
+                    [...params, limit, offset]
+                );
+                rows = res.rows;
+            } else {
+                const res = await this.pool.query<PgCheckpointRow>(
+                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at DESC LIMIT $${idx}`,
+                    [...params, limit]
+                );
+                rows = [...res.rows].reverse();
+            }
+
+            const paginated = rows.map(mapPgRowToEntry);
+            return {
+                entries: paginated,
+                totalFound,
+                hasMore: offset > 0 ? offset + paginated.length < totalFound : totalFound > limit,
+            };
+        }
+
+        const res = await this.pool.query<PgCheckpointRow>(
+            `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC`,
+            params
+        );
         let entries = res.rows.map(mapPgRowToEntry);
 
-        if (tags && tags.length > 0) {
-            if (tag_match === "any") {
-                entries = entries.filter((e) => e.tags && tags.some((t) => e.tags!.includes(t)));
-            } else {
-                entries = entries.filter((e) => e.tags && tags.every((t) => e.tags!.includes(t)));
-            }
+        if (tag_match === "any") {
+            entries = entries.filter((e) => e.tags && tags.some((t) => e.tags!.includes(t)));
+        } else {
+            entries = entries.filter((e) => e.tags && tags.every((t) => e.tags!.includes(t)));
         }
 
         const totalFound = entries.length;
@@ -698,7 +1213,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
                 FROM session_checkpoints
                 WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3 AND checkpoint_id IN (${placeholders})
 
-                UNION ALL
+                UNION
 
                 SELECT c.checkpoint_id, c.parent_checkpoint_id, l.depth + 1
                 FROM session_checkpoints c
@@ -741,6 +1256,548 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         return {
             total_sessions: Number(res.rows[0]?.total_sessions ?? 0),
             total_checkpoints: Number(res.rows[0]?.total_checkpoints ?? 0),
+        };
+    }
+}
+
+// ===========================================================================
+// 4. PostgresControlPlaneRepository
+// ===========================================================================
+
+function computePgPercentile(sorted: number[], p: number): number {
+    if (sorted.length === 0) return 0;
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+    return Number(sorted[idx].toFixed(2));
+}
+
+export class PostgresControlPlaneRepository implements IControlPlaneRepository {
+    constructor(private pool: PostgresConnectionPool) {}
+
+    async verifyApiKeyByHash(keyHash: string): Promise<ControlPlaneVerifiedKey | null> {
+        const res = await this.pool.query<ControlPlaneVerifiedKey>(
+            `SELECT k.id AS key_id, k.tenant_id, t.plan, t.monthly_quota, t.status, k.expires_at, k.scopes_json
+             FROM api_keys k
+             JOIN tenants t ON k.tenant_id = t.tenant_id
+             WHERE k.key_hash = $1 AND k.is_active = TRUE AND t.status = 'active'`,
+            [keyHash]
+        );
+        return res.rows[0] ?? null;
+    }
+
+    async touchApiKeyLastUsed(keyId: string, usedAt: string): Promise<void> {
+        try {
+            await this.pool.query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [usedAt, keyId]);
+        } catch { /* non-fatal */ }
+    }
+
+    async insertApiKey(record: {
+        id: string;
+        tenant_id: string;
+        key_hash: string;
+        prefix: string;
+        name: string;
+        expires_at: string | null;
+        scopes_json: string | null;
+        created_at: string;
+    }): Promise<void> {
+        await this.pool.query(
+            `INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8)`,
+            [
+                record.id,
+                record.tenant_id,
+                record.key_hash,
+                record.prefix,
+                record.name,
+                record.expires_at,
+                record.scopes_json,
+                record.created_at,
+            ]
+        );
+    }
+
+    async listApiKeys(tenant_id?: string): Promise<ControlPlaneApiKeyRow[]> {
+        const res =
+            tenant_id && tenant_id !== "all"
+                ? await this.pool.query<any>(
+                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                       FROM api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
+                      [tenant_id]
+                  )
+                : await this.pool.query<any>(
+                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                       FROM api_keys ORDER BY created_at DESC`
+                  );
+
+        return res.rows.map((r) => ({
+            id: r.id,
+            tenant_id: r.tenant_id,
+            key_hash: r.key_hash,
+            prefix: r.prefix,
+            name: r.name,
+            is_active: Boolean(r.is_active),
+            expires_at: r.expires_at || null,
+            scopes_json: r.scopes_json || null,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at || null,
+        }));
+    }
+
+    async revokeApiKey(keyId: string): Promise<{ revoked: boolean; key_hash?: string }> {
+        const res = await this.pool.query<{ key_hash: string }>(
+            `UPDATE api_keys SET is_active = FALSE WHERE id = $1 AND is_active = TRUE RETURNING key_hash`,
+            [keyId]
+        );
+        return {
+            revoked: res.rows.length > 0,
+            key_hash: res.rows[0]?.key_hash,
+        };
+    }
+
+    async upsertTenant(record: {
+        tenant_id: string;
+        name: string;
+        plan: "free" | "starter" | "pro" | "team";
+        monthly_quota: number;
+        created_at: string;
+        email: string | null;
+        notes: string | null;
+    }): Promise<ControlPlaneTenantRecord> {
+        const res = await this.pool.query<any>(
+            `INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at, email, notes)
+             VALUES ($1, $2, $3, $4, 'active', $5, $6, $7)
+             ON CONFLICT (tenant_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                plan = EXCLUDED.plan,
+                monthly_quota = EXCLUDED.monthly_quota,
+                email = COALESCE(EXCLUDED.email, tenants.email),
+                notes = COALESCE(EXCLUDED.notes, tenants.notes)
+             RETURNING *`,
+            [record.tenant_id, record.name, record.plan, record.monthly_quota, record.created_at, record.email, record.notes]
+        );
+        const row = res.rows[0];
+        return {
+            tenant_id: row.tenant_id,
+            name: row.name,
+            plan: row.plan,
+            monthly_quota: Number(row.monthly_quota),
+            status: row.status,
+            created_at: row.created_at,
+            notes: row.notes || null,
+            email: row.email || null,
+        };
+    }
+
+    async updateTenant(
+        tenant_id: string,
+        fields: {
+            status: "active" | "suspended";
+            plan: "free" | "starter" | "pro" | "team";
+            monthly_quota: number;
+            notes: string | null;
+            email: string | null;
+        }
+    ): Promise<ControlPlaneTenantRecord | null> {
+        const res = await this.pool.query<any>(
+            `UPDATE tenants
+             SET status = $1, plan = $2, monthly_quota = $3, notes = $4, email = $5
+             WHERE tenant_id = $6
+             RETURNING *`,
+            [fields.status, fields.plan, fields.monthly_quota, fields.notes, fields.email, tenant_id]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+            tenant_id: row.tenant_id,
+            name: row.name,
+            plan: row.plan,
+            monthly_quota: Number(row.monthly_quota),
+            status: row.status,
+            created_at: row.created_at,
+            notes: row.notes || null,
+            email: row.email || null,
+        };
+    }
+
+    async deleteTenantCascade(tenant_id: string): Promise<boolean> {
+        await this.pool.query(`DELETE FROM call_logs WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM session_checkpoints WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM circuit_breakers WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM metric_observations WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM metric_baselines WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM webhook_deliveries WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
+        await this.pool.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1`, [tenant_id]);
+        const res = await this.pool.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
+        return (res.rowCount ?? res.rows.length) > 0;
+    }
+
+    async getTenant(tenant_id: string): Promise<ControlPlaneTenantRecord | null> {
+        try {
+            const res = await this.pool.query<any>(`SELECT * FROM tenants WHERE tenant_id = $1`, [tenant_id]);
+            const row = res.rows[0];
+            if (!row) return null;
+            return {
+                tenant_id: row.tenant_id,
+                name: row.name,
+                plan: row.plan,
+                monthly_quota: Number(row.monthly_quota),
+                status: row.status,
+                created_at: row.created_at,
+                notes: row.notes || null,
+                email: row.email || null,
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    async listTenants(): Promise<ControlPlaneTenantRecord[]> {
+        try {
+            const res = await this.pool.query<any>(`SELECT * FROM tenants ORDER BY created_at DESC`);
+            return res.rows.map((row) => ({
+                tenant_id: row.tenant_id,
+                name: row.name,
+                plan: row.plan,
+                monthly_quota: Number(row.monthly_quota),
+                status: row.status,
+                created_at: row.created_at,
+                notes: row.notes || null,
+                email: row.email || null,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    async consumeRateLimitUnit(
+        tenant_id: string,
+        windowStart: number,
+        units: number,
+        perMinuteLimit: number
+    ): Promise<{ allowed: boolean; countAfter: number }> {
+        try {
+            const res = await this.pool.query<{ count: string | number }>(
+                `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+                 SELECT $1, $2, $3 WHERE $3 <= $4
+                 ON CONFLICT (tenant_id) DO UPDATE SET
+                    window_start = EXCLUDED.window_start,
+                    count = CASE
+                        WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
+                        ELSE rate_limit_buckets.count + EXCLUDED.count
+                    END
+                 WHERE (CASE
+                    WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
+                    ELSE rate_limit_buckets.count + EXCLUDED.count
+                 END) <= $4
+                 RETURNING count`,
+                [tenant_id, windowStart, units, perMinuteLimit]
+            );
+
+            if (res.rows.length > 0) {
+                return { allowed: true, countAfter: Number(res.rows[0].count) };
+            }
+
+            const existing = await this.pool.query<{ window_start: string | number; count: string | number }>(
+                `SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = $1`,
+                [tenant_id]
+            );
+            const row = existing.rows[0];
+            const currentCount = row && Number(row.window_start) === windowStart ? Number(row.count) : 0;
+            return { allowed: false, countAfter: currentCount };
+        } catch {
+            return { allowed: true, countAfter: units };
+        }
+    }
+
+    async clearRateLimitBuckets(): Promise<void> {
+        try {
+            await this.pool.query(`DELETE FROM rate_limit_buckets`);
+        } catch { /* ignore */ }
+    }
+
+    async insertCallLog(entry: ControlPlaneCallLogInput): Promise<void> {
+        await this.pool.query(
+            `INSERT INTO call_logs (
+                tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [
+                entry.tenant_id,
+                entry.project_id,
+                entry.env,
+                entry.tool_name,
+                entry.success,
+                entry.response_time_ms,
+                entry.error_code,
+                entry.called_at,
+                entry.month_key,
+            ]
+        );
+    }
+
+    async getMonthlyCallCount(tenant_id: string, month_key: string): Promise<number> {
+        try {
+            const res = await this.pool.query<{ cnt: string | number }>(
+                `SELECT COUNT(*)::int AS cnt FROM call_logs WHERE tenant_id = $1 AND month_key = $2`,
+                [tenant_id, month_key]
+            );
+            return Number(res.rows[0]?.cnt ?? 0);
+        } catch {
+            return 0;
+        }
+    }
+
+    async getUsageStats(tenant_id: string, month_key: string): Promise<ControlPlaneUsageStats> {
+        const isAll = tenant_id === "all";
+        const whereClause = isAll ? "WHERE month_key = $1" : "WHERE tenant_id = $1 AND month_key = $2";
+        const params = isAll ? [month_key] : [tenant_id, month_key];
+
+        try {
+            const summaryRes = await this.pool.query<any>(
+                `SELECT
+                    COUNT(*)::int AS total_calls,
+                    SUM(CASE WHEN success THEN 1 ELSE 0 END)::int AS successful_calls,
+                    SUM(CASE WHEN NOT success THEN 1 ELSE 0 END)::int AS failed_calls,
+                    AVG(response_time_ms) AS avg_response_time_ms,
+                    MIN(called_at) AS first_call_at,
+                    MAX(called_at) AS last_call_at
+                 FROM call_logs ${whereClause}`,
+                params
+            );
+            const summaryRow = summaryRes.rows[0];
+
+            const byToolRes = await this.pool.query<{ tool_name: string; count: string | number }>(
+                `SELECT tool_name, COUNT(*)::int AS count FROM call_logs ${whereClause} GROUP BY tool_name ORDER BY count DESC`,
+                params
+            );
+            const errorRes = await this.pool.query<{ code: string; count: string | number }>(
+                `SELECT error_code AS code, COUNT(*)::int AS count FROM call_logs ${whereClause} AND error_code IS NOT NULL AND error_code != '' GROUP BY error_code ORDER BY count DESC`,
+                params
+            );
+            const dailyRes = await this.pool.query<{ date: string; count: string | number }>(
+                `SELECT SUBSTRING(called_at FROM 1 FOR 10) AS date, COUNT(*)::int AS count FROM call_logs ${whereClause} GROUP BY SUBSTRING(called_at FROM 1 FOR 10) ORDER BY date ASC`,
+                params
+            );
+            const latencyRes = await this.pool.query<{ response_time_ms: number }>(
+                `SELECT response_time_ms FROM (
+                    SELECT response_time_ms FROM call_logs ${whereClause} AND response_time_ms IS NOT NULL ORDER BY id DESC LIMIT 50000
+                 ) sub ORDER BY response_time_ms ASC`,
+                params
+            );
+            const latencies = latencyRes.rows.map((r) => Number(r.response_time_ms));
+
+            return {
+                tenant_id,
+                month: month_key,
+                total_calls: Number(summaryRow?.total_calls || 0),
+                successful_calls: Number(summaryRow?.successful_calls || 0),
+                failed_calls: Number(summaryRow?.failed_calls || 0),
+                calls_by_tool: byToolRes.rows.map((r) => ({ tool_name: r.tool_name, count: Number(r.count) })),
+                avg_response_time_ms: summaryRow?.avg_response_time_ms
+                    ? Number(Number(summaryRow.avg_response_time_ms).toFixed(2))
+                    : 0,
+                p50_response_time_ms: computePgPercentile(latencies, 50),
+                p95_response_time_ms: computePgPercentile(latencies, 95),
+                p99_response_time_ms: computePgPercentile(latencies, 99),
+                error_codes: errorRes.rows.map((r) => ({ code: r.code, count: Number(r.count) })),
+                daily_breakdown: dailyRes.rows.map((r) => ({ date: r.date, count: Number(r.count) })),
+                first_call_at: summaryRow?.first_call_at || null,
+                last_call_at: summaryRow?.last_call_at || null,
+            };
+        } catch {
+            return {
+                tenant_id,
+                month: month_key,
+                total_calls: 0,
+                successful_calls: 0,
+                failed_calls: 0,
+                calls_by_tool: [],
+                avg_response_time_ms: 0,
+                p50_response_time_ms: 0,
+                p95_response_time_ms: 0,
+                p99_response_time_ms: 0,
+                error_codes: [],
+                daily_breakdown: [],
+                first_call_at: null,
+                last_call_at: null,
+            };
+        }
+    }
+
+    async getAllTenantsStats(month_key: string): Promise<{ tenant_id: string; total_calls: number }[]> {
+        try {
+            const res = await this.pool.query<{ tenant_id: string; total_calls: string | number }>(
+                `SELECT tenant_id, COUNT(*)::int AS total_calls FROM call_logs WHERE month_key = $1 GROUP BY tenant_id ORDER BY total_calls DESC`,
+                [month_key]
+            );
+            return res.rows.map((r) => ({ tenant_id: r.tenant_id, total_calls: Number(r.total_calls) }));
+        } catch {
+            return [];
+        }
+    }
+
+    async getMonthlyUsageSummary(month_key: string): Promise<{ total_calls_this_month: number; active_tenants_this_month: number }> {
+        try {
+            const res = await this.pool.query<{ total_calls_this_month: string | number; active_tenants_this_month: string | number }>(
+                `SELECT COUNT(*)::int AS total_calls_this_month, COUNT(DISTINCT tenant_id)::int AS active_tenants_this_month FROM call_logs WHERE month_key = $1`,
+                [month_key]
+            );
+            return {
+                total_calls_this_month: Number(res.rows[0]?.total_calls_this_month || 0),
+                active_tenants_this_month: Number(res.rows[0]?.active_tenants_this_month || 0),
+            };
+        } catch {
+            return { total_calls_this_month: 0, active_tenants_this_month: 0 };
+        }
+    }
+
+    async insertWebhook(record: {
+        id: string;
+        tenant_id: string;
+        url: string;
+        secret: string;
+        events_json: string;
+        created_at: string;
+    }): Promise<void> {
+        await this.pool.query(
+            `INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at)
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6)`,
+            [record.id, record.tenant_id, record.url, record.secret, record.events_json, record.created_at]
+        );
+    }
+
+    async listWebhooks(tenant_id?: string): Promise<ControlPlaneWebhookRow[]> {
+        try {
+            const res =
+                tenant_id && tenant_id !== "all"
+                    ? await this.pool.query<any>(`SELECT * FROM webhooks WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant_id])
+                    : await this.pool.query<any>(`SELECT * FROM webhooks ORDER BY created_at DESC`);
+            return res.rows.map((r) => ({
+                id: r.id,
+                tenant_id: r.tenant_id,
+                url: r.url,
+                secret: r.secret,
+                events_json: r.events_json,
+                is_active: Boolean(r.is_active),
+                created_at: r.created_at,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    async deleteWebhook(hookId: string): Promise<boolean> {
+        try {
+            const res = await this.pool.query(`DELETE FROM webhooks WHERE id = $1 RETURNING id`, [hookId]);
+            return (res.rowCount ?? res.rows.length) > 0;
+        } catch {
+            return false;
+        }
+    }
+
+    async insertWebhookDelivery(record: ControlPlaneWebhookDelivery): Promise<void> {
+        try {
+            await this.pool.query(
+                `INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, status_code, success, attempt, error_message, delivered_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+                [
+                    record.id,
+                    record.webhook_id,
+                    record.tenant_id,
+                    record.event,
+                    record.status_code,
+                    record.success,
+                    record.attempt,
+                    record.error_message,
+                    record.delivered_at,
+                ]
+            );
+        } catch { /* non-fatal */ }
+    }
+
+    async listWebhookDeliveries(tenant_id?: string, limit: number = 50): Promise<ControlPlaneWebhookDelivery[]> {
+        try {
+            const res =
+                tenant_id && tenant_id !== "all"
+                    ? await this.pool.query<any>(`SELECT * FROM webhook_deliveries WHERE tenant_id = $1 ORDER BY delivered_at DESC LIMIT $2`, [tenant_id, limit])
+                    : await this.pool.query<any>(`SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT $1`, [limit]);
+            return res.rows.map((r) => ({
+                id: r.id,
+                webhook_id: r.webhook_id,
+                tenant_id: r.tenant_id,
+                event: r.event,
+                status_code: r.status_code ?? null,
+                success: Boolean(r.success),
+                attempt: Number(r.attempt),
+                error_message: r.error_message ?? null,
+                delivered_at: r.delivered_at,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    async insertAdminAuditLog(record: ControlPlaneAuditLog): Promise<void> {
+        try {
+            await this.pool.query(
+                `INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [record.id, record.action, record.tenant_id, record.details, record.ip_address, record.created_at]
+            );
+        } catch (err) {
+            console.error("[AuditLogger] Failed to write Postgres audit log:", err);
+        }
+    }
+
+    async listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): Promise<ControlPlaneAuditLog[]> {
+        try {
+            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at FROM admin_audit_logs WHERE 1=1`;
+            const params: unknown[] = [];
+            let idx = 1;
+            if (opts.action) {
+                sql += ` AND action = $${idx++}`;
+                params.push(opts.action);
+            }
+            if (opts.tenant_id && opts.tenant_id !== "all") {
+                sql += ` AND tenant_id = $${idx++}`;
+                params.push(opts.tenant_id);
+            }
+            if (opts.since) {
+                sql += ` AND created_at >= $${idx++}`;
+                params.push(opts.since);
+            }
+            sql += ` ORDER BY created_at DESC LIMIT $${idx}`;
+            params.push(opts.limit);
+            const res = await this.pool.query<ControlPlaneAuditLog>(sql, params);
+            return res.rows;
+        } catch {
+            return [];
+        }
+    }
+
+    async runMaintenance(cutoffs: {
+        sessionCutoff: string;
+        callLogCutoff: string;
+        auditCutoff: string;
+        rateBucketCutoffMs: number;
+    }): Promise<ControlPlaneMaintenanceResult> {
+        const cp = await this.pool.query(`DELETE FROM session_checkpoints WHERE created_at < $1`, [cutoffs.sessionCutoff]);
+        const obs = await this.pool.query(`DELETE FROM metric_observations WHERE recorded_at < $1`, [cutoffs.sessionCutoff]);
+        const calls = await this.pool.query(`DELETE FROM call_logs WHERE called_at < $1`, [cutoffs.callLogCutoff]);
+        const audit = await this.pool.query(`DELETE FROM admin_audit_logs WHERE created_at < $1`, [cutoffs.auditCutoff]);
+        const whd = await this.pool.query(`DELETE FROM webhook_deliveries WHERE delivered_at < $1`, [cutoffs.sessionCutoff]);
+        const rl = await this.pool.query(`DELETE FROM rate_limit_buckets WHERE window_start < $1`, [cutoffs.rateBucketCutoffMs]);
+
+        return {
+            deleted_checkpoints: cp.rowCount ?? 0,
+            deleted_observations: obs.rowCount ?? 0,
+            deleted_call_logs: calls.rowCount ?? 0,
+            deleted_audit_logs: audit.rowCount ?? 0,
+            deleted_webhook_deliveries: whd.rowCount ?? 0,
+            deleted_rate_buckets: rl.rowCount ?? 0,
+            vacuum_executed: false, // PostgreSQL autovacuum manages MVCC space automatically
+            timestamp: new Date().toISOString(),
         };
     }
 }

@@ -121,6 +121,7 @@ export function parseIPv6(ipStr: string): number[] | null {
     const fullHex = [...firstHex, ...zeros, ...secondHex];
 
     if (fullHex.length !== 8) return null;
+    if (fullHex.some((h) => !/^[0-9a-f]{1,4}$/i.test(h))) return null;
 
     const words = fullHex.map((h) => parseInt(h, 16));
     if (words.some((w) => isNaN(w) || w < 0 || w > 0xffff)) return null;
@@ -190,6 +191,19 @@ export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
         const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
         if (isAllZero || isLoopback) return "ipv6_loopback";
 
+        // IPv4-translated / NAT64 well-known (64:ff9b::/96), local-use NAT64 (64:ff9b:1::/48),
+        // 6to4 (2002::/16), and Teredo tunneling (2001::/32)
+        if (
+            words[0] === 0x0064 &&
+            words[1] === 0xff9b &&
+            ((words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) || words[2] === 0x0001)
+        ) {
+            return "ipv6_mapped";
+        }
+        if (words[0] === 0x2002 || (words[0] === 0x2001 && words[1] === 0x0000)) {
+            return "ipv6_mapped";
+        }
+
         // Check embedded IPv4 (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
         const embeddedIPv4 = extractEmbeddedIPv4(words);
         if (embeddedIPv4) {
@@ -228,12 +242,15 @@ function checkIPv4Octets(octets: number[]): BlockedCategory | null {
     // Loopback / Current network (127.0.0.0/8, 0.0.0.0/8)
     if (a === 127 || a === 0) return "ipv4_loopback";
 
-    // Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, TEST-NETs, Benchmark)
+    // Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 192.0.0.0/24 IETF,
+    // 192.88.99.0/24 6to4 relay anycast, TEST-NETs, Benchmark)
     if (a === 10) return "ipv4_private";
     if (a === 172 && b >= 16 && b <= 31) return "ipv4_private";
     if (a === 192 && b === 168) return "ipv4_private";
     if (
+        (a === 192 && b === 0 && c === 0) ||
         (a === 192 && b === 0 && c === 2) ||
+        (a === 192 && b === 88 && c === 99) ||
         (a === 198 && b === 51 && c === 100) ||
         (a === 203 && b === 0 && c === 113) ||
         (a === 198 && (b === 18 || b === 19))
@@ -420,6 +437,9 @@ export async function executeSSRFRequest(
     } = options;
 
     let currentUrlStr = targetUrlStr;
+    let currentMethod = method.toUpperCase();
+    let currentBody = body;
+    let currentHeaders: Record<string, string> = { ...headers };
     let redirectCount = 0;
 
     const agents = createSSRFSafeAgents({ allowLoopback });
@@ -448,13 +468,13 @@ export async function executeSSRFRequest(
             const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
 
             const reqHeaders: Record<string, string> = {
-                "User-Agent": "AgentGuard-SSRFGuard/3.1",
-                ...headers,
+                "User-Agent": "AgentGuard-SSRFGuard/3.2",
+                ...currentHeaders,
                 Host: hostHeader,
             };
 
-            if (body !== undefined && reqHeaders["Content-Length"] === undefined && reqHeaders["content-length"] === undefined) {
-                reqHeaders["Content-Length"] = String(Buffer.byteLength(body));
+            if (currentBody !== undefined && reqHeaders["Content-Length"] === undefined && reqHeaders["content-length"] === undefined) {
+                reqHeaders["Content-Length"] = String(Buffer.byteLength(currentBody));
             }
 
             const client = isHttps ? https : http;
@@ -464,7 +484,7 @@ export async function executeSSRFRequest(
                 hostname: pinnedIp,
                 port,
                 path: parsed.pathname + parsed.search,
-                method,
+                method: currentMethod,
                 headers: reqHeaders,
                 agent,
                 timeout: timeoutMs,
@@ -529,21 +549,38 @@ export async function executeSSRFRequest(
                     reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
                 });
 
-                if (body !== undefined) {
-                    req.write(body);
+                if (currentBody !== undefined) {
+                    req.write(currentBody);
                 }
                 req.end();
             });
 
             const elapsed = Date.now() - startTime;
 
-            // 4. Handle Redirects Manually (Note: only follow redirects for GET/HEAD or 307/308 safely)
+            // 4. Handle Redirects Manually (strip sensitive headers across origins & downgrade 301/302/303 to GET)
             if (response.status >= 300 && response.status < 400 && response.location) {
                 if (redirectCount >= maxRedirects) {
                     throw new Error(`TOO_MANY_REDIRECTS: Exceeded max redirects (${maxRedirects})`);
                 }
 
                 const redirectUrl = new URL(response.location, currentUrlStr);
+                if (redirectUrl.origin !== parsed.origin) {
+                    for (const k of Object.keys(currentHeaders)) {
+                        const lower = k.toLowerCase();
+                        if (lower === "authorization" || lower === "cookie" || lower === "proxy-authorization") {
+                            delete currentHeaders[k];
+                        }
+                    }
+                }
+                if ((response.status === 301 || response.status === 302 || response.status === 303) && currentMethod !== "GET" && currentMethod !== "HEAD") {
+                    currentMethod = "GET";
+                    currentBody = undefined;
+                    for (const k of Object.keys(currentHeaders)) {
+                        if (k.toLowerCase() === "content-length" || k.toLowerCase() === "content-type") {
+                            delete currentHeaders[k];
+                        }
+                    }
+                }
                 currentUrlStr = redirectUrl.toString();
                 redirectCount++;
                 continue;

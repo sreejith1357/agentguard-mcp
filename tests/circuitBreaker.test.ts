@@ -6,7 +6,11 @@ import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { circuitBreakerTools } from "../src/tools/circuitBreaker.js";
-import { upsertCircuitAsync, getCircuitAsync } from "../src/utils/circuitStore.js";
+import {
+    upsertCircuitAsync,
+    getCircuitAsync,
+    tryTransitionOpenToHalfOpenAsync,
+} from "../src/utils/circuitStore.js";
 
 describe("Circuit Breaker State Machine & Configuration", () => {
     const origThresh = process.env.CIRCUIT_FAILURE_THRESHOLD;
@@ -136,6 +140,47 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         const s3 = await call("report_tool_result", { tool_name: toolName, success: true });
         assert.equal(s3.current_state, "CLOSED");
         assert.equal(s3.action_taken, "circuit_closed");
+    });
+
+    it("does not skip or reset failure tracking when error_message contains SQL keywords", async () => {
+        process.env.CIRCUIT_FAILURE_THRESHOLD = "2";
+        const call = createToolCaller();
+        const toolName = `cb_sql_err_${Date.now()}`;
+
+        const f1 = await call("report_tool_result", {
+            tool_name: toolName,
+            success: false,
+            error_message: "SQL syntax error near SELECT * FROM users",
+        });
+        assert.equal(f1.failure_count, 1);
+        assert.equal(f1.current_state, "CLOSED");
+
+        const f2 = await call("report_tool_result", {
+            tool_name: toolName,
+            success: false,
+            error_message: "syntax error near WHERE",
+        });
+        assert.equal(f2.failure_count, 2);
+        assert.equal(f2.current_state, "OPEN");
+    });
+
+    it("elects only a single atomic HALF_OPEN probe under concurrent cooldown transitions", async () => {
+        const toolName = `cb_atomic_probe_${Date.now()}`;
+        const past = new Date(Date.now() - 120_000).toISOString();
+        await upsertCircuitAsync(toolName, {
+            state: "OPEN",
+            failure_count: 5,
+            opened_at: past,
+        });
+
+        const [t1, t2] = await Promise.all([
+            tryTransitionOpenToHalfOpenAsync(toolName, 60),
+            tryTransitionOpenToHalfOpenAsync(toolName, 60),
+        ]);
+        const transitionedCount = [t1.transitioned, t2.transitioned].filter(Boolean).length;
+        assert.equal(transitionedCount, 1);
+        const current = await getCircuitAsync(toolName);
+        assert.equal(current?.state, "HALF_OPEN");
     });
 });
 

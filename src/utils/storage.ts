@@ -7,8 +7,7 @@
 
 import type { CheckpointEntry } from "../types/index.js";
 import type { QueryHistoryOptions, QueryHistoryResult } from "../repositories/interfaces.js";
-import { getCausalTraceRepository } from "../repositories/factory.js";
-import db from "../db/schema.js";
+import { getCausalTraceRepository, getControlPlaneRepository } from "../repositories/factory.js";
 
 const _parsed = parseInt(process.env.MAX_CHECKPOINTS ?? "", 10);
 export const MAX_CHECKPOINTS: number = Number.isFinite(_parsed) && _parsed > 0 ? _parsed : 10_000;
@@ -134,19 +133,14 @@ export async function getStorageStats(
 export async function cleanupOldSessions(
     maxAgeMs: number = parseInt(process.env.SESSION_TTL_DAYS ?? "30", 10) * 24 * 60 * 60 * 1000
 ): Promise<{ deleted_files: number; deleted_records: number }> {
-    const cutoffDate = new Date(Date.now() - maxAgeMs).toISOString();
-
-    const cleanupTx = db.transaction(() => {
-        const result = db.prepare("DELETE FROM session_checkpoints WHERE created_at < ?").run(cutoffDate);
-        return result.changes;
+    const nowMs = Date.now();
+    const sessionCutoff = new Date(nowMs - maxAgeMs).toISOString();
+    const result = await getControlPlaneRepository().runMaintenance({
+        sessionCutoff,
+        callLogCutoff: new Date(nowMs - 90 * 24 * 60 * 60 * 1000).toISOString(),
+        auditCutoff: new Date(nowMs - 180 * 24 * 60 * 60 * 1000).toISOString(),
+        rateBucketCutoffMs: nowMs - 5 * 60 * 1000,
     });
-
-    const deletedRecords = cleanupTx();
-
-    try {
-        db.exec("PRAGMA incremental_vacuum;");
-    } catch { /* ignore */ }
-
-    return { deleted_files: 0, deleted_records: deletedRecords };
+    return { deleted_files: 0, deleted_records: result.deleted_checkpoints };
 }
 

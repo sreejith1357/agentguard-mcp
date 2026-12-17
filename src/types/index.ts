@@ -47,6 +47,8 @@ export interface SecurityScanMatch {
 
 export interface SecurityScanResult {
     prompt_injection_detected: boolean;
+    detection_method?: "signature-based";
+    limitations?: string;
     risk_level: "none" | "low" | "medium" | "high" | "critical";
     matches: SecurityScanMatch[];
 }

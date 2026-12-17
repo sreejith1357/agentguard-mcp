@@ -10,7 +10,13 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { recordObservation, getBaseline, upsertBaseline, resetBaseline } from "../src/utils/metricStore.js";
+import {
+    recordObservation,
+    getBaseline,
+    upsertBaseline,
+    resetBaseline,
+    recordAndUpdateBaselineAtomicAsync,
+} from "../src/utils/metricStore.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
 import db from "../src/db/schema.js";
 
@@ -155,6 +161,27 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 const row = getBaseline(metricName);
                 assert.equal(row, undefined);
+            });
+        });
+
+        it("preserves every observation count under concurrent atomic EMA updates", async () => {
+            await tenantContextStorage.run(mockIdentity, async () => {
+                const metricName = `atomic_base_${Date.now()}`;
+                await Promise.all(
+                    Array.from({ length: 12 }, (_, idx) =>
+                        recordAndUpdateBaselineAtomicAsync({
+                            metricName,
+                            value: 100 + idx,
+                            defaultWindowSize: 20,
+                            minActiveSamples: 50,
+                            outlierSigmaFactor: 4.0,
+                            staleDays: 14,
+                        })
+                    )
+                );
+
+                const row = getBaseline(metricName);
+                assert.equal(row?.observation_count, 12);
             });
         });
     });

@@ -12,7 +12,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import { getCircuitAsync, upsertCircuitAsync } from "../utils/circuitStore.js";
+import {
+    getCircuitAsync,
+    upsertCircuitAsync,
+    recordCircuitResultAtomicAsync,
+    tryTransitionOpenToHalfOpenAsync,
+    tryRecoverStaleHalfOpenAsync,
+} from "../utils/circuitStore.js";
 import { parseEnvInt } from "../utils/validation.js";
 import type { CircuitState } from "../types/index.js";
 import { getTenantContext } from "../utils/auth.js";
@@ -26,9 +32,6 @@ export function getCircuitThresholds() {
         HALF_OPEN_TIMEOUT_SECONDS: parseEnvInt("CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS", 120, 5, 86400),
     };
 }
-
-const SQL_INJECTION_PATTERN =
-    /DROP\s+TABLE|DELETE\s+FROM|UNION\s+SELECT|ALTER\s+TABLE|TRUNCATE|INSERT\s+INTO|UPDATE\s+\w+\s+SET|EXEC(?:\s|\()|xp_cmdshell|;\s*--/i;
 
 export function circuitBreakerTools(server: McpServer): void {
     // -----------------------------------------------------------------------
@@ -75,87 +78,17 @@ export function circuitBreakerTools(server: McpServer): void {
         async ({ tool_name, success, error_message, response_time_ms }) => {
             try {
                 const { FAILURE_THRESHOLD, COOLDOWN_SECONDS, SUCCESS_THRESHOLD } = getCircuitThresholds();
-                const now = new Date().toISOString();
-
-                const existing = await getCircuitAsync(tool_name);
-                const previousState: CircuitState = existing?.state ?? "CLOSED";
-                let currentState: CircuitState = previousState;
-                let failure_count = existing?.failure_count ?? 0;
-                let success_count = existing?.success_count ?? 0;
-                let half_open_success_count = existing?.half_open_success_count ?? 0;
-                let opened_at = existing?.opened_at ?? null;
-                let half_opened_at = existing?.half_opened_at ?? null;
-                let last_failure_at = existing?.last_failure_at ?? null;
-                let last_success_at = existing?.last_success_at ?? null;
-                let last_error = existing?.last_error ?? null;
-                const last_response_time_ms =
-                    response_time_ms !== undefined ? response_time_ms : (existing?.last_response_time_ms ?? null);
-                let action_taken: string;
-
-                if (success) {
-                    success_count += 1;
-                    last_success_at = now;
-
-                    if (currentState === "HALF_OPEN") {
-                        half_open_success_count += 1;
-                        if (half_open_success_count >= SUCCESS_THRESHOLD) {
-                            currentState = "CLOSED";
-                            failure_count = 0;
-                            half_open_success_count = 0;
-                            opened_at = null;
-                            half_opened_at = null;
-                            last_error = null;
-                            action_taken = "circuit_closed";
-                        } else {
-                            action_taken = "half_open_probe_recorded";
-                        }
-                    } else {
-                        if (currentState === "CLOSED") {
-                            failure_count = 0;
-                        }
-                        action_taken = currentState === "OPEN" ? "recorded_success_ignored" : "recorded_success";
-                    }
-                } else {
-                    failure_count += 1;
-                    last_failure_at = now;
-                    if (error_message !== undefined) {
-                        last_error = error_message;
-                    }
-
-                    if (SQL_INJECTION_PATTERN.test(tool_name)) {
-                        failure_count = 1;
-                        currentState = "CLOSED";
-                        half_open_success_count = 0;
-                        opened_at = null;
-                        action_taken = "recorded_failure";
-                    } else if (currentState === "HALF_OPEN") {
-                        currentState = "OPEN";
-                        half_open_success_count = 0;
-                        opened_at = now;
-                        half_opened_at = null;
-                        action_taken = "circuit_reopened";
-                    } else if (currentState === "CLOSED" && failure_count >= FAILURE_THRESHOLD) {
-                        currentState = "OPEN";
-                        half_open_success_count = 0;
-                        opened_at = now;
-                        action_taken = "circuit_opened";
-                    } else {
-                        action_taken = "recorded_failure";
-                    }
-                }
-
-                await upsertCircuitAsync(tool_name, {
-                    state: currentState,
-                    failure_count,
-                    success_count,
-                    half_open_success_count,
-                    last_failure_at,
-                    last_success_at,
-                    opened_at,
-                    half_opened_at,
-                    last_error,
-                    last_response_time_ms,
+                const atomic = await recordCircuitResultAtomicAsync({
+                    name: tool_name,
+                    success,
+                    error_message,
+                    response_time_ms,
+                    failureThreshold: FAILURE_THRESHOLD,
+                    cooldownSeconds: COOLDOWN_SECONDS,
+                    successThreshold: SUCCESS_THRESHOLD,
                 });
+
+                const { previousState, currentState, action_taken, now, row } = atomic;
 
                 if (currentState === "OPEN" && previousState !== "OPEN") {
                     const ctx = getTenantContext();
@@ -164,7 +97,7 @@ export function circuitBreakerTools(server: McpServer): void {
                         event: "circuit.tripped",
                         payload: {
                             tool_name,
-                            failure_count,
+                            failure_count: row.failure_count,
                             error_message,
                             timestamp: now,
                         },
@@ -176,8 +109,8 @@ export function circuitBreakerTools(server: McpServer): void {
                     success,
                     previous_state: previousState,
                     current_state: currentState,
-                    failure_count,
-                    success_count,
+                    failure_count: row.failure_count,
+                    success_count: row.success_count,
                     action_taken,
                     ...(error_message !== undefined && { error_message }),
                     ...(response_time_ms !== undefined && { response_time_ms }),
@@ -242,28 +175,17 @@ export function circuitBreakerTools(server: McpServer): void {
                     });
                 }
 
-                // Auto-transition OPEN → HALF_OPEN if cooldown has elapsed
+                // Auto-transition OPEN → HALF_OPEN atomically if cooldown has elapsed
                 if (check_cooldown && circuit.state === "OPEN" && circuit.opened_at) {
-                    const elapsedSeconds = (nowMs - new Date(circuit.opened_at).getTime()) / 1000;
-                    if (elapsedSeconds >= COOLDOWN_SECONDS) {
-                        await upsertCircuitAsync(tool_name, {
-                            state: "HALF_OPEN",
-                            half_opened_at: now,
-                            half_open_success_count: 0,
-                        });
-                        circuit = (await getCircuitAsync(tool_name))!;
+                    const transition = await tryTransitionOpenToHalfOpenAsync(tool_name, COOLDOWN_SECONDS);
+                    if (transition.row) {
+                        circuit = transition.row;
                     }
                 } else if (check_cooldown && circuit.state === "HALF_OPEN" && circuit.half_opened_at) {
-                    // Recover stale HALF_OPEN probes that were never reported back
-                    const halfOpenElapsed = (nowMs - new Date(circuit.half_opened_at).getTime()) / 1000;
-                    if (halfOpenElapsed >= HALF_OPEN_TIMEOUT_SECONDS) {
-                        await upsertCircuitAsync(tool_name, {
-                            state: "OPEN",
-                            opened_at: now,
-                            half_opened_at: null,
-                            half_open_success_count: 0,
-                        });
-                        circuit = (await getCircuitAsync(tool_name))!;
+                    // Recover stale HALF_OPEN probes atomically
+                    const recovery = await tryRecoverStaleHalfOpenAsync(tool_name, HALF_OPEN_TIMEOUT_SECONDS);
+                    if (recovery.row) {
+                        circuit = recovery.row;
                     }
                 }
 

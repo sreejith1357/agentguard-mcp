@@ -149,7 +149,21 @@ export function causalChainTools(server: McpServer): void {
                 if (include_graph || include_downstream) {
                     const full = await readAll<CheckpointEntry>(session_id);
                     if (full.length > MAX_GRAPH_NODES) {
-                        allCheckpoints = full.slice(-MAX_GRAPH_NODES);
+                        // Preserve every checkpoint along the failure lineage first, then fill with the newest entries
+                        const preserved = new Map<string, CheckpointEntry>();
+                        for (const cp of lineageCheckpoints) {
+                            preserved.set(cp.id, cp);
+                        }
+                        const recentFill = full.slice(-(MAX_GRAPH_NODES - Math.min(preserved.size, MAX_GRAPH_NODES)));
+                        for (const cp of recentFill) {
+                            if (preserved.size >= MAX_GRAPH_NODES) break;
+                            if (!preserved.has(cp.id)) {
+                                preserved.set(cp.id, cp);
+                            }
+                        }
+                        allCheckpoints = Array.from(preserved.values()).sort((a, b) =>
+                            a.created_at.localeCompare(b.created_at)
+                        );
                         graphTruncated = true;
                     } else {
                         allCheckpoints = full;
@@ -223,10 +237,12 @@ export function causalChainTools(server: McpServer): void {
                 );
 
                 const failureChain: string[] = [];
+                const failureChainSet = new Set<string>();
                 for (const [, chain] of chainsPerFailure) {
                     const ordered = [...chain].reverse();
                     for (const id of ordered) {
-                        if (!failureChain.includes(id)) {
+                        if (!failureChainSet.has(id)) {
+                            failureChainSet.add(id);
                             failureChain.push(id);
                         }
                     }

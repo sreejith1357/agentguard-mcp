@@ -21,15 +21,35 @@ import type {
     FieldValidationResult,
 } from "../types/index.js";
 
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_REGEX_INPUT_LEN = 16_384;
+
+/**
+ * Heuristic static analyzer to reject catastrophic backtracking (ReDoS) regex patterns
+ * such as nested quantifiers `(a+)+`, `(.*)*`, `(a|aa)+`, or backreferences.
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+    if (!pattern || pattern.length > 256) return false;
+    // Reject backreferences (\1..\9) and lookbehinds
+    if (/\\[1-9]|(?<!\\)\(\?<[=!]/.test(pattern)) return false;
+    // Reject nested quantifiers: quantified group containing inner quantifier, e.g. (a+)+, (\w*)*, ([a-z]+){2,}
+    if (/\([^)]*(?:[+*]|\{\d+,?\d*\})[^)]*\)(?:[+*?]|\{\d+,?\d*\})/.test(pattern)) return false;
+    // Reject adjacent / stacked quantifiers like a++, a*+, a**
+    if (/(?:[+*]|\{\d+,?\d*\})\s*[+*]/.test(pattern)) return false;
+    // Reject quantified alternation groups with overlapping branches: (a|b)+ with quantifiers or wildcards inside
+    if (/\([^)]*\|[^)]*\)(?:[+*]|\{\d+,\})/.test(pattern) && /[.*+]/.test(pattern)) return false;
+    return true;
+}
+
 const CustomRuleSchema = z.object({
-    field: z.string().describe("The field name to apply this rule to"),
+    field: z.string().min(1).max(128).describe("The field name to apply this rule to"),
     min: z.number().optional().describe("Minimum numeric value (inclusive)"),
     max: z.number().optional().describe("Maximum numeric value (inclusive)"),
     pattern: z
         .string()
         .max(256)
         .optional()
-        .describe("Regex pattern the field value must match (as string)"),
+        .describe("Regex pattern the field value must match (checked against ReDoS heuristics)"),
 });
 
 const SchemaMapSchema = z
@@ -47,11 +67,13 @@ function resolveType(value: unknown): ExpectedFieldType {
 
 function getNestedField(obj: Record<string, unknown>, key: string): unknown {
     return key.split(".").reduce<unknown>((acc, part) => {
+        if (FORBIDDEN_PROTO_KEYS.has(part)) return undefined;
         if (acc !== null && typeof acc === "object") {
             if (Array.isArray(acc)) {
                 const idx = Number(part);
                 return Number.isInteger(idx) && idx >= 0 && idx < acc.length ? acc[idx] : undefined;
             }
+            if (!Object.hasOwn(acc, part)) return undefined;
             return (acc as Record<string, unknown>)[part];
         }
         return undefined;
@@ -152,7 +174,18 @@ function validateAge(
         return { ageSeconds: undefined, ageCheck: "no_timestamp", warnings, results };
     }
 
-    const parsed = new Date(String(timestampValue));
+    let parsed: Date;
+    if (typeof timestampValue === "number" && Number.isFinite(timestampValue)) {
+        const ms = Math.abs(timestampValue) < 1e12 ? timestampValue * 1000 : timestampValue;
+        parsed = new Date(ms);
+    } else if (typeof timestampValue === "string" && /^\d+(?:\.\d+)?$/.test(timestampValue.trim())) {
+        const num = Number(timestampValue.trim());
+        const ms = Math.abs(num) < 1e12 ? num * 1000 : num;
+        parsed = new Date(ms);
+    } else {
+        parsed = new Date(String(timestampValue));
+    }
+
     if (Number.isNaN(parsed.getTime())) {
         results["freshness:timestamp"] = {
             passed: false,
@@ -164,13 +197,20 @@ function validateAge(
 
     const ageSeconds = (Date.now() - parsed.getTime()) / 1000;
     const stale = ageSeconds > maxAgeSeconds;
+    const inFuture = ageSeconds < -60;
 
     results["freshness:timestamp"] = {
         passed: !stale,
         reason: stale
             ? `Data is ${ageSeconds.toFixed(1)}s old (max: ${maxAgeSeconds}s) — STALE`
+            : inFuture
+            ? `Data timestamp is ${Math.abs(ageSeconds).toFixed(1)}s in the future`
             : `Data is ${ageSeconds.toFixed(1)}s old (max: ${maxAgeSeconds}s) ✓`,
     };
+
+    if (inFuture) {
+        warnings.push(`Timestamp field "${foundField}" is ${Math.abs(ageSeconds).toFixed(1)}s in the future`);
+    }
 
     if (stale) {
         warnings.push(
@@ -206,6 +246,7 @@ function validateCustomRules(
             continue;
         }
 
+        
         if (rule.min !== undefined || rule.max !== undefined) {
             if (typeof value !== "number") {
                 results[`rule:${rule.field}:numeric`] = {
@@ -234,7 +275,15 @@ function validateCustomRules(
         }
 
         if (rule.pattern !== undefined) {
-            const strValue = String(value);
+            if (!isSafeRegexPattern(rule.pattern)) {
+                results[`rule:${rule.field}:pattern`] = {
+                    passed: false,
+                    reason: `Unsafe or ReDoS-prone regex pattern rejected: "${rule.pattern}"`,
+                };
+                errors.push(`Custom rule for "${rule.field}" has an unsafe regex pattern rejected for ReDoS protection`);
+                continue;
+            }
+            const strValue = String(value).slice(0, MAX_REGEX_INPUT_LEN);
             let regex: RegExp;
             try {
                 regex = new RegExp(rule.pattern);
@@ -271,7 +320,7 @@ export function validateToolResponseTool(server: McpServer): void {
             description:
                 "Inspects data returned from another MCP tool for five independent validation checks: " +
                 "1. Required field presence, 2. Field type schema validation, 3. Numeric value bounds & regex rules, " +
-                "4. Data freshness via timestamp age, 5. Prompt injection & delimiter spoofing detection. " +
+                "4. Data freshness via timestamp age, 5. Signature-based prompt injection & delimiter spoofing detection (heuristic regex/pattern matching, not an ML semantic classifier). " +
                 "Returns a structured report so you can gate downstream actions on data trustworthiness.",
             inputSchema: {
                 data: z
@@ -296,9 +345,10 @@ export function validateToolResponseTool(server: McpServer): void {
                     ),
                 custom_rules: z
                     .array(CustomRuleSchema)
+                    .max(50)
                     .optional()
                     .default([])
-                    .describe("Per-field sanity rules: numeric bounds and regex patterns"),
+                    .describe("Per-field sanity rules: numeric bounds and safe regex patterns (max 50 rules)"),
                 check_prompt_injection: z
                     .boolean()
                     .optional()
@@ -332,7 +382,13 @@ export function validateToolResponseTool(server: McpServer): void {
                         // Even when non-JSON string is provided, still scan for prompt injection if enabled!
                         const injectionScan = runInjectionCheck
                             ? scanForPromptInjection(data)
-                            : { prompt_injection_detected: false, risk_level: "none" as const, matches: [] };
+                            : {
+                                  prompt_injection_detected: false,
+                                  detection_method: "signature-based" as const,
+                                  limitations: "Signature-based check disabled.",
+                                  risk_level: "none" as const,
+                                  matches: [],
+                              };
 
                         const hasStructuralRequirements =
                             (required_fields && required_fields.length > 0) ||

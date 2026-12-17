@@ -1,0 +1,357 @@
+/**
+ * AgentGuard MCP — Audit Phase 1 Storage, Schema, Migration & Reliability Tests
+ *
+ * Covers:
+ *  - SQLite PRAGMA verification (WAL, busy_timeout, foreign_keys, broken auto_vacuum=INCREMENTAL order)
+ *  - EXPLAIN QUERY PLAN for hot queries vs maintenance retention DELETE scans
+ *  - Foreign key coverage gaps for tenant_id across tables & SQLITE_BUSY contention behavior
+ *  - Destructive legacy schema migration (DROP TABLE wipe) in isolated temp DB subprocess
+ *  - PostgreSQL pool limits/timeouts/error-listener audit & non-transactional deleteTenantCascade
+ *  - SQLite health check false-positive when closed, fail-fast config gaps, and SIGTERM drain behavior
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { spawn } from "node:child_process";
+import Database from "better-sqlite3";
+import db from "../src/db/schema.js";
+import {
+    PostgresConnectionPool,
+    PostgresControlPlaneRepository,
+    type PgQueryExecutor,
+} from "../src/repositories/postgresRepository.js";
+
+function getFreePort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.listen(0, "127.0.0.1", () => {
+            const addr = s.address() as net.AddressInfo;
+            s.close(() => resolve(addr.port));
+        });
+        s.on("error", reject);
+    });
+}
+
+function cleanupDbFiles(dbPath: string): void {
+    for (const s of ["", "-wal", "-shm"]) {
+        if (fs.existsSync(dbPath + s)) {
+            fs.unlinkSync(dbPath + s);
+        }
+    }
+}
+
+function runSubprocessNode(
+    script: string,
+    env: NodeJS.ProcessEnv
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+        const child = spawn(process.execPath, ["--import", "tsx", "-e", script], {
+            env: { ...process.env, ...env },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d.toString()));
+        child.stderr.on("data", (d) => (stderr += d.toString()));
+        child.on("close", (code) => resolve({ exitCode: code, stdout, stderr }));
+    });
+}
+
+describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
+    it("verifies WAL, busy_timeout, foreign_keys and reproduces auto_vacuum=NONE bug leaving freed pages unreclaimed", async () => {
+        const tmpDb = `/tmp/audit06-vacuum-${Date.now()}.db`;
+        cleanupDbFiles(tmpDb);
+
+        try {
+            const script = `
+                const fs = require("fs");
+                (async () => {
+                    const mod = await import("./src/db/schema.js");
+                    const localDb = mod.default?.default ?? mod.default;
+                    const { runDatabaseMaintenance } = await import("./src/utils/maintenance.js");
+                    const av = localDb.pragma("auto_vacuum", { simple: true });
+                    const jm = localDb.pragma("journal_mode", { simple: true });
+                    const bt = localDb.pragma("busy_timeout", { simple: true });
+                    const fk = localDb.pragma("foreign_keys", { simple: true });
+
+                    localDb.exec("BEGIN");
+                    const stmt = localDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)");
+                    for (let i = 0; i < 2000; i++) {
+                        stmt.run("t1", "p1", "prod", "tool_" + i, "2020-01-01T00:00:00Z", "2020-01");
+                    }
+                    localDb.exec("COMMIT");
+                    localDb.pragma("wal_checkpoint(TRUNCATE)");
+                    const peakBytes = fs.statSync(${JSON.stringify(tmpDb)}).size;
+                    const maint = await runDatabaseMaintenance();
+                    localDb.pragma("wal_checkpoint(TRUNCATE)");
+                    const afterMaintBytes = fs.statSync(${JSON.stringify(tmpDb)}).size;
+
+                    console.log(JSON.stringify({ av, jm, bt, fk, peakBytes, afterMaintBytes, deleted: maint.deleted_call_logs }));
+                    localDb.close();
+                })();
+            `;
+            const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: tmpDb });
+            assert.equal(res.exitCode, 0, res.stderr);
+            const parsed = JSON.parse(res.stdout.trim());
+            assert.equal(parsed.jm, "wal");
+            assert.equal(parsed.bt, 5000);
+            assert.equal(parsed.fk, 1);
+            // Bug proof: journal_mode = WAL ran before auto_vacuum = INCREMENTAL, so auto_vacuum stays 0 (NONE)
+            assert.equal(parsed.av, 0);
+            assert.equal(parsed.deleted, 2000);
+            assert.equal(parsed.afterMaintBytes, parsed.peakBytes);
+        } finally {
+            cleanupDbFiles(tmpDb);
+        }
+    });
+
+    it("verifies indexed hot paths vs full table scans in runMaintenance via EXPLAIN QUERY PLAN", () => {
+        const eqp = (sql: string, params: unknown[] = []): string[] =>
+            (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]).map((r) => r.detail);
+
+        const keyPlan = eqp(
+            "SELECT k.id FROM api_keys k JOIN tenants t ON k.tenant_id = t.tenant_id WHERE k.key_hash = ? AND k.is_active = 1 AND t.status = ?",
+            ["abc", "active"]
+        );
+        assert.ok(keyPlan.some((d) => d.includes("SEARCH k USING INDEX")));
+
+        const usagePlan = eqp(
+            "SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?",
+            ["t1", "2026-12"]
+        );
+        assert.ok(usagePlan.some((d) => d.includes("COVERING INDEX idx_call_logs_tenant")));
+
+        // Maintenance DELETEs scan entire tables because retention timestamp columns lack leading indexes
+        assert.ok(eqp("DELETE FROM call_logs WHERE called_at < ?", ["2026-01-01"]).some((d) => d.includes("SCAN call_logs")));
+        assert.ok(
+            eqp("DELETE FROM metric_observations WHERE recorded_at < ?", ["2026-01-01"]).some((d) =>
+                d.includes("SCAN metric_observations")
+            )
+        );
+        assert.ok(
+            eqp("DELETE FROM webhook_deliveries WHERE delivered_at < ?", ["2026-01-01"]).some((d) =>
+                d.includes("SCAN webhook_deliveries")
+            )
+        );
+        assert.ok(
+            eqp("DELETE FROM session_checkpoints WHERE created_at < ?", ["2026-01-01"]).some((d) =>
+                d.includes("SCAN session_checkpoints")
+            )
+        );
+    });
+
+    it("confirms partial tenant_id FK enforcement and SQLITE_BUSY throw under exclusive writer contention", async () => {
+        const tmpDb = `/tmp/audit06-fk-busy-${Date.now()}.db`;
+        cleanupDbFiles(tmpDb);
+
+        try {
+            const script = `
+                const Database = require("better-sqlite3");
+                (async () => {
+                    const mod = await import("./src/db/schema.js");
+                    const localDb = mod.default?.default ?? mod.default;
+
+                    // api_keys enforces FK to tenants
+                    let fkBlocked = false;
+                    try {
+                        localDb.prepare("INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("k1", "ghost-tenant", "h1", "ag_", "n", new Date().toISOString());
+                    } catch (e) {
+                        fkBlocked = e.code === "SQLITE_CONSTRAINT_FOREIGNKEY";
+                    }
+
+                    // Telemetry/control tables lack FK to tenants -> orphaned tenant_id allowed
+                    localDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)").run("ghost-tenant", "p1", "prod", "t", new Date().toISOString(), "2026-12");
+                    const orphanCount = localDb.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get("ghost-tenant").c;
+
+                    // Exclusive lock triggers SQLITE_BUSY without repository retry
+                    const locker = new Database(${JSON.stringify(tmpDb)});
+                    locker.exec("BEGIN EXCLUSIVE");
+                    localDb.pragma("busy_timeout = 30");
+                    let busyCode = null;
+                    try {
+                        localDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("t-busy", "Busy", "free", 10, "active", new Date().toISOString());
+                    } catch (e) {
+                        busyCode = e.code;
+                    }
+                    locker.exec("ROLLBACK");
+                    locker.close();
+
+                    console.log(JSON.stringify({ fkBlocked, orphanCount, busyCode }));
+                    localDb.close();
+                })();
+            `;
+            const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: tmpDb });
+            assert.equal(res.exitCode, 0, res.stderr);
+            const parsed = JSON.parse(res.stdout.trim());
+            assert.equal(parsed.fkBlocked, true);
+            assert.equal(parsed.orphanCount, 1);
+            assert.equal(parsed.busyCode, "SQLITE_BUSY");
+        } finally {
+            cleanupDbFiles(tmpDb);
+        }
+    });
+
+    it("reproduces destructive DROP TABLE migration wiping legacy circuit_breakers rows", async () => {
+        const legDb = `/tmp/audit06-legacy-${Date.now()}.db`;
+        cleanupDbFiles(legDb);
+
+        try {
+            const seed = new Database(legDb);
+            seed.exec("CREATE TABLE circuit_breakers (name TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'CLOSED', failure_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)");
+            seed.prepare("INSERT INTO circuit_breakers (name, state, failure_count, updated_at) VALUES (?, ?, ?, ?)").run(
+                "legacy_tool",
+                "OPEN",
+                7,
+                new Date().toISOString()
+            );
+            seed.close();
+
+            const script = `
+                (async () => {
+                    const mod = await import("./src/db/schema.js");
+                    const localDb = mod.default?.default ?? mod.default;
+                    const rows = localDb.prepare("SELECT * FROM circuit_breakers").all();
+                    console.log(JSON.stringify({ rowCount: rows.length }));
+                    localDb.close();
+                })();
+            `;
+            const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: legDb });
+            assert.equal(res.exitCode, 0, res.stderr);
+            assert.equal(JSON.parse(res.stdout.trim()).rowCount, 0);
+        } finally {
+            cleanupDbFiles(legDb);
+        }
+    });
+});
+
+describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
+    it("configures bounded pool defaults and lacks error listener on pg.Pool", async () => {
+        const poolWrapper = new PostgresConnectionPool("postgres://127.0.0.1:59999/agentguard", 15);
+        const internalPool = (poolWrapper as any).pool;
+        assert.equal(internalPool.options.max, 15);
+        assert.equal(internalPool.options.idleTimeoutMillis, 30_000);
+        assert.equal(internalPool.options.connectionTimeoutMillis, 5_000);
+        assert.equal(internalPool.options.statement_timeout, undefined);
+        assert.equal(internalPool.listenerCount("error"), 0);
+        await poolWrapper.close();
+    });
+
+    it("leaves partial tenant deletion in PostgresControlPlaneRepository.deleteTenantCascade on mid-way query error", async () => {
+        const executed: string[] = [];
+        const mockExecutor: PgQueryExecutor = {
+            async query(text: string) {
+                if (text.trim() === "SELECT 1" || text.includes("CREATE TABLE IF NOT EXISTS")) {
+                    return { rows: [{ ok: 1 }], rowCount: 1 };
+                }
+                executed.push(text.trim());
+                if (text.includes("DELETE FROM circuit_breakers")) {
+                    throw new Error("Simulated PG connection reset mid-cascade");
+                }
+                return { rows: [], rowCount: 1 };
+            },
+        };
+        const poolWrapper = new PostgresConnectionPool("postgres://mock", 5, mockExecutor);
+        const repo = new PostgresControlPlaneRepository(poolWrapper);
+
+        await assert.rejects(() => repo.deleteTenantCascade("t-victim"), /Simulated PG connection reset/);
+        // call_logs and session_checkpoints were already deleted outside any BEGIN/COMMIT transaction
+        assert.equal(executed.length, 3);
+        assert.ok(executed[0].includes("DELETE FROM call_logs"));
+        assert.ok(executed[1].includes("DELETE FROM session_checkpoints"));
+    });
+
+    it("reproduces false-positive SQLite health check after db.close(), missing fail-fast config checks, and SIGTERM drain", async () => {
+        // 1. SQLite getDatabaseHealth() returns healthy: true even when db is closed
+        const tmpDb = `/tmp/audit06-health-${Date.now()}.db`;
+        cleanupDbFiles(tmpDb);
+        try {
+            const script = `
+                (async () => {
+                    const mod = await import("./src/db/schema.js");
+                    const localDb = mod.default?.default ?? mod.default;
+                    const { RepositoryFactory } = await import("./src/repositories/factory.js");
+                    const factory = RepositoryFactory.getInstance();
+                    localDb.close();
+                    const health = await factory.getDatabaseHealth();
+                    console.log(JSON.stringify(health));
+                })();
+            `;
+            const res = await runSubprocessNode(script, { AGENTGUARD_DB_PATH: tmpDb });
+            assert.equal(res.exitCode, 0, res.stderr);
+            assert.equal(JSON.parse(res.stdout.trim()).healthy, true);
+        } finally {
+            cleanupDbFiles(tmpDb);
+        }
+
+        // 2. Config validation gaps & SIGTERM drain with active SSE + keep-alive socket
+        const port = await getFreePort();
+        const sigDb = `/tmp/audit06-sig-${Date.now()}.db`;
+        cleanupDbFiles(sigDb);
+        try {
+            // Invalid STORAGE_BACKEND=typo_db does NOT fail fast and falls back to sqlite
+            const badBackendPort = await getFreePort();
+            const badDb = `/tmp/audit06-bad-backend-${Date.now()}.db`;
+            const badProc = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    ...process.env,
+                    HOST: "127.0.0.1",
+                    PORT: String(badBackendPort),
+                    STORAGE_BACKEND: "typo_db",
+                    AGENTGUARD_DB_PATH: badDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            await new Promise((r) => setTimeout(r, 500));
+            assert.equal(badProc.exitCode, null);
+            assert.equal(fs.existsSync(badDb), true);
+            badProc.kill("SIGKILL");
+            await new Promise((r) => badProc.on("close", r));
+            cleanupDbFiles(badDb);
+
+            // Real server SIGTERM drain with keep-alive & SSE stream
+            const srv = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    ...process.env,
+                    HOST: "127.0.0.1",
+                    PORT: String(port),
+                    AGENTGUARD_DB_PATH: sigDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            await new Promise((r) => setTimeout(r, 600));
+
+            const keepAliveAgent = new http.Agent({ keepAlive: true });
+            await new Promise<void>((resolve) => {
+                http.get({ hostname: "127.0.0.1", port, path: "/health", agent: keepAliveAgent }, (res) => {
+                    res.resume();
+                    res.on("end", resolve);
+                });
+            });
+            const sseReq = http.get(
+                { hostname: "127.0.0.1", port, path: "/sse", headers: { Accept: "text/event-stream" } },
+                () => {}
+            );
+            sseReq.on("error", () => {});
+            await new Promise((r) => setTimeout(r, 150));
+
+            const startDrain = Date.now();
+            srv.kill("SIGTERM");
+            const exitCode = await new Promise<number | null>((resolve) => {
+                srv.on("close", (code) => resolve(code));
+            });
+            const drainMs = Date.now() - startDrain;
+
+            keepAliveAgent.destroy();
+            sseReq.destroy();
+            assert.equal(exitCode, 0);
+            assert.ok(drainMs < 3000, `Expected fast SIGTERM drain under 3s, got ${drainMs}ms`);
+        } finally {
+            cleanupDbFiles(sigDb);
+        }
+    });
+});

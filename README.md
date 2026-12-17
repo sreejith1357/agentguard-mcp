@@ -2,7 +2,7 @@
 
 <div align="center">
 
-# 🛡️ AgentGuard MCP (v3.1.2 Enterprise)
+# 🛡️ AgentGuard MCP (v3.2.0 Enterprise)
 
 **Active Control Plane & Governance Infrastructure for AI Agents built on the Model Context Protocol (MCP)**
 
@@ -47,7 +47,7 @@ Most AI agent observability platforms operate purely **after the fact**—loggin
 
 ### 🛡️ Active Execution Governance
 * **Infinite Loop & Trajectory Checkpointing**: Real-time detection of duplicate parameter patterns and recursive execution loops (`log_checkpoint`).
-* **Schema & Output Sanitization**: Validates tool payload structures, data freshness, and checks for prompt injection signatures (`validate_tool_response`).
+* **Schema & Output Sanitization**: Validates tool payload structures, data freshness, and performs **signature-based** prompt injection detection (deterministic regex, delimiter, Unicode smuggling, and base64-decoded pattern matching — not an ML semantic classifier) (`validate_tool_response`).
 * **Statistical Anomaly Detection**: Calculates Z-scores and sliding-window Exponential Moving Averages (EMA) to flag latency drift or anomalous output sizes (`detect_anomaly`).
 
 ### ⚡ Circuit Breaker Reliability Grid
@@ -73,7 +73,7 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 | Tool | Description | Key Inputs |
 | :--- | :--- | :--- |
 | `health_check` | Proactively tests HTTP/HTTPS target health and response latency before tool invocation. | `url`, `expected_status`, `timeout_ms` |
-| `validate_tool_response` | Inspects tool output data for schema types, required fields, freshness, and prompt injection signatures. | `data`, `schema`, `required_fields`, `max_age_seconds` |
+| `validate_tool_response` | Inspects tool output data for schema types, required fields, freshness, and signature-based prompt injection patterns. | `data`, `schema`, `required_fields`, `max_age_seconds` |
 | `log_checkpoint` | Records agent reasoning step and checks trajectory history for infinite loops. | `session_id`, `checkpoint_type`, `content`, `tags` |
 | `detect_anomaly` | Evaluates observed metrics against baseline statistics using Z-score outlier detection. | `value`, `baseline`, `metric_name`, `sensitivity` |
 | `get_session_history` | Retrieves full persistent session trajectory with type, timestamp, and tag filters. | `session_id`, `limit`, `checkpoint_type`, `tags` |
@@ -103,11 +103,21 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 
 ### 1. Run the MCP Server
 
+> [!IMPORTANT]
+> **Fail-Closed Security Rules (v3.2.0+)**:
+> - `AGENTGUARD_ADMIN_KEY` (for `/admin`) and `AGENTGUARD_API_KEY` (for `/mcp` & `/sse`) **must be distinct secrets**. The server **refuses to start** if both are set to the same value, and tenant-facing keys never grant `/admin` access.
+> - When keys are unset, `/admin`, `/mcp`, `/sse`, and `/messages` **refuse unauthenticated access (`401`)** by default. For local development without keys, set **both** `AGENTGUARD_DEV_MODE=true` and `HOST=127.0.0.1` (loopback-only).
+
 ```bash
-# Option A: Run directly via npx
+# Option A: Local Development via npx (loopback-only unauthenticated dev mode)
+AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npx agentguard-mcp-server
+
+# Option B: Production via npx with distinct keys
+AGENTGUARD_ADMIN_KEY=$(openssl rand -hex 32) \
+AGENTGUARD_API_KEY=$(openssl rand -hex 32) \
 npx agentguard-mcp-server
 
-# Option B: Run via Docker Container
+# Option C: Run via Docker Container (keys required; must be distinct)
 docker run -p 3000:3000 \
   -e AGENTGUARD_ADMIN_KEY=$(openssl rand -hex 32) \
   -e AGENTGUARD_API_KEY=$(openssl rand -hex 32) \
@@ -129,6 +139,7 @@ docker run -p 3000:3000 \
   }
 }
 ```
+*(In `--stdio` mode, you can optionally scope tools with `AGENTGUARD_STDIO_SCOPES` and set `AGENTGUARD_STDIO_TENANT_ID`.)*
 
 ---
 
@@ -173,7 +184,7 @@ Access the built-in management UI at `http://localhost:3000/admin`:
 
 * **Analytics**: Real-time tool call distribution and execution volume.
 * **Tenant Governance**: Manage customer slugs, subscription plans (`Free`, `Starter`, `Pro`, `Team`), monthly quotas, and account suspensions.
-* **API Keys**: Generate live Bearer tokens (`ag_live_...`) with instant copy helpers and key revocation.
+* **API Keys**: Generate live Bearer tokens (`ag_live_...`) with optional tool scopes, expiration windows, copy helpers, and key revocation.
 * **Circuit Grid**: Live monitor for tool circuit statuses with manual override reset buttons.
 * **Webhooks**: Configure real-time HTTP POST notification endpoints.
 * **Audit Trail**: Filterable security audit logs capturing administrative actions and request IP addresses.
@@ -186,7 +197,7 @@ Access the built-in management UI at `http://localhost:3000/admin`:
 | :--- | :--- | :--- |
 | **v1.0.0** | Core MCP Safety Tools | `health_check`, `validate_tool_response`, `log_checkpoint`, `detect_anomaly`, `get_session_history`. |
 | **v2.0.0 / v2.1.0** | Dynamic Reliability Engine | SQLite persistence, Circuit Breakers (`report_tool_result`, `get_circuit_state`), Causal BFS Analysis, and EMA Adaptive Baselines. |
-| **v3.0.0 / v3.1.2** | Enterprise SaaS Control Plane | SQLite WAL + PostgreSQL dual repository architecture, Standalone Admin Console (`/admin`), SHA-256 API Key hashing, Webhook Dispatcher, and Security Audit Logger. |
+| **v3.0.0 / v3.2.0** | Enterprise SaaS Control Plane | SQLite WAL + PostgreSQL dual repository architecture, Standalone Admin Console (`/admin`), SHA-256 API Key hashing, fail-closed auth defaults with strict key separation, per-tool transport governance, Webhook Dispatcher, and Security Audit Logger. |
 
 ---
 

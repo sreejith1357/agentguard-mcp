@@ -404,7 +404,7 @@ export function initializeDatabase(force: boolean = false): void {
     db.prepare(`
         INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
         VALUES (?, ?, ?)
-    `).run("3.1.2", "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, and rate limit buckets", new Date().toISOString());
+    `).run("3.2.0", "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, and rate limit buckets", new Date().toISOString());
 
     schemaInitialized = true;
 }

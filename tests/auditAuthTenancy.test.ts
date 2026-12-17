@@ -1,0 +1,301 @@
+/**
+ * AgentGuard MCP — Audit Phase 1 Security Tests: MCP Transport, Auth & Multi-Tenant IDOR
+ *
+ * Tests across local HTTP/SSE transport & SQLite store:
+ *  - Host/Origin validation, SSE UUID session generation, fixation rejection, cleanup
+ *  - Request size limit (>2MB), malformed JSON, Content-Type enforcement, JSON-RPC batch governance
+ *  - API key entropy (>=192 bits), SHA-256 non-plaintext storage, immediate revocation invalidation
+ *  - Two-tenant IDOR isolation across all 12 MCP tools and all /admin endpoints
+ *  - Concurrent AsyncLocalStorage tenant context isolation under parallel load
+ */
+
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import crypto from "node:crypto";
+import { app } from "../src/index.js";
+import { createTenant, createApiKey, revokeApiKeyAsync, hashApiKey } from "../src/utils/apiKeyStore.js";
+import { clearRateLimitState } from "../src/utils/rateLimiter.js";
+import db from "../src/db/schema.js";
+
+describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
+    let server: http.Server;
+    let baseUrl: string;
+    const ADMIN_KEY = "audit03-admin-secret-key";
+    const API_KEY = "audit03-master-secret-key";
+    let prevAdminKey: string | undefined;
+    let prevApiKey: string | undefined;
+
+    before(() => new Promise<void>((resolve) => {
+        prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
+        prevApiKey = process.env.AGENTGUARD_API_KEY;
+        process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
+        process.env.AGENTGUARD_API_KEY = API_KEY;
+        clearRateLimitState();
+
+        server = app.listen(0, "127.0.0.1", () => {
+            const addr = server.address() as { port: number };
+            baseUrl = `http://127.0.0.1:${addr.port}`;
+            resolve();
+        });
+    }));
+
+    after(() => new Promise<void>((resolve) => {
+        if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+        else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+        if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+        else process.env.AGENTGUARD_API_KEY = prevApiKey;
+        server.close(() => resolve());
+    }));
+
+    async function callToolAs(bearer: string, name: string, args: Record<string, unknown>) {
+        const res = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${bearer}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name, arguments: args },
+            }),
+        });
+        assert.equal(res.status, 200, `Tool ${name} returned HTTP ${res.status}`);
+        const txt = await res.text();
+        let rpc: any;
+        try {
+            rpc = JSON.parse(txt);
+        } catch {
+            const line = txt.split("\n").find((l) => l.startsWith("data: "));
+            rpc = line ? JSON.parse(line.slice(6)) : {};
+        }
+        return JSON.parse(rpc.result.content[0].text);
+    }
+
+    it("enforces request size >2MB, malformed JSON, Content-Type, SSE fixation & session cleanup", async () => {
+        // Oversized payload (> 2MB limit) rejected with 413
+        const bigPayload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "validate_tool_response", arguments: { data: "x".repeat(2_200_000) } },
+        });
+        const tooBigRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${API_KEY}`,
+            },
+            body: bigPayload,
+        });
+        assert.equal(tooBigRes.status, 413);
+
+        // Malformed JSON rejected with 400
+        const badJsonRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${API_KEY}`,
+            },
+            body: "{not-valid-json",
+        });
+        assert.equal(badJsonRes.status, 400);
+
+        // Attacker-supplied fixed sessionId fails with 404 (no session fixation)
+        const fixedRes = await fetch(`${baseUrl}/messages?sessionId=attacker-chosen-session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${API_KEY}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        assert.equal(fixedRes.status, 404);
+
+        // Open real SSE stream, check UUIDv4 format, verify text/plain rejected, close and verify cleanup
+        const ctrl = new AbortController();
+        const sseRes = await fetch(`${baseUrl}/sse`, {
+            headers: { Authorization: `Bearer ${API_KEY}` },
+            signal: ctrl.signal,
+        });
+        assert.equal(sseRes.status, 200);
+        const reader = sseRes.body!.getReader();
+        const firstChunk = new TextDecoder().decode((await reader.read()).value);
+        const match = /sessionId=([0-9a-f-]{36})/i.exec(firstChunk);
+        assert.ok(match, `Expected UUIDv4 sessionId in SSE endpoint event, got: ${firstChunk}`);
+        const sessionId = match![1];
+
+        // Unsupported Content-Type rejected on /messages
+        const badCtRes = await fetch(`${baseUrl}/messages?sessionId=${sessionId}`, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain", "Authorization": `Bearer ${API_KEY}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        assert.equal(badCtRes.status, 400);
+
+        // Disconnect SSE and confirm server cleans up session map entry
+        ctrl.abort();
+        await new Promise((r) => setTimeout(r, 40));
+        const afterCloseRes = await fetch(`${baseUrl}/messages?sessionId=${sessionId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${API_KEY}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        assert.equal(afterCloseRes.status, 404);
+    });
+
+    it("enforces key entropy (>=192 bits), hashed storage, immediate revocation, and cookie-free /admin auth", async () => {
+        const tid = `ent-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Entropy Tenant", plan: "pro" });
+        const keyObj = createApiKey({ tenant_id: tid, name: "Entropy Key" });
+
+        // ag_live_ + 48 hex chars (24 bytes = 192 bits entropy)
+        assert.match(keyObj.key, /^ag_live_[0-9a-f]{48}$/);
+
+        // Stored hashed in DB, not plaintext
+        const row = db.prepare("SELECT key_hash, prefix FROM api_keys WHERE id = ?").get(keyObj.id) as any;
+        assert.equal(row.key_hash, hashApiKey(keyObj.key));
+        assert.notEqual(row.key_hash, keyObj.key);
+        assert.equal(hashApiKey(keyObj.key).length, 64);
+
+        // Works before revocation
+        const okRes = await callToolAs(keyObj.key, "validate_tool_response", { data: { ok: true } });
+        assert.equal(okRes.valid, true);
+
+        // Immediately fails with 401 after revocation (same-node cache invalidated)
+        assert.equal(await revokeApiKeyAsync(keyObj.id), true);
+        const revokedHttp = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${keyObj.key}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        assert.equal(revokedHttp.status, 401);
+
+        // Verify no Set-Cookie headers on /admin login shell
+        const adminHtmlRes = await fetch(`${baseUrl}/admin`, { headers: { Accept: "text/html" } });
+        assert.equal(adminHtmlRes.status, 200);
+        assert.equal(adminHtmlRes.headers.get("set-cookie"), null);
+    });
+
+    it("prevents IDOR across ALL 12 tools and ALL admin endpoints between Tenant A and Tenant B (and under concurrent ALS)", async () => {
+        const ts = Date.now();
+        const tenantA = `idor-a-${ts}`;
+        const tenantB = `idor-b-${ts}`;
+        createTenant({ tenant_id: tenantA, name: "Tenant A", plan: "pro" });
+        createTenant({ tenant_id: tenantB, name: "Tenant B", plan: "pro" });
+        const keyA = createApiKey({ tenant_id: tenantA, name: "Key A" }).key;
+        const keyB = createApiKey({ tenant_id: tenantB, name: "Key B" }).key;
+
+        const sharedSession = `shared-sess-${ts}`;
+        const sharedMetric = `shared-metric-${ts}`;
+        const sharedCircuit = `shared-svc-${ts}`;
+
+        // Seed Tenant A state across checkpoints, causality, circuit breaker, and adaptive baseline
+        const rootA = await callToolAs(keyA, "log_checkpoint", {
+            session_id: sharedSession,
+            checkpoint_type: "reasoning",
+            content: "Tenant A sensitive plan",
+        });
+        const errA = await callToolAs(keyA, "log_checkpoint", {
+            session_id: sharedSession,
+            checkpoint_type: "error",
+            content: "Tenant A failure",
+            parent_checkpoint_id: rootA.id,
+        });
+        await callToolAs(keyA, "report_tool_result", { tool_name: sharedCircuit, success: false, error_message: "A err" });
+        await callToolAs(keyA, "record_observation", { metric_name: sharedMetric, value: 42 });
+
+        // Tenant B tests against ALL stateful + stateless tools using Tenant A's exact IDs
+        const histB = await callToolAs(keyB, "get_session_history", { session_id: sharedSession });
+        assert.equal(histB.total_found, 0);
+
+        const causeB = await callToolAs(keyB, "analyze_causality", {
+            session_id: sharedSession,
+            failed_checkpoint_ids: [errA.id],
+        });
+        assert.equal(causeB.error, "SESSION_NOT_FOUND");
+
+        const circB = await callToolAs(keyB, "get_circuit_state", { tool_name: sharedCircuit });
+        assert.equal(circB.state, "CLOSED");
+        assert.equal(circB.failure_count, 0);
+
+        // Tenant B calling reset_circuit on sharedCircuit must NOT reset Tenant A's failure_count
+        await callToolAs(keyB, "reset_circuit", { tool_name: sharedCircuit, reset_counters: true });
+        const circAAfterResetB = await callToolAs(keyA, "get_circuit_state", { tool_name: sharedCircuit });
+        assert.equal(circAAfterResetB.failure_count, 1);
+
+        const baseB = await callToolAs(keyB, "get_learned_baseline", { metric_name: sharedMetric });
+        assert.equal(baseB.error, "NO_BASELINE_FOUND");
+
+        // Tenant B resetting sharedMetric must NOT delete Tenant A's baseline
+        await callToolAs(keyB, "reset_baseline", { metric_name: sharedMetric, hard_delete: true });
+        const baseAAfter = await callToolAs(keyA, "get_learned_baseline", { metric_name: sharedMetric });
+        assert.equal(baseAAfter.observation_count, 1);
+
+        // detect_anomaly must NOT read Tenant A's metric
+        const anomB = await callToolAs(keyB, "detect_anomaly", { metric_name: sharedMetric, value: 42 });
+        assert.equal(anomB.error, "BASELINE_REQUIRED");
+
+        // Stateless tools execute cleanly without cross-tenant contamination
+        const valB = await callToolAs(keyB, "validate_tool_response", { data: { ok: true } });
+        assert.equal(valB.valid, true);
+        const hcB = await callToolAs(keyB, "health_check", { url: "http://127.0.0.1/blocked" });
+        assert.equal(hcB.error, "BLOCKED_PRIVATE_IP");
+
+        // Tenant keys & master API key must receive 401 on EVERY /admin endpoint
+        const adminRoutes: Array<[string, string]> = [
+            ["GET", "/admin/usage"],
+            ["GET", "/admin/metrics"],
+            ["GET", "/admin/tenants"],
+            ["POST", "/admin/tenants"],
+            ["PATCH", `/admin/tenants/${tenantA}`],
+            ["DELETE", `/admin/tenants/${tenantA}`],
+            ["GET", "/admin/api-keys"],
+            ["POST", "/admin/api-keys"],
+            ["DELETE", "/admin/api-keys/fake-id"],
+            ["GET", "/admin/webhooks"],
+            ["GET", "/admin/webhooks/deliveries"],
+            ["POST", "/admin/webhooks"],
+            ["DELETE", "/admin/webhooks/fake-id"],
+            ["GET", "/admin/circuits"],
+            ["POST", `/admin/circuits/${sharedCircuit}/reset`],
+            ["GET", "/admin/audit-logs"],
+            ["POST", "/admin/maintenance"],
+        ];
+        for (const [method, endpoint] of adminRoutes) {
+            for (const nonAdminBearer of [keyA, keyB, API_KEY]) {
+                const r = await fetch(`${baseUrl}${endpoint}`, {
+                    method,
+                    headers: {
+                        "Authorization": `Bearer ${nonAdminBearer}`,
+                        ...(method !== "GET" ? { "Content-Type": "application/json" } : {}),
+                    },
+                    ...(method !== "GET" ? { body: "{}" } : {}),
+                });
+                assert.equal(r.status, 401, `Expected 401 for ${method} ${endpoint} with non-admin key, got ${r.status}`);
+            }
+        }
+
+        // Concurrent AsyncLocalStorage tenant context isolation across interleaved requests
+        const parSess = `als-par-${ts}`;
+        await Promise.all([
+            callToolAs(keyA, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-A-1" }),
+            callToolAs(keyB, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-B-1" }),
+            callToolAs(keyA, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-A-2" }),
+            callToolAs(keyB, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-B-2" }),
+        ]);
+
+        const parA = await callToolAs(keyA, "get_session_history", { session_id: parSess });
+        const parB = await callToolAs(keyB, "get_session_history", { session_id: parSess });
+        assert.equal(parA.total_found, 2);
+        assert.equal(parB.total_found, 2);
+        assert.ok(parA.entries.every((e: any) => e.content.startsWith("only-A-")));
+        assert.ok(parB.entries.every((e: any) => e.content.startsWith("only-B-")));
+    });
+});

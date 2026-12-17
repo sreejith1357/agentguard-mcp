@@ -1,6 +1,6 @@
 # AgentGuard MCP Admin Console — Master User Guide & Tutorial
 
-Welcome to your complete masterclass for the **AgentGuard MCP Admin Console (v3.1.0 Enterprise)**! 
+Welcome to your complete guide for the **AgentGuard MCP Admin Console (v3.2.0 Enterprise)**! 
 
 Whether you are managing local test agents or operating a multi-tenant SaaS control plane in production, this guide breaks down **every single tab, form, button, metric, badge, and workflow** in plain, simple English.
 
@@ -30,7 +30,7 @@ Located at the very top of the screen, the header bar allows you to connect to t
 
 | UI Element | Type | Purpose & How to Use |
 | :--- | :--- | :--- |
-| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v3.1.0 Enterprise`. |
+| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v3.2.0 Enterprise`. |
 | **Host Input** | Text Box | Shows the backend server URL (defaults to `http://localhost:3000`). If managing a remote deployment, enter its address here. |
 | **Key Input** | Password Field | Displays `••••••••` representing your current `AGENTGUARD_ADMIN_KEY`. You can edit this field at any time to switch admin keys. |
 | **`● Live` Indicator** | Status Badge | Flashes green when the dashboard is successfully receiving real-time data from the server. |
@@ -125,15 +125,17 @@ Use this form to onboard a new company, project, or developer:
 #### A. "Generate Live API Key" Form
 1. **Assign to Tenant**: Select which registered tenant owns this key from the drop-down list.
 2. **Key Description**: Give the key a clear label (e.g. `Production Customer Service Agent` or `Staging Bot`).
-3. **`🔑 Generate Key` Button**: Generates a cryptographically strong 256-bit API key.
+3. **Tool Scopes (Optional CSV)**: Restrict this key to specific MCP tools (e.g. `health_check,detect_anomaly`). Leave blank for full tool access.
+4. **Expires In Days (Optional)**: Set an automatic expiration window (`1`–`3650` days). Leave blank for non-expiring keys.
+5. **`🔑 Generate Key` Button**: Generates a cryptographically strong 256-bit API key.
 
 #### B. The New Key Alert Box (CRITICAL!)
 When you generate a new key, a bright green box appears at the top of the console showing two critical pieces of information:
 
 1. **Raw API Key**: E.g., `ag_live_a1b2c3d4e5f6...`
    * **Important**: This key is shown **ONLY ONCE**. Copy it immediately!
-2. **Bearer Token Format**: E.g., `Bearer ag_live_a1b2c3d4e5f6...`
-   * Contains a handy `Copy Bearer` button so you can copy the exact header format needed in HTTP/MCP clients.
+2. **Authorization Header**: `Bearer ag_live_a1b2c3d4e5f6...`
+   * Contains a handy `Copy Bearer` button so you can copy the exact header value needed in HTTP/MCP clients.
 
 #### C. Active API Keys Table
 
@@ -142,9 +144,11 @@ When you generate a new key, a bright green box appears at the top of the consol
 | **Prefix** | The safe public identifier of the key (e.g. `ag_live_a1b2...`). The secret portion is hidden. |
 | **Name** | The description label you assigned to the key. |
 | **Tenant ID** | The tenant who owns this key. |
-| **Created** | Date and time the key was generated. |
-| **Last Used** | Timestamp of the key's last successful API request (or `Never`). |
-| **Action (`🚫 Revoke`)** | Immediately invalidates the key. Any agent using this key will be blocked instantly. |
+| **Scopes** | Allowed MCP tool scopes for the key (`All tools` if unrestricted). |
+| **Expires** | Expiration date (`Never` if non-expiring). |
+| **Created** | Date the key was generated. |
+| **Last Used** | Date of the key's last successful API request (or `Never`). |
+| **Action (`Revoke`)** | Immediately invalidates the key. Any agent using this key will be blocked instantly. |
 
 ---
 

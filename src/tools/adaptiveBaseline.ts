@@ -11,9 +11,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
 import {
-    recordObservationAsync,
+    evaluateBaselineDegradation,
+    recordAndUpdateBaselineAtomicAsync,
     getBaselineAsync,
-    upsertBaselineAsync,
     resetBaselineAsync,
     getRecentObservationsAsync,
     getObservationCountAsync,
@@ -29,36 +29,6 @@ export function getBaselineConfig() {
         MIN_ACTIVE_SAMPLES: parseEnvInt("BASELINE_MIN_ACTIVE_SAMPLES", 50, 5, 10000),
         STALE_DAYS: parseEnvInt("BASELINE_STALE_DAYS", 14, 1, 3650),
     };
-}
-
-function isBaselineDegraded(params: {
-    observation_count: number;
-    winsorized_count: number;
-    last_observed_at: string;
-    staleDays: number;
-}): { degraded: boolean; reason?: string } {
-    if (params.observation_count >= 10) {
-        const poisonRatio = params.winsorized_count / params.observation_count;
-        if (poisonRatio > 0.3) {
-            return {
-                degraded: true,
-                reason: `High outlier rate (${(poisonRatio * 100).toFixed(1)}% of observations winsorized) — baseline may be drifting or poisoned.`,
-            };
-        }
-    }
-
-    const lastMs = new Date(params.last_observed_at).getTime();
-    if (!Number.isNaN(lastMs)) {
-        const ageDays = (Date.now() - lastMs) / (24 * 60 * 60 * 1000);
-        if (ageDays > params.staleDays) {
-            return {
-                degraded: true,
-                reason: `Baseline is stale (${ageDays.toFixed(1)} days since last observation; threshold ${params.staleDays}d).`,
-            };
-        }
-    }
-
-    return { degraded: false };
 }
 
 export function adaptiveBaselineTools(server: McpServer): void {
@@ -98,101 +68,44 @@ export function adaptiveBaselineTools(server: McpServer): void {
             try {
                 const { DEFAULT_WINDOW_SIZE, MIN_ACTIVE_SAMPLES, STALE_DAYS } = getBaselineConfig();
 
-                await recordObservationAsync(metric_name, value);
-
-                const existing = await getBaselineAsync(metric_name);
-                const window_size = existing?.window_size ?? requestedWindowSize ?? DEFAULT_WINDOW_SIZE;
-                const alpha = 2 / (window_size + 1);
-
-                let ema_mean: number;
-                let ema_variance: number;
-                let observation_count: number;
-                let first_observed_at: string;
-                let winsorized_count = existing?.winsorized_count ?? 0;
-                let is_winsorized = false;
-                let effective_value = value;
-                const now = new Date().toISOString();
-
-                if (!existing || existing.observation_count === 0) {
-                    ema_mean = value;
-                    ema_variance = 0;
-                    observation_count = 1;
-                    first_observed_at = now;
-                } else {
-                    const oldMean = existing.ema_mean;
-                    const oldVariance = existing.ema_variance;
-                    const oldStdDev = Math.sqrt(oldVariance);
-                    const effectiveStdDev = oldStdDev > 0 ? oldStdDev : Math.max(0.05 * Math.abs(oldMean), 1.0);
-
-                    if (existing.observation_count >= 3) {
-                        const diff = value - oldMean;
-                        const thresholdDelta = OUTLIER_SIGMA_FACTOR * effectiveStdDev;
-                        if (Math.abs(diff) > thresholdDelta) {
-                            is_winsorized = true;
-                            effective_value = oldMean + (diff > 0 ? 1 : -1) * thresholdDelta;
-                            winsorized_count += 1;
-                        }
-                    }
-
-                    ema_mean = alpha * effective_value + (1 - alpha) * oldMean;
-                    ema_variance =
-                        alpha * Math.pow(effective_value - oldMean, 2) +
-                        (1 - alpha) * oldVariance;
-                    observation_count = existing.observation_count + 1;
-                    first_observed_at = existing.first_observed_at;
-                }
-
-                const degradation = isBaselineDegraded({
-                    observation_count,
-                    winsorized_count,
-                    last_observed_at: now,
+                const atomic = await recordAndUpdateBaselineAtomicAsync({
+                    metricName: metric_name,
+                    value,
+                    requestedWindowSize,
+                    defaultWindowSize: DEFAULT_WINDOW_SIZE,
+                    minActiveSamples: MIN_ACTIVE_SAMPLES,
+                    outlierSigmaFactor: OUTLIER_SIGMA_FACTOR,
                     staleDays: STALE_DAYS,
                 });
 
-                const status: BaselineStatus = degradation.degraded
-                    ? "degraded"
-                    : observation_count >= MIN_ACTIVE_SAMPLES
-                    ? "active"
-                    : "learning";
-
-                await upsertBaselineAsync(metric_name, {
-                    ema_mean,
-                    ema_variance,
-                    observation_count,
-                    status,
-                    winsorized_count,
-                    first_observed_at,
-                    last_observed_at: now,
-                    window_size,
-                });
-
-                const current_stddev = Math.sqrt(ema_variance);
+                const { row, is_winsorized, effective_value_used, degradation_reason, now } = atomic;
+                const current_stddev = Math.sqrt(row.ema_variance);
                 const confidence_percent = Number(
-                    (Math.min(observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
+                    (Math.min(row.observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
                 );
 
                 const message =
-                    status === "degraded"
-                        ? `Baseline marked degraded: ${degradation.reason}`
-                        : status === "learning"
-                        ? `Recorded observation ${observation_count}/${MIN_ACTIVE_SAMPLES} (shadow mode). Need ${
-                              MIN_ACTIVE_SAMPLES - observation_count
+                    row.status === "degraded"
+                        ? `Baseline marked degraded: ${degradation_reason ?? "outlier rate or staleness exceeded threshold"}`
+                        : row.status === "learning"
+                        ? `Recorded observation ${row.observation_count}/${MIN_ACTIVE_SAMPLES} (shadow mode). Need ${
+                              MIN_ACTIVE_SAMPLES - row.observation_count
                           } more for active status.`
-                        : `Baseline is active after ${observation_count} observations.`;
+                        : `Baseline is active after ${row.observation_count} observations.`;
 
                 return buildResponse({
                     metric_name,
                     value_recorded: value,
-                    effective_value_used: effective_value,
+                    effective_value_used,
                     is_winsorized,
-                    winsorized_count,
-                    observation_count,
-                    current_mean: Number(ema_mean.toFixed(4)),
+                    winsorized_count: row.winsorized_count,
+                    observation_count: row.observation_count,
+                    current_mean: Number(row.ema_mean.toFixed(4)),
                     current_stddev: Number(current_stddev.toFixed(4)),
                     confidence_percent,
-                    status,
-                    learning_status: status,
-                    window_size,
+                    status: row.status,
+                    learning_status: row.status,
+                    window_size: row.window_size,
                     message,
                     ...(context && { context }),
                     timestamp: now,
@@ -252,7 +165,7 @@ export function adaptiveBaselineTools(server: McpServer): void {
                     (Math.min(effectiveCount / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
                 );
 
-                const degradation = isBaselineDegraded({
+                const degradation = evaluateBaselineDegradation({
                     observation_count: effectiveCount,
                     winsorized_count: baseline.winsorized_count ?? 0,
                     last_observed_at: baseline.last_observed_at,

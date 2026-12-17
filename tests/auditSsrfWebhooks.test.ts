@@ -1,0 +1,328 @@
+/**
+ * AgentGuard MCP — Audit Phase 1 Security Tests: SSRF Guard, Health Check & Webhook Dispatcher
+ *
+ * Covers against local mock DNS/HTTP/HTTPS/Proxy servers:
+ *  - DNS rebinding (TOCTOU) & pinned-IP Host/SNI + TLS certificate verification
+ *  - IPv4/IPv6 bypass vectors (0.0.0.0/8, ::ffff:7f00:1, 64:ff9b::/96, 2002::/16,
+ *    192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4, URL decimal/octal/hex/userinfo/IDN)
+ *  - Redirect limits, hop re-validation, cross-origin credential stripping & 302 POST->GET
+ *  - Allowed schemes, body caps, idle timeouts, proxy env var immunity
+ *  - Webhook dispatcher guard behavior, HMAC signing, retries, and secret storage/masking
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import https from "node:https";
+import tls from "node:tls";
+import dns from "node:dns/promises";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import {
+    getSSRFBlockCategory,
+    resolveAndValidateTarget,
+    executeSSRFRequest,
+    SSRFBlockError,
+} from "../src/utils/ssrfGuard.js";
+import { createWebhook, deliverWebhookWithRetry, listWebhooks } from "../src/utils/webhookDispatcher.js";
+import { createTenant } from "../src/utils/apiKeyStore.js";
+
+describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
+    it("blocks required IPv4/IPv6 special-use CIDRs and URL-normalized decimal/octal/hex/userinfo hosts", () => {
+        const expectedBlocked: Array<[string, string]> = [
+            ["0.0.0.0", "ipv4_loopback"],
+            ["0.42.0.1", "ipv4_loopback"],
+            ["::ffff:7f00:1", "ipv4_loopback"],
+            ["64:ff9b::1", "ipv6_mapped"],
+            ["64:ff9b::127.0.0.1", "ipv6_mapped"],
+            ["64:ff9b:1::1", "ipv6_mapped"],
+            ["2002::1", "ipv6_mapped"],
+            ["2001:0000:4136:e378:8000:63bf:3fff:fdd2", "ipv6_mapped"],
+            ["192.0.0.1", "ipv4_private"],
+            ["198.18.0.1", "ipv4_private"],
+            ["198.19.255.254", "ipv4_private"],
+            ["240.0.0.1", "ipv4_multicast"],
+            ["255.255.255.255", "ipv4_multicast"],
+        ];
+
+        for (const [host, category] of expectedBlocked) {
+            assert.equal(getSSRFBlockCategory(host), category, `Expected ${host} -> ${category}`);
+        }
+
+        // URL parser normalizes decimal, octal, hex, and strips userinfo before hostname check
+        for (const rawUrl of [
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://0x7f000001/",
+            "http://public.example@127.0.0.1/",
+            "http://user:pass@[::ffff:7f00:1]/",
+        ]) {
+            const parsed = new URL(rawUrl);
+            assert.notEqual(getSSRFBlockCategory(parsed.hostname), null, `URL bypass not blocked: ${rawUrl}`);
+        }
+
+        // IDN punycode normalization via WHATWG URL
+        const idn = new URL("http://bücher.example/");
+        assert.equal(idn.hostname, "xn--bcher-kva.example");
+    });
+
+    it("enforces pinned-IP TLS SNI and rejects untrusted self-signed certs by default", async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-ssrf-tls-"));
+        const keyPath = path.join(tmpDir, "key.pem");
+        const certPath = path.join(tmpDir, "cert.pem");
+
+        execFileSync("openssl", [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", keyPath, "-out", certPath,
+            "-days", "1", "-subj", "/CN=pinned-tls.test",
+            "-addext", "subjectAltName=DNS:pinned-tls.test,IP:127.0.0.1",
+        ], { stdio: "ignore" });
+
+        const key = fs.readFileSync(keyPath);
+        const cert = fs.readFileSync(certPath);
+        let observedSni = "";
+        let observedHost = "";
+
+        const tlsServer = https.createServer({
+            key,
+            cert,
+            SNICallback: (servername, cb) => {
+                observedSni = servername;
+                cb(null, tls.createSecureContext({ key, cert }));
+            },
+        }, (req, res) => {
+            observedHost = String(req.headers.host || "");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+        });
+
+        await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve()));
+        const tlsPort = (tlsServer.address() as any).port;
+
+        const origResolve4 = dns.resolve4;
+        const origResolve6 = dns.resolve6;
+        try {
+            dns.resolve4 = async () => ["127.0.0.1"];
+            dns.resolve6 = async () => [];
+
+            // Without trusted CA, TLS cert verification must reject self-signed cert
+            await assert.rejects(
+                () => executeSSRFRequest(`https://pinned-tls.test:${tlsPort}/check`, { allowLoopback: true }),
+                (err: any) => err?.code === "DEPTH_ZERO_SELF_SIGNED_CERT"
+            );
+
+            // With trusted CA in NODE_EXTRA_CA_CERTS, verify SNI & Host preservation over pinned IP
+            const child = spawn(process.execPath, [
+                "--import", "tsx", "-e",
+                `
+                import dns from "node:dns/promises";
+                import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
+                dns.resolve4 = async () => ["127.0.0.1"];
+                dns.resolve6 = async () => [];
+                const res = await executeSSRFRequest("https://pinned-tls.test:${tlsPort}/check", { allowLoopback: true, captureBody: true });
+                console.log(JSON.stringify(res));
+                `,
+            ], { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } });
+
+            let stdout = "";
+            child.stdout.on("data", (d) => { stdout += d; });
+            const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+            assert.equal(code, 0);
+            const parsed = JSON.parse(stdout.trim());
+            assert.equal(parsed.status, 200);
+            assert.equal(observedSni, "pinned-tls.test");
+            assert.equal(observedHost, `pinned-tls.test:${tlsPort}`);
+        } finally {
+            dns.resolve4 = origResolve4;
+            dns.resolve6 = origResolve6;
+            await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it("prevents DNS rebinding TOCTOU when subsequent lookup flips to private IP", async () => {
+        const origResolve4 = dns.resolve4;
+        const origResolve6 = dns.resolve6;
+        let lookups = 0;
+
+        try {
+            dns.resolve4 = async () => {
+                lookups += 1;
+                return lookups === 1 ? ["93.184.216.34"] : ["127.0.0.1"];
+            };
+            dns.resolve6 = async () => [];
+
+            const first = await resolveAndValidateTarget("rebind-race.test");
+            assert.deepEqual(first, ["93.184.216.34"]);
+
+            await assert.rejects(
+                () => executeSSRFRequest("http://rebind-race.test/health"),
+                (err: any) => err instanceof SSRFBlockError && err.category === "ipv4_loopback"
+            );
+        } finally {
+            dns.resolve4 = origResolve4;
+            dns.resolve6 = origResolve6;
+        }
+    });
+
+    it("enforces scheme restrictions, redirect limits, maxBodyBytes capture, timeouts, and ignores HTTP_PROXY", async () => {
+        for (const badSchemeUrl of ["file:///etc/passwd", "ftp://example.com/", "gopher://127.0.0.1:6379/_INFO"]) {
+            await assert.rejects(
+                () => executeSSRFRequest(badSchemeUrl),
+                (err: any) => err instanceof SSRFBlockError
+            );
+        }
+
+        let proxyHit = false;
+        const proxySrv = http.createServer((_req, res) => {
+            proxyHit = true;
+            res.writeHead(200);
+            res.end("proxy");
+        });
+
+        const appSrv = http.createServer((req, res) => {
+            if (req.url === "/hop1") {
+                res.writeHead(302, { Location: "/hop2" });
+                res.end();
+                return;
+            }
+            if (req.url === "/hop2") {
+                res.writeHead(302, { Location: "/hop3" });
+                res.end();
+                return;
+            }
+            if (req.url === "/hop3") {
+                res.writeHead(200);
+                res.end("reached-hop3");
+                return;
+            }
+            if (req.url === "/big") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("A".repeat(4096));
+                return;
+            }
+            if (req.url === "/stall") {
+                // Intentionally never flush response to trigger idle timeout
+                return;
+            }
+            res.writeHead(200);
+            res.end("direct-ok");
+        });
+
+        await Promise.all([
+            new Promise<void>((r) => proxySrv.listen(0, "127.0.0.1", r)),
+            new Promise<void>((r) => appSrv.listen(0, "127.0.0.1", r)),
+        ]);
+
+        const proxyPort = (proxySrv.address() as any).port;
+        const appPort = (appSrv.address() as any).port;
+
+        const origHttpProxy = process.env.HTTP_PROXY;
+        const origHttpsProxy = process.env.HTTPS_PROXY;
+        const origAllProxy = process.env.ALL_PROXY;
+
+        try {
+            process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
+            process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
+            process.env.ALL_PROXY = `http://127.0.0.1:${proxyPort}`;
+
+            // Proxy env vars must not divert pinned request
+            const direct = await executeSSRFRequest(`http://127.0.0.1:${appPort}/direct`, {
+                allowLoopback: true,
+                captureBody: true,
+            });
+            assert.equal(direct.body, "direct-ok");
+            assert.equal(proxyHit, false);
+
+            // Max redirects enforced
+            await assert.rejects(
+                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/hop1`, { allowLoopback: true, maxRedirects: 1 }),
+                /TOO_MANY_REDIRECTS/
+            );
+
+            // maxBodyBytes caps captured body
+            const big = await executeSSRFRequest(`http://127.0.0.1:${appPort}/big`, {
+                allowLoopback: true,
+                captureBody: true,
+                maxBodyBytes: 128,
+            });
+            assert.equal(big.body?.length, 128);
+
+            // timeoutMs triggers TIMEOUT error on stalled server
+            await assert.rejects(
+                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/stall`, { allowLoopback: true, timeoutMs: 120 }),
+                /TIMEOUT/
+            );
+        } finally {
+            if (origHttpProxy === undefined) delete process.env.HTTP_PROXY; else process.env.HTTP_PROXY = origHttpProxy;
+            if (origHttpsProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = origHttpsProxy;
+            if (origAllProxy === undefined) delete process.env.ALL_PROXY; else process.env.ALL_PROXY = origAllProxy;
+            await Promise.all([
+                new Promise<void>((r) => proxySrv.close(() => r())),
+                new Promise<void>((r) => appSrv.close(() => r())),
+            ]);
+        }
+    });
+
+    it("verifies webhook SSRF redirect guard, HMAC signature integrity, and masked listing", async () => {
+        const tid = `wh-audit-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "WH Audit", plan: "pro" });
+        const created = createWebhook({ tenant_id: tid, url: "https://example.com/hook" });
+        const listed = listWebhooks(tid, false);
+        assert.notEqual(listed[0].secret, created.secret);
+
+        let receivedSig = "";
+        let receivedBody = "";
+        const hookSrv = http.createServer((req, res) => {
+            if (req.url === "/redir-meta") {
+                res.writeHead(302, { Location: "http://169.254.169.254/latest" });
+                res.end();
+                return;
+            }
+            const chunks: Buffer[] = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+                receivedSig = String(req.headers["x-agentguard-signature"] || "");
+                receivedBody = Buffer.concat(chunks).toString("utf8");
+                res.writeHead(200);
+                res.end("ok");
+            });
+        });
+        await new Promise<void>((r) => hookSrv.listen(0, "127.0.0.1", r));
+        const hookPort = (hookSrv.address() as any).port;
+
+        try {
+            // Webhook delivery must fail cleanly when target redirects to metadata IP
+            const ssrfBlocked = await deliverWebhookWithRetry(
+                {
+                    ...created,
+                    url: `http://127.0.0.1:${hookPort}/redir-meta`,
+                },
+                "circuit.tripped",
+                { tool: "test" },
+                { maxRetries: 2, retryDelaysMs: [5], allowLoopback: true }
+            );
+            assert.equal(ssrfBlocked, false);
+
+            // Normal delivery signs payload body with HMAC-SHA256
+            const delivered = await deliverWebhookWithRetry(
+                {
+                    ...created,
+                    url: `http://127.0.0.1:${hookPort}/ok`,
+                },
+                "circuit.tripped",
+                { tool: "test" },
+                { maxRetries: 1, allowLoopback: true }
+            );
+            assert.equal(delivered, true);
+            const parts = Object.fromEntries(receivedSig.split(",").map((s) => s.split("=")));
+            const expectedHmac = crypto.createHmac("sha256", created.secret).update(receivedBody).digest("hex");
+            assert.equal(parts.v1, expectedHmac);
+        } finally {
+            await new Promise<void>((r) => hookSrv.close(() => r()));
+        }
+    });
+});

@@ -6,19 +6,29 @@
  */
 
 import crypto from "node:crypto";
-import db from "../db/schema.js";
+import { getControlPlaneRepository } from "../repositories/factory.js";
+import type { ControlPlaneAuditLog } from "../repositories/interfaces.js";
 
-export interface AuditLogRecord {
-    id: string;
+export type AuditLogRecord = ControlPlaneAuditLog;
+
+function buildAuditRecord(params: {
     action: string;
-    tenant_id: string | null;
-    details: string | null;
-    ip_address: string | null;
-    created_at: string;
+    tenant_id?: string | null;
+    details?: string | null;
+    ip_address?: string | null;
+}): AuditLogRecord {
+    return {
+        id: `audit_${crypto.randomBytes(8).toString("hex")}`,
+        action: params.action,
+        tenant_id: params.tenant_id || null,
+        details: params.details || null,
+        ip_address: params.ip_address || "unknown",
+        created_at: new Date().toISOString(),
+    };
 }
 
 /**
- * Logs an administrative action to the audit trail.
+ * Logs an administrative action to the active backend audit trail.
  */
 export function logAdminAction(params: {
     action: string;
@@ -26,34 +36,50 @@ export function logAdminAction(params: {
     details?: string | null;
     ip_address?: string | null;
 }): AuditLogRecord {
-    const id = `audit_${crypto.randomBytes(8).toString("hex")}`;
-    const createdAt = new Date().toISOString();
-    const tenantId = params.tenant_id || null;
-    const details = params.details || null;
-    const ipAddress = params.ip_address || "unknown";
-
+    const record = buildAuditRecord(params);
     try {
-        db.prepare(`
-            INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `).run(id, params.action, tenantId, details, ipAddress, createdAt);
+        const res = getControlPlaneRepository().insertAdminAuditLog(record);
+        if (res instanceof Promise) res.catch((err) => console.error("[AuditLogger] Failed:", err));
     } catch (err) {
         console.error("[AuditLogger] Failed to write audit log:", err);
     }
+    return record;
+}
 
+export async function logAdminActionAsync(params: {
+    action: string;
+    tenant_id?: string | null;
+    details?: string | null;
+    ip_address?: string | null;
+}): Promise<AuditLogRecord> {
+    const record = buildAuditRecord(params);
+    try {
+        await getControlPlaneRepository().insertAdminAuditLog(record);
+    } catch (err) {
+        console.error("[AuditLogger] Failed to write audit log:", err);
+    }
+    return record;
+}
+
+function normalizeAuditQuery(
+    optionsOrLimit:
+        | number
+        | {
+              limit?: number;
+              action?: string;
+              tenant_id?: string;
+              since?: string;
+          } = 100
+) {
+    const opts = typeof optionsOrLimit === "number" ? { limit: optionsOrLimit } : optionsOrLimit;
     return {
-        id,
-        action: params.action,
-        tenant_id: tenantId,
-        details,
-        ip_address: ipAddress,
-        created_at: createdAt,
+        limit: Math.min(Math.max(opts.limit ?? 100, 1), 1000),
+        action: opts.action,
+        tenant_id: opts.tenant_id,
+        since: opts.since,
     };
 }
 
-/**
- * Retrieves recent audit logs from SQLite with optional filtering.
- */
 export function listAdminAuditLogs(
     optionsOrLimit:
         | number
@@ -64,32 +90,27 @@ export function listAdminAuditLogs(
               since?: string;
           } = 100
 ): AuditLogRecord[] {
-    const opts = typeof optionsOrLimit === "number" ? { limit: optionsOrLimit } : optionsOrLimit;
-    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 1000);
-
     try {
-        let sql = `SELECT id, action, tenant_id, details, ip_address, created_at FROM admin_audit_logs WHERE 1=1`;
-        const params: unknown[] = [];
+        const res = getControlPlaneRepository().listAdminAuditLogs(normalizeAuditQuery(optionsOrLimit));
+        return res instanceof Promise ? [] : res;
+    } catch {
+        return [];
+    }
+}
 
-        if (opts.action) {
-            sql += ` AND action = ?`;
-            params.push(opts.action);
-        }
-        if (opts.tenant_id && opts.tenant_id !== "all") {
-            sql += ` AND tenant_id = ?`;
-            params.push(opts.tenant_id);
-        }
-        if (opts.since) {
-            sql += ` AND created_at >= ?`;
-            params.push(opts.since);
-        }
-
-        sql += ` ORDER BY created_at DESC LIMIT ?`;
-        params.push(limit);
-
-        return db.prepare(sql).all(...params) as AuditLogRecord[];
-    } catch (err) {
-        console.error("[AuditLogger] Failed to list audit logs:", err);
+export async function listAdminAuditLogsAsync(
+    optionsOrLimit:
+        | number
+        | {
+              limit?: number;
+              action?: string;
+              tenant_id?: string;
+              since?: string;
+          } = 100
+): Promise<AuditLogRecord[]> {
+    try {
+        return await getControlPlaneRepository().listAdminAuditLogs(normalizeAuditQuery(optionsOrLimit));
+    } catch {
         return [];
     }
 }

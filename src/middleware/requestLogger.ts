@@ -1,83 +1,142 @@
 /**
- * AgentGuard MCP v3.1.2 — Request Lifecycle & Telemetry Middleware
+ * AgentGuard MCP — Request Lifecycle, Batch Governance & Per-Tool Telemetry
  *
- * Cleanly captures MCP tool execution timing and completion errors without
- * fragile monkey-patching inside index.ts.
+ * Extracts single or batched JSON-RPC `tools/call` entries, enforces tool scopes,
+ * rate limits, and monthly quotas per tool call on HTTP transports (`/mcp`, `/messages`),
+ * and ensures every tool execution across StreamableHTTP, SSE, and Stdio is logged.
  */
 
 import type { Request, Response } from "express";
-import { logCall } from "../utils/callLogger.js";
+import { logCallAsync } from "../utils/callLogger.js";
+import { checkTenantRateLimitAsync } from "../utils/rateLimiter.js";
+import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import type { TenantIdentity } from "../utils/auth.js";
 
-/**
- * Extracts a JSON-RPC / MCP error code from a serialized MCP response payload if present.
- */
-function detectMcpErrorCode(body: string, statusCode: number): { success: boolean; errorCode?: string } {
-    if (statusCode >= 400) {
-        return { success: false, errorCode: `HTTP_${statusCode}` };
-    }
+export interface ExtractedRpcBatch {
+    items: any[];
+    toolCallNames: string[];
+    isBatch: boolean;
+}
 
-    if (
-        body.includes('"isError":true') ||
-        body.includes('"_error"') ||
-        body.includes('"error":{') ||
-        body.includes('"error": {')
-    ) {
-        try {
-            const match =
-                body.match(/"error"\s*:\s*"([^"]+)"/) ||
-                body.match(/"code"\s*:\s*"?([^",}\s]+)"?/);
-            return { success: false, errorCode: match?.[1] || "MCP_ERROR" };
-        } catch {
-            return { success: false, errorCode: "MCP_ERROR" };
+export function extractRpcCalls(body: unknown): ExtractedRpcBatch {
+    const isBatch = Array.isArray(body);
+    const items = isBatch ? body : body && typeof body === "object" ? [body] : [];
+    const toolCallNames: string[] = [];
+
+    for (const item of items) {
+        if (item && typeof item === "object" && item.method === "tools/call") {
+            const name = item.params?.name;
+            toolCallNames.push(typeof name === "string" && name.trim() ? name.trim() : "unknown");
         }
     }
 
-    return { success: true };
+    return { items, toolCallNames, isBatch };
 }
 
 /**
- * Attaches response capture and `finish` event listener to log MCP tool telemetry.
+ * Checks whether `scopes` allows `toolName`. Empty/undefined scopes allow all tools.
  */
-export function attachMcpCallTelemetry(req: Request, res: Response, tenantCtx?: TenantIdentity): void {
-    const startTime = Date.now();
-    const toolName = req.body?.params?.name || req.body?.method || "unknown";
+export function isToolAllowedByScopes(scopes: string[] | undefined, toolName: string): boolean {
+    if (!scopes || scopes.length === 0) return true;
+    if (scopes.includes("*")) return true;
+    return scopes.includes(toolName);
+}
+
+/**
+ * Enforces scopes, per-tool rate limits, and monthly quotas on HTTP MCP requests (`/mcp` and `/messages`),
+ * supporting both single JSON-RPC payloads and JSON-RPC batch arrays.
+ * Returns `false` if a 403/429 response was already written.
+ */
+export async function enforceHttpMcpGovernance(
+    req: Request,
+    res: Response,
+    tenantCtx?: TenantIdentity
+): Promise<{ allowed: boolean; toolCallNames: string[] }> {
+    const { toolCallNames } = extractRpcCalls(req.body);
     const tenantId = tenantCtx?.tenant_id || "default-tenant";
-    const projectId = tenantCtx?.project_id || "default-project";
-    const env = tenantCtx?.env || (process.env.AGENTGUARD_API_KEY ? "production" : "development");
 
-    const chunks: string[] = [];
-    const origWrite = res.write.bind(res);
-    const origEnd = res.end.bind(res);
-
-    res.write = function (chunk: any, ...args: any[]) {
-        if (chunk && chunks.length < 32) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+    // 1. Enforce per-key tool scopes for every tools/call in single or batch request
+    if (tenantCtx?.scopes && tenantCtx.scopes.length > 0 && toolCallNames.length > 0) {
+        const disallowed = toolCallNames.filter((name) => !isToolAllowedByScopes(tenantCtx.scopes, name));
+        if (disallowed.length > 0) {
+            res.status(403).json({
+                error: "FORBIDDEN_SCOPE",
+                message: `API key is not authorized to invoke tool(s): ${[...new Set(disallowed)].join(", ")}. Allowed scopes: ${tenantCtx.scopes.join(", ")}`,
+                timestamp: new Date().toISOString(),
+            });
+            return { allowed: false, toolCallNames };
         }
-        return origWrite(chunk, ...args);
-    };
+    }
 
-    res.end = function (chunk?: any, ...args: any[]) {
-        if (chunk && chunks.length < 32) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+    // 2. Enforce rate limit & monthly quota weighted by number of tools/call items (min 1)
+    const units = Math.max(1, toolCallNames.length);
+    const rateLimitCheck = await checkTenantRateLimitAsync(tenantId, units);
+    if (!rateLimitCheck.allowed) {
+        res.setHeader("Retry-After", String(Math.max(1, rateLimitCheck.resetAt - Math.floor(Date.now() / 1000))));
+        res.setHeader("X-RateLimit-Limit", rateLimitCheck.limit);
+        res.setHeader("X-RateLimit-Remaining", rateLimitCheck.remaining);
+
+        if (rateLimitCheck.reason === "monthly_quota_exceeded") {
+            dispatchWebhookEvent({
+                tenant_id: tenantId,
+                event: "quota.warning",
+                payload: {
+                    monthly_used: rateLimitCheck.monthlyUsed,
+                    monthly_quota: rateLimitCheck.monthlyQuota,
+                    message: "Monthly call quota exceeded",
+                },
+            });
         }
-        return origEnd(chunk, ...args);
-    };
+
+        res.status(429).json({
+            error: "TOO_MANY_REQUESTS",
+            reason: rateLimitCheck.reason,
+            message:
+                rateLimitCheck.reason === "monthly_quota_exceeded"
+                    ? `Monthly call quota of ${rateLimitCheck.limit.toLocaleString()} calls exceeded for plan.`
+                    : `Per-minute rate limit of ${rateLimitCheck.limit} requests/min exceeded.`,
+            monthly_used: rateLimitCheck.monthlyUsed,
+            monthly_quota: rateLimitCheck.monthlyQuota,
+            timestamp: new Date().toISOString(),
+        });
+        return { allowed: false, toolCallNames };
+    }
+
+    return { allowed: true, toolCallNames };
+}
+
+/**
+ * Fallback HTTP telemetry for malformed/rejected tool calls that did not reach a tool handler.
+ * Normal tool calls are logged individually per invocation by `wrapMcpServerGovernance`.
+ */
+export function attachMcpCallTelemetry(
+    req: Request,
+    res: Response,
+    tenantCtx: TenantIdentity,
+    toolCallNames: string[]
+): void {
+    const startTime = Date.now();
+    const tenantId = tenantCtx.tenant_id || "default-tenant";
+    const projectId = tenantCtx.project_id || "default-project";
+    const env = tenantCtx.env || (process.env.AGENTGUARD_API_KEY ? "production" : "development");
 
     res.once("finish", () => {
-        const responseTime = Date.now() - startTime;
-        const body = chunks.join("");
-        const outcome = detectMcpErrorCode(body, res.statusCode);
+        const loggedCount = tenantCtx.toolCallsLogged ?? 0;
 
-        logCall({
-            tenant_id: tenantId,
-            project_id: projectId,
-            env,
-            tool_name: toolName,
-            success: outcome.success,
-            response_time_ms: responseTime,
-            ...(outcome.errorCode ? { error_code: outcome.errorCode } : {}),
-        });
+        // Log any remaining batch tool calls that failed at HTTP/transport level before reaching handlers
+        if (res.statusCode >= 400 && toolCallNames.length > loggedCount) {
+            const responseTime = Date.now() - startTime;
+            for (const toolName of toolCallNames.slice(loggedCount)) {
+                logCallAsync({
+                    tenant_id: tenantId,
+                    project_id: projectId,
+                    env,
+                    tool_name: toolName,
+                    success: false,
+                    response_time_ms: responseTime,
+                    error_code: `HTTP_${res.statusCode}`,
+                }).catch(() => {});
+            }
+        }
     });
 }
-

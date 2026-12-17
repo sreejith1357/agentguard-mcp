@@ -22,26 +22,40 @@ export interface LoopDetectionResult {
     warning?: string;
 }
 
+const MAX_CANONICAL_DEPTH = 32;
+
 /**
  * Deterministic canonical JSON serialization (sorted keys) so equivalent
  * parameter objects hash identically regardless of key insertion order.
+ * Bounded by depth and circular-reference tracking to avoid stack overflow.
  */
-export function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown, depth: number = 0, seen: WeakSet<object> = new WeakSet()): string {
     if (value === null || typeof value !== "object") {
-        return JSON.stringify(value);
+        return JSON.stringify(value) ?? "null";
     }
-    if (Array.isArray(value)) {
-        return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+    if (seen.has(value)) {
+        return '"[Circular]"';
     }
-    const obj = value as Record<string, unknown>;
-    const sortedKeys = Object.keys(obj).sort();
-    return (
-        "{" +
-        sortedKeys
-            .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
-            .join(",") +
-        "}"
-    );
+    if (depth >= MAX_CANONICAL_DEPTH) {
+        return '"[MaxDepth]"';
+    }
+    seen.add(value);
+    try {
+        if (Array.isArray(value)) {
+            return "[" + value.map((item) => canonicalJson(item, depth + 1, seen)).join(",") + "]";
+        }
+        const obj = value as Record<string, unknown>;
+        const sortedKeys = Object.keys(obj).sort();
+        return (
+            "{" +
+            sortedKeys
+                .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k], depth + 1, seen)}`)
+                .join(",") +
+            "}"
+        );
+    } finally {
+        seen.delete(value);
+    }
 }
 
 /**
@@ -144,7 +158,7 @@ export function detectExecutionLoop(
         }
     }
 
-    // 3. Check oscillating A -> B -> A -> B cycle (including current as newest item)
+    // 3. Check oscillating A -> B -> A -> B (2-cycle) or A -> B -> C -> A -> B -> C (3-cycle)
     const seq = [...historyFps, currentFp];
     if (seq.length >= 4) {
         const len = seq.length;
@@ -162,6 +176,22 @@ export function detectExecutionLoop(
                 recommended_action:
                     "Break alternating A<->B cycle by introducing a new diagnostic step or escalating.",
                 warning: `Oscillating loop detected (A -> B -> A -> B) across the last 4 checkpoints.`,
+            };
+        }
+    }
+    if (seq.length >= 6) {
+        const len = seq.length;
+        const [a1, b1, c1, a2, b2, c2] = seq.slice(len - 6);
+        if (a1 === a2 && b1 === b2 && c1 === c2 && (a1 !== b1 || b1 !== c1)) {
+            return {
+                loop_detected: true,
+                loop_type: "oscillation",
+                repeat_count: 2,
+                window_checked: window.length,
+                fingerprint: currentFp,
+                recommended_action:
+                    "Break repeating 3-step A->B->C cycle by altering parameters or escalating.",
+                warning: `Oscillating 3-step loop detected (A -> B -> C -> A -> B -> C) across the last 6 checkpoints.`,
             };
         }
     }

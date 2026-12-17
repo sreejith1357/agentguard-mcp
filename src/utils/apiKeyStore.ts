@@ -6,18 +6,10 @@
  */
 
 import crypto from "node:crypto";
-import db from "../db/schema.js";
+import { getControlPlaneRepository } from "../repositories/factory.js";
+import type { ControlPlaneTenantRecord, ControlPlaneApiKeyRow, ControlPlaneVerifiedKey } from "../repositories/interfaces.js";
 
-export interface TenantRecord {
-    tenant_id: string;
-    name: string;
-    plan: "free" | "starter" | "pro" | "team";
-    monthly_quota: number;
-    status: "active" | "suspended";
-    created_at: string;
-    notes?: string | null;
-    email?: string | null;
-}
+export type TenantRecord = ControlPlaneTenantRecord;
 
 export interface ApiKeySummary {
     id: string;
@@ -32,6 +24,7 @@ export interface ApiKeySummary {
 }
 
 export interface ValidatedKeyContext {
+    key_id: string;
     tenant_id: string;
     plan: "free" | "starter" | "pro" | "team";
     monthly_quota: number;
@@ -50,9 +43,19 @@ export const PLAN_QUOTAS: Record<string, number> = {
 // Simple in-memory cache for ultra-fast verification hot paths
 const keyCache = new Map<string, { data: ValidatedKeyContext | null; expiresAt: number }>();
 const CACHE_TTL_MS = 30000; // 30 seconds
+let tenantQuotaCacheEpoch = 0;
+
+export function getTenantQuotaCacheEpoch(): number {
+    return tenantQuotaCacheEpoch;
+}
+
+export function bumpTenantQuotaCacheEpoch(): void {
+    tenantQuotaCacheEpoch += 1;
+}
 
 export function clearApiKeyCache(): void {
     keyCache.clear();
+    bumpTenantQuotaCacheEpoch();
 }
 
 export function hashApiKey(rawKey: string): string {
@@ -69,68 +72,64 @@ function parseScopes(raw: string | null | undefined): string[] | null {
     }
 }
 
+function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: string, now: number): ValidatedKeyContext | null {
+    if (!row) {
+        keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
+        return null;
+    }
+
+    if (row.expires_at && new Date(row.expires_at).getTime() <= now) {
+        keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
+        return null;
+    }
+
+    const touchRes = getControlPlaneRepository().touchApiKeyLastUsed(row.key_id, new Date().toISOString());
+    if (touchRes instanceof Promise) touchRes.catch(() => {});
+
+    const context: ValidatedKeyContext = {
+        key_id: row.key_id,
+        tenant_id: row.tenant_id,
+        plan: (row.plan as any) || "free",
+        monthly_quota: row.monthly_quota || PLAN_QUOTAS[row.plan] || 1000,
+        status: (row.status as any) || "active",
+        expires_at: row.expires_at || null,
+        scopes: parseScopes(row.scopes_json),
+    };
+
+    keyCache.set(keyHash, { data: context, expiresAt: now + CACHE_TTL_MS });
+    return context;
+}
+
+function getCachedKey(keyHash: string, now: number): { hit: boolean; value: ValidatedKeyContext | null } {
+    const cached = keyCache.get(keyHash);
+    if (cached && cached.expiresAt > now) {
+        if (cached.data?.expires_at && new Date(cached.data.expires_at).getTime() <= now) {
+            keyCache.delete(keyHash);
+            return { hit: true, value: null };
+        }
+        return { hit: true, value: cached.data };
+    }
+    return { hit: false, value: null };
+}
+
 /**
- * Validates a raw API key string against the database (checks active status, tenant status, and expiry).
+ * Validates a raw API key string against the database (sync fast-path for SQLite).
  */
 export function verifyApiKey(rawKey: string): ValidatedKeyContext | null {
     if (!rawKey || typeof rawKey !== "string") return null;
 
     const keyHash = hashApiKey(rawKey);
     const now = Date.now();
-
-    const cached = keyCache.get(keyHash);
-    if (cached && cached.expiresAt > now) {
-        if (cached.data?.expires_at && new Date(cached.data.expires_at).getTime() <= now) {
-            keyCache.delete(keyHash);
-            return null;
-        }
-        return cached.data;
-    }
+    const cached = getCachedKey(keyHash, now);
+    if (cached.hit) return cached.value;
 
     try {
-        const stmt = db.prepare(`
-            SELECT k.tenant_id, t.plan, t.monthly_quota, t.status, k.id, k.expires_at, k.scopes_json
-            FROM api_keys k
-            JOIN tenants t ON k.tenant_id = t.tenant_id
-            WHERE k.key_hash = ? AND k.is_active = 1 AND t.status = 'active'
-        `);
-        const row = stmt.get(keyHash) as {
-            tenant_id: string;
-            plan: string;
-            monthly_quota: number;
-            status: string;
-            id: string;
-            expires_at: string | null;
-            scopes_json: string | null;
-        } | undefined;
-
-        if (!row) {
-            keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
+        const res = getControlPlaneRepository().verifyApiKeyByHash(keyHash);
+        if (res instanceof Promise) {
+            res.catch(() => {});
             return null;
         }
-
-        // Enforce key expiration if set
-        if (row.expires_at && new Date(row.expires_at).getTime() <= now) {
-            keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
-            return null;
-        }
-
-        // Update last_used_at timestamp safely
-        try {
-            db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(new Date().toISOString(), row.id);
-        } catch { /* ignore non-critical update failure */ }
-
-        const context: ValidatedKeyContext = {
-            tenant_id: row.tenant_id,
-            plan: (row.plan as any) || "free",
-            monthly_quota: row.monthly_quota || PLAN_QUOTAS[row.plan] || 1000,
-            status: (row.status as any) || "active",
-            expires_at: row.expires_at || null,
-            scopes: parseScopes(row.scopes_json),
-        };
-
-        keyCache.set(keyHash, { data: context, expiresAt: now + CACHE_TTL_MS });
-        return context;
+        return buildValidatedContext(res, keyHash, now);
     } catch (err) {
         console.error("Error in verifyApiKey:", err);
         return null;
@@ -138,28 +137,35 @@ export function verifyApiKey(rawKey: string): ValidatedKeyContext | null {
 }
 
 /**
+ * Async-safe API key verification across SQLite and PostgreSQL backends.
+ */
+export async function verifyApiKeyAsync(rawKey: string): Promise<ValidatedKeyContext | null> {
+    if (!rawKey || typeof rawKey !== "string") return null;
+
+    const keyHash = hashApiKey(rawKey);
+    const now = Date.now();
+    const cached = getCachedKey(keyHash, now);
+    if (cached.hit) return cached.value;
+
+    try {
+        const row = await getControlPlaneRepository().verifyApiKeyByHash(keyHash);
+        return buildValidatedContext(row, keyHash, now);
+    } catch (err) {
+        console.error("Error in verifyApiKeyAsync:", err);
+        return null;
+    }
+}
+
+/**
  * Generates a new API key for a tenant with optional expiration (days or ISO timestamp) and tool scopes.
  */
-export function createApiKey(params: {
+function prepareNewApiKey(params: {
     tenant_id: string;
     name?: string;
     expires_in_days?: number;
     expires_at?: string;
     scopes?: string[];
-}): {
-    key: string;
-    id: string;
-    prefix: string;
-    tenant_id: string;
-    name: string;
-    expires_at: string | null;
-    scopes: string[] | null;
-} {
-    const tenant = getTenant(params.tenant_id);
-    if (!tenant) {
-        throw new Error(`Tenant '${params.tenant_id}' does not exist.`);
-    }
-
+}) {
     const randomBytes = crypto.randomBytes(24).toString("hex");
     const rawKey = `ag_live_${randomBytes}`;
     const keyHash = hashApiKey(rawKey);
@@ -185,75 +191,164 @@ export function createApiKey(params: {
             : null;
     const scopesJson = cleanScopes && cleanScopes.length > 0 ? JSON.stringify(cleanScopes) : null;
 
-    db.prepare(`
-        INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-    `).run(id, params.tenant_id, keyHash, prefix, keyName, expiresAt, scopesJson, createdAt);
+    return { rawKey, keyHash, prefix, id, createdAt, keyName, expiresAt, cleanScopes, scopesJson };
+}
 
+function mapApiKeyRow(r: ControlPlaneApiKeyRow): ApiKeySummary {
     return {
-        key: rawKey,
-        id,
-        prefix,
-        tenant_id: params.tenant_id,
-        name: keyName,
-        expires_at: expiresAt,
-        scopes: cleanScopes,
+        id: r.id,
+        tenant_id: r.tenant_id,
+        prefix: r.prefix,
+        name: r.name,
+        is_active: r.is_active,
+        expires_at: r.expires_at || null,
+        scopes: parseScopes(r.scopes_json),
+        created_at: r.created_at,
+        last_used_at: r.last_used_at,
     };
 }
 
-/**
- * Lists API keys (without hashes)
- */
+function invalidateCachedKeysForTenant(tenant_id: string): void {
+    for (const [hash, entry] of keyCache.entries()) {
+        if (entry.data?.tenant_id === tenant_id) {
+            keyCache.delete(hash);
+        }
+    }
+}
+
+export function createApiKey(params: {
+    tenant_id: string;
+    name?: string;
+    expires_in_days?: number;
+    expires_at?: string;
+    scopes?: string[];
+}): {
+    key: string;
+    id: string;
+    prefix: string;
+    tenant_id: string;
+    name: string;
+    expires_at: string | null;
+    scopes: string[] | null;
+} {
+    const tenant = getTenant(params.tenant_id);
+    if (!tenant) {
+        throw new Error(`Tenant '${params.tenant_id}' does not exist.`);
+    }
+
+    const prep = prepareNewApiKey(params);
+    const res = getControlPlaneRepository().insertApiKey({
+        id: prep.id,
+        tenant_id: params.tenant_id,
+        key_hash: prep.keyHash,
+        prefix: prep.prefix,
+        name: prep.keyName,
+        expires_at: prep.expiresAt,
+        scopes_json: prep.scopesJson,
+        created_at: prep.createdAt,
+    });
+    if (res instanceof Promise) res.catch(() => {});
+
+    return {
+        key: prep.rawKey,
+        id: prep.id,
+        prefix: prep.prefix,
+        tenant_id: params.tenant_id,
+        name: prep.keyName,
+        expires_at: prep.expiresAt,
+        scopes: prep.cleanScopes,
+    };
+}
+
+export async function createApiKeyAsync(params: {
+    tenant_id: string;
+    name?: string;
+    expires_in_days?: number;
+    expires_at?: string;
+    scopes?: string[];
+}): Promise<{
+    key: string;
+    id: string;
+    prefix: string;
+    tenant_id: string;
+    name: string;
+    expires_at: string | null;
+    scopes: string[] | null;
+}> {
+    const tenant = await getTenantAsync(params.tenant_id);
+    if (!tenant) {
+        throw new Error(`Tenant '${params.tenant_id}' does not exist.`);
+    }
+
+    const prep = prepareNewApiKey(params);
+    await getControlPlaneRepository().insertApiKey({
+        id: prep.id,
+        tenant_id: params.tenant_id,
+        key_hash: prep.keyHash,
+        prefix: prep.prefix,
+        name: prep.keyName,
+        expires_at: prep.expiresAt,
+        scopes_json: prep.scopesJson,
+        created_at: prep.createdAt,
+    });
+
+    return {
+        key: prep.rawKey,
+        id: prep.id,
+        prefix: prep.prefix,
+        tenant_id: params.tenant_id,
+        name: prep.keyName,
+        expires_at: prep.expiresAt,
+        scopes: prep.cleanScopes,
+    };
+}
+
 export function listApiKeys(tenant_id?: string): ApiKeySummary[] {
     try {
-        let rows: any[];
-        if (tenant_id && tenant_id !== "all") {
-            rows = db
-                .prepare(`SELECT id, tenant_id, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`)
-                .all(tenant_id);
-        } else {
-            rows = db
-                .prepare(`SELECT id, tenant_id, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`)
-                .all();
-        }
-
-        return rows.map((r) => ({
-            id: r.id,
-            tenant_id: r.tenant_id,
-            prefix: r.prefix,
-            name: r.name,
-            is_active: Boolean(r.is_active),
-            expires_at: r.expires_at || null,
-            scopes: parseScopes(r.scopes_json),
-            created_at: r.created_at,
-            last_used_at: r.last_used_at,
-        }));
+        const res = getControlPlaneRepository().listApiKeys(tenant_id);
+        return res instanceof Promise ? [] : res.map(mapApiKeyRow);
     } catch (err) {
         console.error("Error in listApiKeys:", err);
         return [];
     }
 }
 
-/**
- * Revokes an API key and selectively invalidates its cached entry.
- */
+export async function listApiKeysAsync(tenant_id?: string): Promise<ApiKeySummary[]> {
+    try {
+        const rows = await getControlPlaneRepository().listApiKeys(tenant_id);
+        return rows.map(mapApiKeyRow);
+    } catch (err) {
+        console.error("Error in listApiKeysAsync:", err);
+        return [];
+    }
+}
+
 export function revokeApiKey(keyId: string): boolean {
     try {
-        const existing = db.prepare("SELECT key_hash FROM api_keys WHERE id = ?").get(keyId) as { key_hash: string } | undefined;
-        const result = db.prepare("UPDATE api_keys SET is_active = 0 WHERE id = ? AND is_active = 1").run(keyId);
-        if (existing?.key_hash) {
-            keyCache.delete(existing.key_hash);
+        const res = getControlPlaneRepository().revokeApiKey(keyId);
+        if (res instanceof Promise) {
+            res.catch(() => {});
+            return false;
         }
-        return result.changes > 0;
+        if (res.key_hash) keyCache.delete(res.key_hash);
+        return res.revoked;
     } catch (err) {
         console.error("Error revoking API key:", err);
         return false;
     }
 }
 
-/**
- * Creates or updates a tenant
- */
+export async function revokeApiKeyAsync(keyId: string): Promise<boolean> {
+    try {
+        const res = await getControlPlaneRepository().revokeApiKey(keyId);
+        if (res.key_hash) keyCache.delete(res.key_hash);
+        return res.revoked;
+    } catch (err) {
+        console.error("Error revoking API key:", err);
+        return false;
+    }
+}
+
 export function createTenant(params: {
     tenant_id: string;
     name: string;
@@ -265,23 +360,55 @@ export function createTenant(params: {
     const quota = PLAN_QUOTAS[plan] || 1000;
     const createdAt = new Date().toISOString();
 
-    db.prepare(`
-        INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at, email, notes)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
-        ON CONFLICT(tenant_id) DO UPDATE SET
-            name = excluded.name,
-            plan = excluded.plan,
-            monthly_quota = excluded.monthly_quota,
-            email = COALESCE(excluded.email, tenants.email),
-            notes = COALESCE(excluded.notes, tenants.notes)
-    `).run(params.tenant_id, params.name, plan, quota, createdAt, params.email || null, params.notes || null);
-
-    return getTenant(params.tenant_id)!;
+    const res = getControlPlaneRepository().upsertTenant({
+        tenant_id: params.tenant_id,
+        name: params.name,
+        plan,
+        monthly_quota: quota,
+        created_at: createdAt,
+        email: params.email || null,
+        notes: params.notes || null,
+    });
+    bumpTenantQuotaCacheEpoch();
+    if (res instanceof Promise) {
+        res.catch(() => {});
+        return {
+            tenant_id: params.tenant_id,
+            name: params.name,
+            plan,
+            monthly_quota: quota,
+            status: "active",
+            created_at: createdAt,
+            email: params.email || null,
+            notes: params.notes || null,
+        };
+    }
+    return res;
 }
 
-/**
- * Updates a tenant's plan, status, or notes/email
- */
+export async function createTenantAsync(params: {
+    tenant_id: string;
+    name: string;
+    plan?: "free" | "starter" | "pro" | "team";
+    email?: string;
+    notes?: string;
+}): Promise<TenantRecord> {
+    const plan = params.plan || "free";
+    const quota = PLAN_QUOTAS[plan] || 1000;
+    const createdAt = new Date().toISOString();
+    const res = await getControlPlaneRepository().upsertTenant({
+        tenant_id: params.tenant_id,
+        name: params.name,
+        plan,
+        monthly_quota: quota,
+        created_at: createdAt,
+        email: params.email || null,
+        notes: params.notes || null,
+    });
+    bumpTenantQuotaCacheEpoch();
+    return res;
+}
+
 export function updateTenantStatus(params: {
     tenant_id: string;
     status?: "active" | "suspended";
@@ -295,47 +422,75 @@ export function updateTenantStatus(params: {
     const newStatus = params.status || tenant.status;
     const newPlan = params.plan || tenant.plan;
     const newQuota = PLAN_QUOTAS[newPlan] || tenant.monthly_quota;
-    const newNotes = params.notes !== undefined ? params.notes : tenant.notes;
-    const newEmail = params.email !== undefined ? params.email : tenant.email;
+    const newNotes = params.notes !== undefined ? params.notes : tenant.notes ?? null;
+    const newEmail = params.email !== undefined ? params.email : tenant.email ?? null;
 
-    db.prepare(`
-        UPDATE tenants
-        SET status = ?, plan = ?, monthly_quota = ?, notes = ?, email = ?
-        WHERE tenant_id = ?
-    `).run(newStatus, newPlan, newQuota, newNotes || null, newEmail || null, params.tenant_id);
-
-    // Selectively invalidate cached keys belonging to this tenant
-    for (const [hash, entry] of keyCache.entries()) {
-        if (entry.data?.tenant_id === params.tenant_id) {
-            keyCache.delete(hash);
-        }
+    const res = getControlPlaneRepository().updateTenant(params.tenant_id, {
+        status: newStatus,
+        plan: newPlan,
+        monthly_quota: newQuota,
+        notes: newNotes || null,
+        email: newEmail || null,
+    });
+    invalidateCachedKeysForTenant(params.tenant_id);
+    bumpTenantQuotaCacheEpoch();
+    if (res instanceof Promise) {
+        res.catch(() => {});
+        return null;
     }
-    return getTenant(params.tenant_id);
+    return res;
 }
 
-/**
- * Permanently deletes a tenant and cascades across all tenant-scoped tables in a transaction.
- */
+export async function updateTenantStatusAsync(params: {
+    tenant_id: string;
+    status?: "active" | "suspended";
+    plan?: "free" | "starter" | "pro" | "team";
+    notes?: string;
+    email?: string;
+}): Promise<TenantRecord | null> {
+    const tenant = await getTenantAsync(params.tenant_id);
+    if (!tenant) return null;
+
+    const newStatus = params.status || tenant.status;
+    const newPlan = params.plan || tenant.plan;
+    const newQuota = PLAN_QUOTAS[newPlan] || tenant.monthly_quota;
+    const newNotes = params.notes !== undefined ? params.notes : tenant.notes ?? null;
+    const newEmail = params.email !== undefined ? params.email : tenant.email ?? null;
+
+    const updated = await getControlPlaneRepository().updateTenant(params.tenant_id, {
+        status: newStatus,
+        plan: newPlan,
+        monthly_quota: newQuota,
+        notes: newNotes || null,
+        email: newEmail || null,
+    });
+    invalidateCachedKeysForTenant(params.tenant_id);
+    bumpTenantQuotaCacheEpoch();
+    return updated;
+}
+
 export function deleteTenant(tenant_id: string): boolean {
     try {
-        const deleteTx = db.transaction(() => {
-            db.prepare("DELETE FROM call_logs WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM session_checkpoints WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM circuit_breakers WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ?").run(tenant_id);
-            return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);
-        });
-
-        const result = deleteTx();
-        for (const [hash, entry] of keyCache.entries()) {
-            if (entry.data?.tenant_id === tenant_id) {
-                keyCache.delete(hash);
-            }
+        const res = getControlPlaneRepository().deleteTenantCascade(tenant_id);
+        invalidateCachedKeysForTenant(tenant_id);
+        bumpTenantQuotaCacheEpoch();
+        if (res instanceof Promise) {
+            res.catch(() => {});
+            return false;
         }
-        return result.changes > 0;
+        return res;
+    } catch (err) {
+        console.error("Error deleting tenant:", err);
+        return false;
+    }
+}
+
+export async function deleteTenantAsync(tenant_id: string): Promise<boolean> {
+    try {
+        const deleted = await getControlPlaneRepository().deleteTenantCascade(tenant_id);
+        invalidateCachedKeysForTenant(tenant_id);
+        bumpTenantQuotaCacheEpoch();
+        return deleted;
     } catch (err) {
         console.error("Error deleting tenant:", err);
         return false;
@@ -344,18 +499,16 @@ export function deleteTenant(tenant_id: string): boolean {
 
 export function getTenant(tenant_id: string): TenantRecord | null {
     try {
-        const row = db.prepare("SELECT * FROM tenants WHERE tenant_id = ?").get(tenant_id) as any;
-        if (!row) return null;
-        return {
-            tenant_id: row.tenant_id,
-            name: row.name,
-            plan: row.plan,
-            monthly_quota: row.monthly_quota,
-            status: row.status,
-            created_at: row.created_at,
-            notes: row.notes || null,
-            email: row.email || null,
-        };
+        const res = getControlPlaneRepository().getTenant(tenant_id);
+        return res instanceof Promise ? null : res;
+    } catch {
+        return null;
+    }
+}
+
+export async function getTenantAsync(tenant_id: string): Promise<TenantRecord | null> {
+    try {
+        return await getControlPlaneRepository().getTenant(tenant_id);
     } catch {
         return null;
     }
@@ -363,17 +516,16 @@ export function getTenant(tenant_id: string): TenantRecord | null {
 
 export function listTenants(): TenantRecord[] {
     try {
-        const rows = db.prepare("SELECT * FROM tenants ORDER BY created_at DESC").all() as any[];
-        return rows.map((row) => ({
-            tenant_id: row.tenant_id,
-            name: row.name,
-            plan: row.plan,
-            monthly_quota: row.monthly_quota,
-            status: row.status,
-            created_at: row.created_at,
-            notes: row.notes || null,
-            email: row.email || null,
-        }));
+        const res = getControlPlaneRepository().listTenants();
+        return res instanceof Promise ? [] : res;
+    } catch {
+        return [];
+    }
+}
+
+export async function listTenantsAsync(): Promise<TenantRecord[]> {
+    try {
+        return await getControlPlaneRepository().listTenants();
     } catch {
         return [];
     }

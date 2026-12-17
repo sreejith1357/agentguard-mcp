@@ -9,7 +9,8 @@
  */
 
 import crypto from "node:crypto";
-import db from "../db/schema.js";
+import { getControlPlaneRepository } from "../repositories/factory.js";
+import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
 import { getSSRFBlockCategory, executeSSRFRequest, SSRFBlockError } from "./ssrfGuard.js";
 
 export const ALLOWED_WEBHOOK_EVENTS = [
@@ -87,9 +88,18 @@ export function validateWebhookEvents(events?: string[]): WebhookEvent[] {
     return [...new Set(events)] as WebhookEvent[];
 }
 
-/**
- * Creates a new webhook endpoint subscription after validating URL and events.
- */
+function mapWebhookRow(r: ControlPlaneWebhookRow, includeSecrets: boolean): WebhookRecord {
+    return {
+        id: r.id,
+        tenant_id: r.tenant_id,
+        url: r.url,
+        secret: includeSecrets ? r.secret : `${String(r.secret).slice(0, 10)}...`,
+        events: JSON.parse(r.events_json || "[]"),
+        is_active: r.is_active,
+        created_at: r.created_at,
+    };
+}
+
 export function createWebhook(params: { tenant_id: string; url: string; events?: string[] }): WebhookRecord {
     validateWebhookUrl(params.url);
     const events = validateWebhookEvents(params.events);
@@ -98,10 +108,15 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
     const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
     const createdAt = new Date().toISOString();
 
-    db.prepare(`
-        INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?)
-    `).run(id, params.tenant_id, params.url, secret, JSON.stringify(events), createdAt);
+    const res = getControlPlaneRepository().insertWebhook({
+        id,
+        tenant_id: params.tenant_id,
+        url: params.url,
+        secret,
+        events_json: JSON.stringify(events),
+        created_at: createdAt,
+    });
+    if (res instanceof Promise) res.catch(() => {});
 
     return {
         id,
@@ -114,27 +129,47 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
     };
 }
 
-/**
- * Lists webhooks for a tenant or all tenants (masks secret by default unless includeSecrets=true).
- */
+export async function createWebhookAsync(params: { tenant_id: string; url: string; events?: string[] }): Promise<WebhookRecord> {
+    validateWebhookUrl(params.url);
+    const events = validateWebhookEvents(params.events);
+
+    const id = `wh_${crypto.randomBytes(8).toString("hex")}`;
+    const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+
+    await getControlPlaneRepository().insertWebhook({
+        id,
+        tenant_id: params.tenant_id,
+        url: params.url,
+        secret,
+        events_json: JSON.stringify(events),
+        created_at: createdAt,
+    });
+
+    return {
+        id,
+        tenant_id: params.tenant_id,
+        url: params.url,
+        secret,
+        events,
+        is_active: true,
+        created_at: createdAt,
+    };
+}
+
 export function listWebhooks(tenant_id?: string, includeSecrets: boolean = false): WebhookRecord[] {
     try {
-        let rows: any[];
-        if (tenant_id && tenant_id !== "all") {
-            rows = db.prepare("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC").all(tenant_id);
-        } else {
-            rows = db.prepare("SELECT * FROM webhooks ORDER BY created_at DESC").all();
-        }
+        const res = getControlPlaneRepository().listWebhooks(tenant_id);
+        return res instanceof Promise ? [] : res.map((r) => mapWebhookRow(r, includeSecrets));
+    } catch {
+        return [];
+    }
+}
 
-        return rows.map((r) => ({
-            id: r.id,
-            tenant_id: r.tenant_id,
-            url: r.url,
-            secret: includeSecrets ? r.secret : `${String(r.secret).slice(0, 10)}...`,
-            events: JSON.parse(r.events_json || "[]"),
-            is_active: Boolean(r.is_active),
-            created_at: r.created_at,
-        }));
+export async function listWebhooksAsync(tenant_id?: string, includeSecrets: boolean = false): Promise<WebhookRecord[]> {
+    try {
+        const rows = await getControlPlaneRepository().listWebhooks(tenant_id);
+        return rows.map((r) => mapWebhookRow(r, includeSecrets));
     } catch {
         return [];
     }
@@ -142,8 +177,20 @@ export function listWebhooks(tenant_id?: string, includeSecrets: boolean = false
 
 export function deleteWebhook(id: string): boolean {
     try {
-        const result = db.prepare("DELETE FROM webhooks WHERE id = ?").run(id);
-        return result.changes > 0;
+        const res = getControlPlaneRepository().deleteWebhook(id);
+        if (res instanceof Promise) {
+            res.catch(() => {});
+            return false;
+        }
+        return res;
+    } catch {
+        return false;
+    }
+}
+
+export async function deleteWebhookAsync(id: string): Promise<boolean> {
+    try {
+        return await getControlPlaneRepository().deleteWebhook(id);
     } catch {
         return false;
     }
@@ -151,33 +198,22 @@ export function deleteWebhook(id: string): boolean {
 
 export function listWebhookDeliveries(tenant_id?: string, limit: number = 50): WebhookDeliveryRecord[] {
     try {
-        let rows: any[];
-        if (tenant_id && tenant_id !== "all") {
-            rows = db
-                .prepare("SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?")
-                .all(tenant_id, limit);
-        } else {
-            rows = db
-                .prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?")
-                .all(limit);
-        }
-        return rows.map((r) => ({
-            id: r.id,
-            webhook_id: r.webhook_id,
-            tenant_id: r.tenant_id,
-            event: r.event,
-            status_code: r.status_code ?? null,
-            success: Boolean(r.success),
-            attempt: r.attempt,
-            error_message: r.error_message ?? null,
-            delivered_at: r.delivered_at,
-        }));
+        const res = getControlPlaneRepository().listWebhookDeliveries(tenant_id, limit);
+        return res instanceof Promise ? [] : res;
     } catch {
         return [];
     }
 }
 
-function recordDeliveryAttempt(params: {
+export async function listWebhookDeliveriesAsync(tenant_id?: string, limit: number = 50): Promise<WebhookDeliveryRecord[]> {
+    try {
+        return await getControlPlaneRepository().listWebhookDeliveries(tenant_id, limit);
+    } catch {
+        return [];
+    }
+}
+
+async function recordDeliveryAttemptAsync(params: {
     webhook_id: string;
     tenant_id: string;
     event: string;
@@ -185,23 +221,20 @@ function recordDeliveryAttempt(params: {
     success: boolean;
     attempt: number;
     error_message: string | null;
-}): void {
+}): Promise<void> {
     try {
         const id = `whd_${crypto.randomBytes(8).toString("hex")}`;
-        db.prepare(`
-            INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, status_code, success, attempt, error_message, delivered_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
+        await getControlPlaneRepository().insertWebhookDelivery({
             id,
-            params.webhook_id,
-            params.tenant_id,
-            params.event,
-            params.status_code,
-            params.success ? 1 : 0,
-            params.attempt,
-            params.error_message,
-            new Date().toISOString()
-        );
+            webhook_id: params.webhook_id,
+            tenant_id: params.tenant_id,
+            event: params.event,
+            status_code: params.status_code,
+            success: params.success,
+            attempt: params.attempt,
+            error_message: params.error_message,
+            delivered_at: new Date().toISOString(),
+        });
     } catch {
         /* non-fatal logging */
     }
@@ -246,7 +279,7 @@ export async function deliverWebhookWithRetry(
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    "User-Agent": "AgentGuard-MCP-Webhook/3.1.2",
+                    "User-Agent": "AgentGuard-MCP-Webhook/3.2.0",
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
                     "X-AgentGuard-Signature": `t=${timestamp},v1=${signature}`,
@@ -258,7 +291,7 @@ export async function deliverWebhookWithRetry(
             });
 
             const success = response.status >= 200 && response.status < 300;
-            recordDeliveryAttempt({
+            await recordDeliveryAttemptAsync({
                 webhook_id: wh.id,
                 tenant_id: wh.tenant_id,
                 event,
@@ -271,7 +304,7 @@ export async function deliverWebhookWithRetry(
             if (success) return true;
         } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
-            recordDeliveryAttempt({
+            await recordDeliveryAttemptAsync({
                 webhook_id: wh.id,
                 tenant_id: wh.tenant_id,
                 event,
@@ -305,7 +338,7 @@ export function dispatchWebhookEvent(
 ): void {
     setImmediate(async () => {
         try {
-            const webhooks = listWebhooks(params.tenant_id, true).filter(
+            const webhooks = (await listWebhooksAsync(params.tenant_id, true)).filter(
                 (wh) => wh.is_active && wh.events.includes(params.event)
             );
             if (webhooks.length === 0) return;

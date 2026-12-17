@@ -1,4 +1,4 @@
-# AgentGuard MCP v3.1.0 Multi-stage Production Dockerfile
+# AgentGuard MCP v3.2.0 Multi-stage Production Dockerfile
 FROM node:22-slim AS builder
 
 WORKDIR /app
@@ -38,6 +38,7 @@ COPY public/ ./public/
 
 # Create directory volume mount point for persistent SQLite database & drop root privileges
 RUN mkdir -p /app/data && chown -R node:node /app
+ENV AGENTGUARD_DB_PATH=/app/data/agentguard.db
 ENV DB_PATH=/app/data/agentguard.db
 VOLUME ["/app/data"]
 

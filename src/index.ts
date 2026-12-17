@@ -27,20 +27,58 @@ import { initializeDatabase } from "./db/schema.js";
 import db from "./db/schema.js";
 import { RepositoryFactory } from "./repositories/factory.js";
 import { getStorageStats } from "./utils/storage.js";
-import { getAllCircuitsAsync, upsertCircuitAsync } from "./utils/circuitStore.js";
+import {
+    getAllCircuitsAsync,
+    getAllCircuitsAcrossTenantsAsync,
+    upsertCircuitAsync,
+} from "./utils/circuitStore.js";
 import { getBaselineStatsAsync } from "./utils/metricStore.js";
-import { authenticateRequest, tenantContextStorage, verifyAdminKey, type TenantIdentity } from "./utils/auth.js";
+import {
+    assertDistinctAuthKeys,
+    authenticateRequestAsync,
+    getTenantContext,
+    isAllowedLocalHostHeader,
+    isAllowedLocalOriginHeader,
+    isDevLocalhostAllowed,
+    isDevModeWithoutKeys,
+    safeCredentialEqual,
+    setServerListenHost,
+    tenantContextStorage,
+    verifyAdminKey,
+    type TenantIdentity,
+} from "./utils/auth.js";
 import { runDatabaseMaintenance } from "./utils/maintenance.js";
-import { getUsageStats, getAllTenantsStats, getMonthlyUsageSummary, getPrometheusMetrics } from "./utils/callLogger.js";
-import { checkTenantRateLimit } from "./utils/rateLimiter.js";
-import { createApiKey, listApiKeys, revokeApiKey, createTenant, listTenants, getTenant, updateTenantStatus, deleteTenant } from "./utils/apiKeyStore.js";
-import { createWebhook, listWebhooks, deleteWebhook, listWebhookDeliveries, dispatchWebhookEvent } from "./utils/webhookDispatcher.js";
-import { logAdminAction, listAdminAuditLogs } from "./utils/auditLogger.js";
-import { attachMcpCallTelemetry } from "./middleware/requestLogger.js";
+import {
+    getUsageStatsAsync,
+    getAllTenantsStatsAsync,
+    getMonthlyUsageSummaryAsync,
+    getPrometheusMetricsAsync,
+    logCallAsync,
+} from "./utils/callLogger.js";
+import { checkTenantRateLimitAsync } from "./utils/rateLimiter.js";
+import {
+    createApiKeyAsync,
+    listApiKeysAsync,
+    revokeApiKeyAsync,
+    createTenantAsync,
+    listTenantsAsync,
+    getTenantAsync,
+    updateTenantStatusAsync,
+    deleteTenantAsync,
+} from "./utils/apiKeyStore.js";
+import {
+    createWebhookAsync,
+    listWebhooksAsync,
+    deleteWebhookAsync,
+    listWebhookDeliveriesAsync,
+    dispatchWebhookEvent,
+} from "./utils/webhookDispatcher.js";
+import { logAdminActionAsync, listAdminAuditLogsAsync } from "./utils/auditLogger.js";
+import { attachMcpCallTelemetry, enforceHttpMcpGovernance, isToolAllowedByScopes } from "./middleware/requestLogger.js";
 import { parseEnvInt } from "./utils/validation.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
-export const SERVER_VERSION = "3.1.2";
+export const SERVER_VERSION = "3.2.0";
 const START_TIME = Date.now();
 
 export const REGISTERED_TOOLS = [
@@ -62,13 +100,130 @@ export const REGISTERED_TOOLS = [
 // MCP Server Factory (Tools + Resources + Prompts)
 // ---------------------------------------------------------------------------
 
+function wrapMcpServerGovernance(mcp: McpServer): void {
+    const origRegisterTool = mcp.registerTool.bind(mcp) as (...args: any[]) => any;
+    (mcp as any).registerTool = (name: string, config: any, cb: (...cbArgs: any[]) => Promise<any>) => {
+        const governedCb = async (...cbArgs: any[]) => {
+            const ctx = getTenantContext();
+            const startTime = Date.now();
+
+            // Non-HTTP transports (e.g. stdio) enforce scopes, rate limits, and quotas per tool call here
+            if (!ctx.httpIngressChecked) {
+                if (!isToolAllowedByScopes(ctx.scopes, name)) {
+                    await logCallAsync({
+                        tenant_id: ctx.tenant_id,
+                        project_id: ctx.project_id,
+                        env: ctx.env,
+                        tool_name: name,
+                        success: false,
+                        response_time_ms: Date.now() - startTime,
+                        error_code: "FORBIDDEN_SCOPE",
+                    });
+                    return {
+                        isError: true,
+                        content: [
+                            {
+                                type: "text" as const,
+                                text: JSON.stringify({
+                                    error: "FORBIDDEN_SCOPE",
+                                    message: `API key is not authorized to invoke tool "${name}".`,
+                                }),
+                            },
+                        ],
+                    };
+                }
+
+                const rateLimitCheck = await checkTenantRateLimitAsync(ctx.tenant_id, 1);
+                if (!rateLimitCheck.allowed) {
+                    if (rateLimitCheck.reason === "monthly_quota_exceeded") {
+                        dispatchWebhookEvent({
+                            tenant_id: ctx.tenant_id,
+                            event: "quota.warning",
+                            payload: {
+                                monthly_used: rateLimitCheck.monthlyUsed,
+                                monthly_quota: rateLimitCheck.monthlyQuota,
+                                message: "Monthly call quota exceeded",
+                            },
+                        });
+                    }
+                    await logCallAsync({
+                        tenant_id: ctx.tenant_id,
+                        project_id: ctx.project_id,
+                        env: ctx.env,
+                        tool_name: name,
+                        success: false,
+                        response_time_ms: Date.now() - startTime,
+                        error_code: "TOO_MANY_REQUESTS",
+                    });
+                    return {
+                        isError: true,
+                        content: [
+                            {
+                                type: "text" as const,
+                                text: JSON.stringify({
+                                    error: "TOO_MANY_REQUESTS",
+                                    reason: rateLimitCheck.reason,
+                                    message: "Rate limit or monthly quota exceeded.",
+                                }),
+                            },
+                        ],
+                    };
+                }
+            }
+
+            let isSuccess = true;
+            let errorCode: string | undefined;
+            try {
+                const res = await cb(...cbArgs);
+                if (res?.isError) {
+                    isSuccess = false;
+                    errorCode = "TOOL_ERROR";
+                } else {
+                    const txt = res?.content?.[0]?.text;
+                    if (typeof txt === "string" && (txt.includes('"_error"') || txt.includes('"error"'))) {
+                        try {
+                            const parsed = JSON.parse(txt);
+                            if (parsed?.error || parsed?._error) {
+                                isSuccess = false;
+                                errorCode = String(parsed.error || parsed._error);
+                            }
+                        } catch { /* ignore */ }
+                    }
+                }
+                return res;
+            } catch (err) {
+                isSuccess = false;
+                errorCode = err instanceof Error ? err.name : "EXCEPTION";
+                throw err;
+            } finally {
+                if (ctx.toolCallsLogged !== undefined) {
+                    ctx.toolCallsLogged += 1;
+                }
+                await logCallAsync({
+                    tenant_id: ctx.tenant_id,
+                    project_id: ctx.project_id,
+                    env: ctx.env,
+                    tool_name: name,
+                    success: isSuccess,
+                    response_time_ms: Date.now() - startTime,
+                    ...(errorCode ? { error_code: errorCode } : {}),
+                });
+            }
+        };
+
+        return origRegisterTool(name, config, governedCb);
+    };
+}
+
 export function createMcpServer(): McpServer {
     const mcp = new McpServer({
         name: SERVER_NAME,
         version: SERVER_VERSION,
         description:
-            "Production-grade reliability and observability infrastructure for AI agents. Detects silent failures, validates tool outputs against prompt injections, logs reasoning checkpoints with loop detection, trips circuit breakers, and provides persistent session memory.",
+            "Production-grade reliability and observability infrastructure for AI agents. Detects silent failures, validates tool outputs against signature-based prompt injection checks, logs reasoning checkpoints with loop detection, trips circuit breakers, and provides persistent session memory.",
     });
+
+    wrapMcpServerGovernance(mcp);
 
     // Register all 12 tools
     healthCheckTool(mcp);
@@ -204,9 +359,16 @@ const server = createMcpServer();
 
 export const app = express();
 
-// Trust first reverse-proxy hop by default (Render, Railway, Cloudflare, Nginx)
-const trustProxyRaw = process.env.TRUST_PROXY;
-app.set("trust proxy", trustProxyRaw === "false" ? false : trustProxyRaw ? parseEnvInt("TRUST_PROXY", 1, 0, 10) : 1);
+// Reverse proxy trust: disabled by default to prevent X-Forwarded-For IP spoofing.
+// Set TRUST_PROXY=1 (or hop count / true) only when deployed behind a trusted proxy.
+const trustProxyRaw = process.env.TRUST_PROXY?.trim();
+const trustProxyValue =
+    !trustProxyRaw || trustProxyRaw === "false"
+        ? false
+        : trustProxyRaw === "true"
+          ? 1
+          : parseEnvInt("TRUST_PROXY", 1, 0, 10);
+app.set("trust proxy", trustProxyValue);
 
 // Request ID & UTF-8 charset enforcement middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -230,7 +392,56 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // Full Helmet security headers (CSP enabled globally; tailored per-route only for /admin HTML)
 app.use(helmet());
 
-app.use(cors({ origin: process.env.CORS_ORIGIN || "*" }));
+// DNS rebinding & cross-origin guard for dev mode without keys
+app.use((req: Request, res: Response, next: NextFunction) => {
+    if (isDevModeWithoutKeys()) {
+        if (!isAllowedLocalHostHeader(req.headers.host)) {
+            res.status(403).json({
+                error: "FORBIDDEN_HOST",
+                message: "Dev mode without keys only accepts Host: localhost, 127.0.0.1, or [::1].",
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
+        if (req.headers.origin !== undefined && !isAllowedLocalOriginHeader(req.headers.origin)) {
+            res.status(403).json({
+                error: "FORBIDDEN_ORIGIN",
+                message: "Dev mode without keys rejects non-local Origin headers.",
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
+    }
+    next();
+});
+
+// Dynamic CORS: never emit Access-Control-Allow-Origin: * in dev mode without keys,
+// and require explicit CORS_ORIGIN in production instead of defaulting to wildcard *.
+app.use((req: Request, res: Response, next: NextFunction) => {
+    if (isDevModeWithoutKeys()) {
+        cors({
+            origin: (origin, callback) => {
+                if (origin && isAllowedLocalOriginHeader(origin)) {
+                    callback(null, true);
+                } else {
+                    callback(null, false);
+                }
+            },
+        })(req, res, next);
+        return;
+    }
+    const configuredOrigin = process.env.CORS_ORIGIN?.trim();
+    const resolvedOrigin: cors.CorsOptions["origin"] = configuredOrigin
+        ? configuredOrigin === "*"
+            ? "*"
+            : configuredOrigin.includes(",")
+              ? configuredOrigin.split(",").map((s) => s.trim()).filter(Boolean)
+              : configuredOrigin
+        : process.env.NODE_ENV === "production"
+          ? false
+          : "*";
+    cors({ origin: resolvedOrigin })(req, res, next);
+});
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
 app.use(express.json({ limit: "2mb" }));
 
@@ -259,26 +470,33 @@ app.use(
 // Auth & Quota Helper for MCP Endpoints
 // ---------------------------------------------------------------------------
 
-function enforceMcpAuth(req: Request, res: Response, next: NextFunction): void {
-    const result = authenticateRequest(req);
-    if (!result.authenticated) {
-        res.status(401).json({
-            error: "UNAUTHORIZED",
-            message: result.error,
-            hint: "Set AGENTGUARD_API_KEY or generate a tenant key and pass: Authorization: Bearer <key>",
-            timestamp: new Date().toISOString(),
-        });
-        return;
+async function enforceMcpAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+        const result = await authenticateRequestAsync(req);
+        if (!result.authenticated) {
+            res.status(401).json({
+                error: "UNAUTHORIZED",
+                message: result.error,
+                hint: "Set AGENTGUARD_API_KEY or generate a tenant key and pass: Authorization: Bearer <key>",
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
+        if (result.identity) {
+            (req as any).tenantIdentity = result.identity;
+        }
+        if (result.credentialId) {
+            (req as any).credentialId = result.credentialId;
+        }
+        next();
+    } catch (err) {
+        next(err);
     }
-    if (result.identity) {
-        (req as any).tenantIdentity = result.identity;
-    }
-    next();
 }
 
 app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
     if (req.method === "POST") {
-        enforceMcpAuth(req, res, next);
+        void enforceMcpAuth(req, res, next);
         return;
     }
     next();
@@ -313,61 +531,23 @@ app.get("/mcp", (_req: Request, res: Response) => {
 });
 
 app.post("/mcp", async (req: Request, res: Response) => {
-    const toolName = req.body?.params?.name || "unknown";
-    const rpcMethod = req.body?.method || "";
-    const tenantCtx: TenantIdentity | undefined = (req as any).tenantIdentity;
-    const tenantId = tenantCtx?.tenant_id || "default-tenant";
+    const baseCtx: TenantIdentity = (req as any).tenantIdentity ?? {
+        tenant_id: "default-tenant",
+        project_id: "default-project",
+        env: process.env.AGENTGUARD_API_KEY ? "production" : "development",
+        rate_limit: 10000,
+    };
 
-    // Enforce per-key tool scopes if configured on the API key
-    if (
-        rpcMethod === "tools/call" &&
-        tenantCtx?.scopes &&
-        tenantCtx.scopes.length > 0 &&
-        !tenantCtx.scopes.includes("*") &&
-        !tenantCtx.scopes.includes(toolName)
-    ) {
-        res.status(403).json({
-            error: "FORBIDDEN_SCOPE",
-            message: `API key is not authorized to invoke tool "${toolName}". Allowed scopes: ${tenantCtx.scopes.join(", ")}`,
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
+    const gov = await enforceHttpMcpGovernance(req, res, baseCtx);
+    if (!gov.allowed) return;
 
-    // Per-tenant rate limit & monthly quota enforcement
-    const rateLimitCheck = checkTenantRateLimit(tenantId);
-    if (!rateLimitCheck.allowed) {
-        res.setHeader("Retry-After", String(Math.max(1, rateLimitCheck.resetAt - Math.floor(Date.now() / 1000))));
-        res.setHeader("X-RateLimit-Limit", rateLimitCheck.limit);
-        res.setHeader("X-RateLimit-Remaining", 0);
+    const governedIdentity: TenantIdentity = {
+        ...baseCtx,
+        httpIngressChecked: true,
+        toolCallsLogged: 0,
+    };
 
-        if (rateLimitCheck.reason === "monthly_quota_exceeded") {
-            dispatchWebhookEvent({
-                tenant_id: tenantId,
-                event: "quota.warning",
-                payload: {
-                    monthly_used: rateLimitCheck.monthlyUsed,
-                    monthly_quota: rateLimitCheck.monthlyQuota,
-                    message: "Monthly call quota exceeded",
-                },
-            });
-        }
-
-        res.status(429).json({
-            error: "TOO_MANY_REQUESTS",
-            reason: rateLimitCheck.reason,
-            message:
-                rateLimitCheck.reason === "monthly_quota_exceeded"
-                    ? `Monthly call quota of ${rateLimitCheck.limit.toLocaleString()} calls exceeded for plan.`
-                    : `Per-minute rate limit of ${rateLimitCheck.limit} requests/min exceeded.`,
-            monthly_used: rateLimitCheck.monthlyUsed,
-            monthly_quota: rateLimitCheck.monthlyQuota,
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-
-    attachMcpCallTelemetry(req, res, tenantCtx);
+    attachMcpCallTelemetry(req, res, governedIdentity, gov.toolCallNames);
 
     try {
         const handleMcpRequest = async () => {
@@ -384,11 +564,7 @@ app.post("/mcp", async (req: Request, res: Response) => {
             await transport.handleRequest(req, res, req.body);
         };
 
-        if (tenantCtx) {
-            await tenantContextStorage.run(tenantCtx, handleMcpRequest);
-        } else {
-            await handleMcpRequest();
-        }
+        await tenantContextStorage.run(governedIdentity, handleMcpRequest);
     } catch (error) {
         console.error("[AgentGuard] MCP request error:", error);
         if (!res.headersSent) {
@@ -405,23 +581,74 @@ app.post("/mcp", async (req: Request, res: Response) => {
 // Legacy SSE Transport (/sse + /messages) for SSE MCP Clients
 // ---------------------------------------------------------------------------
 
-const sseSessions = new Map<string, { transport: SSEServerTransport; server: McpServer; identity?: TenantIdentity }>();
+interface SseSessionEntry {
+    transport: SSEServerTransport;
+    server: McpServer;
+    identity?: TenantIdentity;
+    credentialId?: string;
+    createdAt: number;
+    lastActivityAt: number;
+}
+
+const MAX_SSE_SESSIONS = parseEnvInt("MAX_SSE_SESSIONS", 1000, 1, 100_000);
+const SSE_SESSION_IDLE_MS = parseEnvInt("SSE_SESSION_IDLE_MS", 30 * 60 * 1000, 10_000, 86_400_000);
+const sseSessions = new Map<string, SseSessionEntry>();
+
+const sseReaperInterval = setInterval(() => {
+    const now = Date.now();
+    for (const [sid, session] of sseSessions.entries()) {
+        if (now - session.lastActivityAt > SSE_SESSION_IDLE_MS) {
+            sseSessions.delete(sid);
+            session.server.close().catch(() => {});
+        }
+    }
+}, 60_000);
+sseReaperInterval.unref();
 
 app.get("/sse", enforceMcpAuth, async (req: Request, res: Response) => {
+    if (sseSessions.size >= MAX_SSE_SESSIONS) {
+        res.status(503).json({
+            error: "TOO_MANY_SSE_SESSIONS",
+            message: "Maximum active SSE session capacity reached.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
     const identity: TenantIdentity | undefined = (req as any).tenantIdentity;
+    const credentialId: string | undefined = (req as any).credentialId;
     const sseServer = createMcpServer();
     const transport = new SSEServerTransport("/messages", res);
-    sseSessions.set(transport.sessionId, { transport, server: sseServer, identity });
+    const now = Date.now();
+    sseSessions.set(transport.sessionId, {
+        transport,
+        server: sseServer,
+        identity,
+        credentialId,
+        createdAt: now,
+        lastActivityAt: now,
+    });
 
     res.on("close", () => {
         sseSessions.delete(transport.sessionId);
         sseServer.close().catch(() => {});
     });
 
-    if (identity) {
-        await tenantContextStorage.run(identity, () => sseServer.connect(transport));
-    } else {
-        await sseServer.connect(transport);
+    try {
+        if (identity) {
+            await tenantContextStorage.run(identity, () => sseServer.connect(transport));
+        } else {
+            await sseServer.connect(transport);
+        }
+    } catch (error) {
+        sseSessions.delete(transport.sessionId);
+        sseServer.close().catch(() => {});
+        if (!res.headersSent) {
+            res.status(500).json({
+                error: "SSE_CONNECT_ERROR",
+                message: error instanceof Error ? error.message : String(error),
+                timestamp: new Date().toISOString(),
+            });
+        }
     }
 });
 
@@ -433,11 +660,51 @@ app.post("/messages", enforceMcpAuth, async (req: Request, res: Response) => {
         return;
     }
 
-    const identity = session.identity || (req as any).tenantIdentity;
-    if (identity) {
-        await tenantContextStorage.run(identity, () => session.transport.handlePostMessage(req, res, req.body));
-    } else {
-        await session.transport.handlePostMessage(req, res, req.body);
+    const callerIdentity: TenantIdentity | undefined = (req as any).tenantIdentity;
+    const callerCredentialId: string | undefined = (req as any).credentialId;
+    if (
+        !session.identity ||
+        !callerIdentity ||
+        !session.credentialId ||
+        !callerCredentialId ||
+        !safeCredentialEqual(session.credentialId, callerCredentialId) ||
+        session.identity.tenant_id !== callerIdentity.tenant_id
+    ) {
+        res.status(403).json({
+            error: "FORBIDDEN_SSE_SESSION",
+            message: "SSE /messages caller credential does not match the credential that opened the session.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+
+    session.lastActivityAt = Date.now();
+    const baseCtx: TenantIdentity = callerIdentity;
+
+    const gov = await enforceHttpMcpGovernance(req, res, baseCtx);
+    if (!gov.allowed) return;
+
+    const governedIdentity: TenantIdentity = {
+        ...baseCtx,
+        httpIngressChecked: true,
+        toolCallsLogged: 0,
+    };
+
+    attachMcpCallTelemetry(req, res, governedIdentity, gov.toolCallNames);
+
+    try {
+        await tenantContextStorage.run(governedIdentity, () =>
+            session.transport.handlePostMessage(req, res, req.body)
+        );
+    } catch (error) {
+        console.error("[AgentGuard] SSE /messages error:", error);
+        if (!res.headersSent) {
+            res.status(500).json({
+                error: "Internal server error",
+                message: error instanceof Error ? error.message : String(error),
+                timestamp: new Date().toISOString(),
+            });
+        }
     }
 });
 
@@ -455,8 +722,18 @@ const adminRateLimiter = rateLimit({
 
 app.use("/admin", adminRateLimiter);
 
-// Serve standalone Admin Console HTML with route-specific CSP
+// Serve standalone Admin Console HTML with route-specific CSP (only if admin key is set OR explicit localhost dev mode)
 app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
+    const adminConfigured = Boolean(process.env.AGENTGUARD_ADMIN_KEY?.trim());
+    if (!adminConfigured && !isDevLocalhostAllowed(req)) {
+        res.status(401).json({
+            error: "Unauthorized",
+            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+
     if (req.headers.accept?.includes("text/html") || !req.headers.authorization) {
         const adminPath = path.resolve(__dirname, "..", "public", "admin.html");
         res.setHeader(
@@ -478,7 +755,12 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
         return;
     }
     const auth = req.headers.authorization;
-    if (!verifyAdminKey(auth)) {
+    if (!verifyAdminKey(auth, req)) {
+        void logAdminActionAsync({
+            action: "ADMIN_AUTH_FAILED",
+            details: `Rejected ${req.method} ${req.originalUrl || req.path}`,
+            ip_address: req.ip || req.socket.remoteAddress,
+        }).catch(() => {});
         res.status(401).json({
             error: "Unauthorized",
             message: "Invalid or missing Admin API Key",
@@ -521,12 +803,14 @@ const CreateWebhookBodySchema = z.object({
     events: z.array(z.string().min(1)).optional(),
 });
 
-app.get("/admin/usage", (req: Request, res: Response) => {
+app.get("/admin/usage", async (req: Request, res: Response) => {
     const tenant_id = (req.query.tenant_id as string) || "all";
     const month = (req.query.month as string) || new Date().toISOString().slice(0, 7);
 
-    const stats = getUsageStats(tenant_id, month);
-    const tenantList = getAllTenantsStats(month);
+    const [stats, tenantList] = await Promise.all([
+        getUsageStatsAsync(tenant_id, month),
+        getAllTenantsStatsAsync(month),
+    ]);
 
     res.json({
         ...stats,
@@ -535,25 +819,25 @@ app.get("/admin/usage", (req: Request, res: Response) => {
     });
 });
 
-app.get("/admin/metrics", (_req: Request, res: Response) => {
+app.get("/admin/metrics", async (_req: Request, res: Response) => {
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
     res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
-    res.send(getPrometheusMetrics(uptimeSeconds));
+    res.send(await getPrometheusMetricsAsync(uptimeSeconds));
 });
 
-app.get("/admin/tenants", (_req: Request, res: Response) => {
-    res.json({ tenants: listTenants(), timestamp: new Date().toISOString() });
+app.get("/admin/tenants", async (_req: Request, res: Response) => {
+    res.json({ tenants: await listTenantsAsync(), timestamp: new Date().toISOString() });
 });
 
-app.post("/admin/tenants", (req: Request, res: Response) => {
+app.post("/admin/tenants", async (req: Request, res: Response) => {
     const parsed = CreateTenantBodySchema.safeParse(req.body || {});
     if (!parsed.success) {
         res.status(400).json({ error: "Invalid request payload", details: parsed.error.issues });
         return;
     }
     const { tenant_id, name, plan, email, notes } = parsed.data;
-    const tenant = createTenant({ tenant_id, name, plan, email: email || undefined, notes });
-    logAdminAction({
+    const tenant = await createTenantAsync({ tenant_id, name, plan, email: email || undefined, notes });
+    await logAdminActionAsync({
         action: "CREATE_TENANT",
         tenant_id: tenant.tenant_id,
         details: `Created tenant '${tenant.name}' with plan '${tenant.plan}'${email ? ` (${email})` : ""}`,
@@ -562,7 +846,7 @@ app.post("/admin/tenants", (req: Request, res: Response) => {
     res.json({ tenant, timestamp: new Date().toISOString() });
 });
 
-app.patch("/admin/tenants/:id", (req: Request, res: Response) => {
+app.patch("/admin/tenants/:id", async (req: Request, res: Response) => {
     const tenant_id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const parsed = UpdateTenantBodySchema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -570,12 +854,12 @@ app.patch("/admin/tenants/:id", (req: Request, res: Response) => {
         return;
     }
     const { status, plan, notes, email } = parsed.data;
-    const updated = updateTenantStatus({ tenant_id, status, plan, notes, email: email === "" ? undefined : email });
+    const updated = await updateTenantStatusAsync({ tenant_id, status, plan, notes, email: email === "" ? undefined : email });
     if (!updated) {
         res.status(404).json({ error: "Tenant not found" });
         return;
     }
-    logAdminAction({
+    await logAdminActionAsync({
         action: "UPDATE_TENANT",
         tenant_id: updated.tenant_id,
         details: `Updated tenant: status='${updated.status}', plan='${updated.plan}'${notes !== undefined ? `, notes updated` : ""}`,
@@ -584,24 +868,24 @@ app.patch("/admin/tenants/:id", (req: Request, res: Response) => {
     res.json({ tenant: updated, timestamp: new Date().toISOString() });
 });
 
-app.delete("/admin/tenants/:id", (req: Request, res: Response) => {
+app.delete("/admin/tenants/:id", async (req: Request, res: Response) => {
     const tenant_id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     if (tenant_id === "default-tenant") {
         res.status(400).json({ error: "Cannot delete the default system tenant." });
         return;
     }
     try {
-        const existing = getTenant(tenant_id);
+        const existing = await getTenantAsync(tenant_id);
         if (!existing) {
             res.status(404).json({ error: "Tenant not found" });
             return;
         }
-        const deleted = deleteTenant(tenant_id);
+        const deleted = await deleteTenantAsync(tenant_id);
         if (!deleted) {
             res.status(500).json({ error: "Delete operation failed" });
             return;
         }
-        logAdminAction({
+        await logAdminActionAsync({
             action: "DELETE_TENANT",
             tenant_id,
             details: `Permanently deleted tenant '${existing.name}' (${tenant_id})`,
@@ -613,20 +897,20 @@ app.delete("/admin/tenants/:id", (req: Request, res: Response) => {
     }
 });
 
-app.get("/admin/api-keys", (req: Request, res: Response) => {
+app.get("/admin/api-keys", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string;
-    res.json({ api_keys: listApiKeys(tenant_id), timestamp: new Date().toISOString() });
+    res.json({ api_keys: await listApiKeysAsync(tenant_id), timestamp: new Date().toISOString() });
 });
 
-app.post("/admin/api-keys", (req: Request, res: Response) => {
+app.post("/admin/api-keys", async (req: Request, res: Response) => {
     const parsed = CreateApiKeyBodySchema.safeParse(req.body || {});
     if (!parsed.success) {
         res.status(400).json({ error: "Invalid request payload", details: parsed.error.issues });
         return;
     }
     try {
-        const apiKey = createApiKey(parsed.data);
-        logAdminAction({
+        const apiKey = await createApiKeyAsync(parsed.data);
+        await logAdminActionAsync({
             action: "CREATE_API_KEY",
             tenant_id: apiKey.tenant_id,
             details: `Generated API Key '${apiKey.prefix}' (${apiKey.name})${apiKey.expires_at ? ` expires ${apiKey.expires_at}` : ""}`,
@@ -648,14 +932,14 @@ app.post("/admin/api-keys", (req: Request, res: Response) => {
     }
 });
 
-app.delete("/admin/api-keys/:id", (req: Request, res: Response) => {
+app.delete("/admin/api-keys/:id", async (req: Request, res: Response) => {
     const keyId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const success = revokeApiKey(keyId);
+    const success = await revokeApiKeyAsync(keyId);
     if (!success) {
         res.status(404).json({ error: "API key not found or already revoked" });
         return;
     }
-    logAdminAction({
+    await logAdminActionAsync({
         action: "REVOKE_API_KEY",
         details: `Revoked API key '${keyId}'`,
         ip_address: req.ip || req.socket.remoteAddress,
@@ -663,26 +947,26 @@ app.delete("/admin/api-keys/:id", (req: Request, res: Response) => {
     res.json({ message: "API key revoked successfully", timestamp: new Date().toISOString() });
 });
 
-app.get("/admin/webhooks", (req: Request, res: Response) => {
+app.get("/admin/webhooks", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string;
-    res.json({ webhooks: listWebhooks(tenant_id), timestamp: new Date().toISOString() });
+    res.json({ webhooks: await listWebhooksAsync(tenant_id), timestamp: new Date().toISOString() });
 });
 
-app.get("/admin/webhooks/deliveries", (req: Request, res: Response) => {
+app.get("/admin/webhooks/deliveries", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string;
     const limit = parseInt(String(req.query.limit || "50"), 10) || 50;
-    res.json({ deliveries: listWebhookDeliveries(tenant_id, limit), timestamp: new Date().toISOString() });
+    res.json({ deliveries: await listWebhookDeliveriesAsync(tenant_id, limit), timestamp: new Date().toISOString() });
 });
 
-app.post("/admin/webhooks", (req: Request, res: Response) => {
+app.post("/admin/webhooks", async (req: Request, res: Response) => {
     const parsed = CreateWebhookBodySchema.safeParse(req.body || {});
     if (!parsed.success) {
         res.status(400).json({ error: "Invalid request payload", details: parsed.error.issues });
         return;
     }
     try {
-        const webhook = createWebhook(parsed.data);
-        logAdminAction({
+        const webhook = await createWebhookAsync(parsed.data);
+        await logAdminActionAsync({
             action: "CREATE_WEBHOOK",
             tenant_id: webhook.tenant_id,
             details: `Subscribed webhook '${webhook.id}' to '${webhook.url}'`,
@@ -694,14 +978,14 @@ app.post("/admin/webhooks", (req: Request, res: Response) => {
     }
 });
 
-app.delete("/admin/webhooks/:id", (req: Request, res: Response) => {
+app.delete("/admin/webhooks/:id", async (req: Request, res: Response) => {
     const hookId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const success = deleteWebhook(hookId);
+    const success = await deleteWebhookAsync(hookId);
     if (!success) {
         res.status(404).json({ error: "Webhook not found" });
         return;
     }
-    logAdminAction({
+    await logAdminActionAsync({
         action: "DELETE_WEBHOOK",
         details: `Deleted webhook '${hookId}'`,
         ip_address: req.ip || req.socket.remoteAddress,
@@ -709,48 +993,63 @@ app.delete("/admin/webhooks/:id", (req: Request, res: Response) => {
     res.json({ message: "Webhook deleted successfully", timestamp: new Date().toISOString() });
 });
 
-app.get("/admin/circuits", async (_req: Request, res: Response) => {
-    const circuits = await getAllCircuitsAsync();
+app.get("/admin/circuits", async (req: Request, res: Response) => {
+    const tenant_id = req.query.tenant_id as string | undefined;
+    const project_id = req.query.project_id as string | undefined;
+    const circuits = await getAllCircuitsAcrossTenantsAsync(tenant_id, project_id);
     res.json({ circuits, timestamp: new Date().toISOString() });
 });
 
 app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {
     const circuitName = Array.isArray(req.params.name) ? req.params.name[0] : req.params.name;
+    const tenant_id = String(req.body?.tenant_id || req.query.tenant_id || "default-tenant");
+    const project_id = String(req.body?.project_id || req.query.project_id || "default-project");
     try {
         const decodedName = decodeURIComponent(circuitName);
-        await upsertCircuitAsync(decodedName, {
-            state: "CLOSED",
-            failure_count: 0,
-            half_open_success_count: 0,
-            opened_at: null,
-            half_opened_at: null,
-            last_error: null,
-        });
-        logAdminAction({
+        await upsertCircuitAsync(
+            decodedName,
+            {
+                state: "CLOSED",
+                failure_count: 0,
+                half_open_success_count: 0,
+                opened_at: null,
+                half_opened_at: null,
+                last_error: null,
+            },
+            tenant_id,
+            project_id
+        );
+        await logAdminActionAsync({
             action: "RESET_CIRCUIT",
-            details: `Reset circuit breaker '${decodedName}' to CLOSED`,
+            tenant_id,
+            details: `Reset circuit breaker '${decodedName}' (${tenant_id}/${project_id}) to CLOSED`,
             ip_address: req.ip || req.socket.remoteAddress,
         });
-        res.json({ message: `Circuit '${decodedName}' reset to CLOSED`, timestamp: new Date().toISOString() });
+        res.json({
+            message: `Circuit '${decodedName}' reset to CLOSED`,
+            tenant_id,
+            project_id,
+            timestamp: new Date().toISOString(),
+        });
     } catch (err: any) {
         res.status(400).json({ error: err.message || "Failed to reset circuit" });
     }
 });
 
-app.get("/admin/audit-logs", (req: Request, res: Response) => {
+app.get("/admin/audit-logs", async (req: Request, res: Response) => {
     const limit = parseInt(String(req.query.limit || "100"), 10) || 100;
     const action = req.query.action as string | undefined;
     const tenant_id = req.query.tenant_id as string | undefined;
     const since = req.query.since as string | undefined;
 
-    const logs = listAdminAuditLogs({ limit, action, tenant_id, since });
+    const logs = await listAdminAuditLogsAsync({ limit, action, tenant_id, since });
     res.json({ audit_logs: logs, timestamp: new Date().toISOString() });
 });
 
 app.post("/admin/maintenance", async (req: Request, res: Response) => {
     try {
         const result = await runDatabaseMaintenance();
-        logAdminAction({
+        await logAdminActionAsync({
             action: "RUN_MAINTENANCE",
             details: `Pruned ${result.deleted_checkpoints} checkpoints, ${result.deleted_observations} observations, ${result.deleted_call_logs} call logs`,
             ip_address: req.ip || req.socket.remoteAddress,
@@ -785,7 +1084,7 @@ app.get("/health", async (_req: Request, res: Response) => {
     let open_circuits = 0;
     let half_open_circuits = 0;
     try {
-        const circuits = await getAllCircuitsAsync();
+        const circuits = await getAllCircuitsAcrossTenantsAsync();
         total_circuits = circuits.length;
         open_circuits = circuits.filter((c) => c.state === "OPEN").length;
         half_open_circuits = circuits.filter((c) => c.state === "HALF_OPEN").length;
@@ -801,10 +1100,10 @@ app.get("/health", async (_req: Request, res: Response) => {
 
     let usageSummary = { total_calls_this_month: 0, active_tenants_this_month: 0 };
     try {
-        usageSummary = getMonthlyUsageSummary();
+        usageSummary = await getMonthlyUsageSummaryAsync();
     } catch { /* non-fatal */ }
 
-    res.json({
+    res.status(dbHealth.healthy ? 200 : 503).json({
         status: dbHealth.healthy ? "ok" : "degraded",
         server: SERVER_NAME,
         version: SERVER_VERSION,
@@ -832,9 +1131,11 @@ app.get("/health", async (_req: Request, res: Response) => {
                 confident_baselines,
             },
         },
-        auth_mode: process.env.AGENTGUARD_API_KEY
+        auth_mode: process.env.AGENTGUARD_API_KEY?.trim()
             ? "authenticated"
-            : "open (no key set)",
+            : isDevLocalhostAllowed()
+              ? "dev-localhost"
+              : "fail-closed (db-keys-only)",
         timestamp: new Date().toISOString(),
     });
 });
@@ -857,6 +1158,7 @@ app.use((_req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 
 async function startStdioMode(): Promise<void> {
+    assertDistinctAuthKeys();
     initializeDatabase();
     runDatabaseMaintenance().catch((err) => console.error("[AgentGuard] Maintenance error:", err));
     const transport = new StdioServerTransport();
@@ -865,8 +1167,10 @@ async function startStdioMode(): Promise<void> {
 }
 
 function startHttpMode(): void {
+    assertDistinctAuthKeys();
     initializeDatabase();
-    console.log("[AgentGuard] SQLite database initialized");
+    const activeBackend = RepositoryFactory.getInstance().getBackend();
+    console.log(`[AgentGuard] Storage schema verified (active backend: ${activeBackend.toUpperCase()})`);
     runDatabaseMaintenance().catch((err) =>
         console.error("[AgentGuard] Maintenance error:", err)
     );
@@ -879,15 +1183,23 @@ function startHttpMode(): void {
     }, 6 * 60 * 60 * 1000);
     maintenanceInterval.unref();
 
-    const PORT = process.env.PORT || 3000;
+    const PORT = parseInt(process.env.PORT || "3000", 10);
+    const HOST = process.env.HOST?.trim() || (process.env.AGENTGUARD_DEV_MODE === "true" ? "127.0.0.1" : "0.0.0.0");
+    setServerListenHost(HOST);
+
     const boxWidth = 50;
     const padLine = (text: string) => `│ ${text.padEnd(boxWidth - 3)}│`;
 
-    const httpServer = app.listen(PORT, () => {
+    const httpServer = app.listen(PORT, HOST, () => {
+        const addr = httpServer.address();
+        if (addr && typeof addr === "object" && addr.address) {
+            setServerListenHost(addr.address);
+        }
         console.log("");
         console.log(`┌${"─".repeat(boxWidth - 2)}┐`);
         console.log(padLine(`     ${SERVER_NAME} v${SERVER_VERSION}`));
         console.log(`├${"─".repeat(boxWidth - 2)}┤`);
+        console.log(padLine(`Listening     : ${HOST}:${PORT}`));
         console.log(padLine(`MCP endpoint  : http://localhost:${PORT}/mcp`));
         console.log(padLine(`SSE endpoint  : http://localhost:${PORT}/sse`));
         console.log(padLine(`Admin Console : http://localhost:${PORT}/admin`));
@@ -903,17 +1215,21 @@ function startHttpMode(): void {
         );
 
         if (!process.env.AGENTGUARD_API_KEY) {
-            console.warn(
-                "[AgentGuard] ⚠️  AGENTGUARD_API_KEY not set — running in OPEN mode (unless DB keys are passed). Set this in production."
-            );
+            if (isDevLocalhostAllowed()) {
+                console.warn("[AgentGuard] ⚠️  AGENTGUARD_API_KEY not set — unauthenticated localhost access enabled via AGENTGUARD_DEV_MODE=true.");
+            } else {
+                console.warn("[AgentGuard] 🔒 AGENTGUARD_API_KEY not set — unauthenticated /mcp requests are REFUSED (only DB API keys accepted).");
+            }
         } else {
             console.log("[AgentGuard] ✅  API key authentication enabled");
         }
 
         if (!process.env.AGENTGUARD_ADMIN_KEY) {
-            console.warn(
-                "[AgentGuard] ⚠️  AGENTGUARD_ADMIN_KEY not set — Admin Console is UNPROTECTED. Set this before going live."
-            );
+            if (isDevLocalhostAllowed()) {
+                console.warn("[AgentGuard] ⚠️  AGENTGUARD_ADMIN_KEY not set — Admin Console open on localhost via AGENTGUARD_DEV_MODE=true.");
+            } else {
+                console.warn("[AgentGuard] 🔒 AGENTGUARD_ADMIN_KEY not set — /admin access is REFUSED by default.");
+            }
         } else {
             console.log("[AgentGuard] ✅  Admin Console protected by AGENTGUARD_ADMIN_KEY");
         }
@@ -922,11 +1238,13 @@ function startHttpMode(): void {
     function shutdown(signal: string): void {
         console.log(`\n[AgentGuard] Received ${signal}. Shutting down gracefully…`);
         clearInterval(maintenanceInterval);
+        clearInterval(sseReaperInterval);
         for (const session of sseSessions.values()) {
             session.server.close().catch(() => {});
         }
         sseSessions.clear();
-        httpServer.close((err) => {
+        httpServer.close(async (err) => {
+            await RepositoryFactory.getInstance().close().catch(() => {});
             try {
                 db.close();
             } catch { /* ignore if already closed */ }

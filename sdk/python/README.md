@@ -1,11 +1,11 @@
-# AgentGuard Python SDK (`agentguard`)
+# AgentGuard Python SDK (`agentguard-mcp-sdk`)
 
-Official sync & async Python client SDK for **AgentGuard MCP** — active control plane, governance, and reliability infrastructure for AI agents.
+Official sync & async Python client SDK (`agentguard`) for **AgentGuard MCP** — active control plane, governance, and reliability infrastructure for AI agents.
 
 ## Installation
 
 ```bash
-pip install agentguard-mcp-client
+pip install agentguard-mcp-sdk
 ```
 
 ## Quickstart (Sync & Async)

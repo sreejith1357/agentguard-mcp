@@ -10,18 +10,21 @@ import type {
     ICircuitBreakerRepository,
     IBaselineRepository,
     ICausalTraceRepository,
+    IControlPlaneRepository,
     IDatabaseHealth,
 } from "./interfaces.js";
 import {
     SqliteCircuitBreakerRepository,
     SqliteBaselineRepository,
     SqliteCausalTraceRepository,
+    SqliteControlPlaneRepository,
 } from "./sqliteRepository.js";
 import {
     PostgresConnectionPool,
     PostgresCircuitBreakerRepository,
     PostgresBaselineRepository,
     PostgresCausalTraceRepository,
+    PostgresControlPlaneRepository,
 } from "./postgresRepository.js";
 
 export type StorageBackendType = "sqlite" | "postgres";
@@ -33,6 +36,7 @@ export class RepositoryFactory {
     private cbRepo: ICircuitBreakerRepository;
     private baselineRepo: IBaselineRepository;
     private traceRepo: ICausalTraceRepository;
+    private controlPlaneRepo: IControlPlaneRepository;
 
     private pgPool?: PostgresConnectionPool;
 
@@ -48,10 +52,12 @@ export class RepositoryFactory {
             this.cbRepo = new PostgresCircuitBreakerRepository(this.pgPool);
             this.baselineRepo = new PostgresBaselineRepository(this.pgPool);
             this.traceRepo = new PostgresCausalTraceRepository(this.pgPool);
+            this.controlPlaneRepo = new PostgresControlPlaneRepository(this.pgPool);
         } else {
             this.cbRepo = new SqliteCircuitBreakerRepository();
             this.baselineRepo = new SqliteBaselineRepository();
             this.traceRepo = new SqliteCausalTraceRepository();
+            this.controlPlaneRepo = new SqliteControlPlaneRepository();
         }
     }
 
@@ -65,10 +71,12 @@ export class RepositoryFactory {
     /**
      * Switch storage backend dynamically (useful for testing or hot failover).
      */
-    public setBackend(type: StorageBackendType): void {
+    public setBackend(type: StorageBackendType, customPool?: PostgresConnectionPool): void {
         this.backend = type;
         if (type === "postgres") {
-            if (!this.pgPool) {
+            if (customPool) {
+                this.pgPool = customPool;
+            } else if (!this.pgPool) {
                 const pgUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
                 this.pgPool = new PostgresConnectionPool(pgUrl);
                 this.pgPool.connect().catch(() => {});
@@ -76,10 +84,12 @@ export class RepositoryFactory {
             this.cbRepo = new PostgresCircuitBreakerRepository(this.pgPool);
             this.baselineRepo = new PostgresBaselineRepository(this.pgPool);
             this.traceRepo = new PostgresCausalTraceRepository(this.pgPool);
+            this.controlPlaneRepo = new PostgresControlPlaneRepository(this.pgPool);
         } else {
             this.cbRepo = new SqliteCircuitBreakerRepository();
             this.baselineRepo = new SqliteBaselineRepository();
             this.traceRepo = new SqliteCausalTraceRepository();
+            this.controlPlaneRepo = new SqliteControlPlaneRepository();
         }
     }
 
@@ -97,6 +107,17 @@ export class RepositoryFactory {
 
     public getCausalTraceRepository(): ICausalTraceRepository {
         return this.traceRepo;
+    }
+
+    public getControlPlaneRepository(): IControlPlaneRepository {
+        return this.controlPlaneRepo;
+    }
+
+    public async close(): Promise<void> {
+        if (this.pgPool) {
+            await this.pgPool.close().catch(() => {});
+            this.pgPool = undefined;
+        }
     }
 
     public async getDatabaseHealth(): Promise<IDatabaseHealth> {
@@ -126,4 +147,8 @@ export function getBaselineRepository(): IBaselineRepository {
 
 export function getCausalTraceRepository(): ICausalTraceRepository {
     return RepositoryFactory.getInstance().getCausalTraceRepository();
+}
+
+export function getControlPlaneRepository(): IControlPlaneRepository {
+    return RepositoryFactory.getInstance().getControlPlaneRepository();
 }

@@ -3,8 +3,8 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agentguard-mcp-client"
-version = "3.1.2"
+name = "agentguard-mcp-sdk"
+version = "3.2.0"
 description = "Official Python Client SDK for AgentGuard MCP — Agent Reliability & Security Infrastructure"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -13,11 +13,25 @@ authors = [
     {name = "Sreejith", email = "sjith310@gmail.com"}
 ]
 keywords = ["mcp", "agentguard", "ai-agents", "reliability", "circuit-breaker", "anomaly-detection"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "httpx>=0.24.0",
     "pydantic>=2.0.0"
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0"
+]
+
 [project.urls]
-Homepage = "https://agentguard.dev"
+Homepage = "https://github.com/sreejith1357/agentguard-mcp#readme"
 Repository = "https://github.com/sreejith1357/agentguard-mcp"
+
+[tool.setuptools.packages.find]
+include = ["agentguard*"]

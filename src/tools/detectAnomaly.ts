@@ -27,7 +27,9 @@ import type {
     BaselineSummaryString,
 } from "../types/index.js";
 
-const MAX_STRING_SIMILARITY_LEN = 4096;
+const MAX_STRING_SIMILARITY_LEN = 1024;
+const MAX_STRING_BASELINE_ITEMS = 100;
+const MAX_STRING_BASELINE_TOTAL_CHARS = 65_536;
 
 function mean(values: number[]): number {
     return values.reduce((s, v) => s + v, 0) / values.length;
@@ -129,6 +131,11 @@ function detectNumeric(
     const anomalyDetected = Math.abs(zScore) > threshold;
     const severity = classifyNumericSeverity(zScore, sensitivity);
 
+    const safeZScore = Number.isFinite(zScore)
+        ? Math.round(zScore * 10000) / 10000
+        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
+    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : (zScore > 0 ? "+INF" : "-INF");
+
     const baselineSummary: BaselineSummaryNumeric = {
         mean: Math.round(avg * 10000) / 10000,
         stddev: Math.round(sd * 10000) / 10000,
@@ -138,16 +145,12 @@ function detectNumeric(
     };
 
     const verdict = anomalyDetected
-        ? `⚠️ Anomaly detected on "${metricName}": z-score ${zScore.toFixed(3)} exceeds ${threshold}σ threshold (${sensitivity} sensitivity)`
-        : `✅ "${metricName}" is within normal range: z-score ${zScore.toFixed(3)} ≤ ${threshold}σ`;
+        ? `⚠️ Anomaly detected on "${metricName}": z-score ${zDisplay} exceeds ${threshold}σ threshold (${sensitivity} sensitivity)`
+        : `✅ "${metricName}" is within normal range: z-score ${zDisplay} ≤ ${threshold}σ`;
 
     const recommendation = anomalyDetected
         ? `Severity is ${severity.toUpperCase()}. Investigate "${metricName}" before proceeding. Value ${value} deviates significantly from baseline mean of ${avg.toFixed(4)}.`
         : `Value is statistically consistent with baseline. Safe to proceed.`;
-
-    const safeZScore = Number.isFinite(zScore)
-        ? Math.round(zScore * 10000) / 10000
-        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
 
     return {
         anomaly_detected: anomalyDetected,
@@ -173,7 +176,18 @@ function detectString(
     metricName: string,
     context?: string
 ): AnomalyReport {
-    const similarities = baseline.map((b) => similarity(value, b));
+    const cappedBaseline: string[] = [];
+    let totalChars = 0;
+    for (const item of baseline.slice(0, MAX_STRING_BASELINE_ITEMS)) {
+        const sliced = item.slice(0, MAX_STRING_SIMILARITY_LEN);
+        if (totalChars + sliced.length > MAX_STRING_BASELINE_TOTAL_CHARS && cappedBaseline.length > 0) {
+            break;
+        }
+        cappedBaseline.push(sliced);
+        totalChars += sliced.length;
+    }
+
+    const similarities = cappedBaseline.map((b) => similarity(value, b));
     const minSim = Math.min(...similarities);
     const maxSim = Math.max(...similarities);
     const avgSim = similarities.reduce((s, v) => s + v, 0) / similarities.length;
@@ -226,7 +240,7 @@ export function detectAnomalyTool(server: McpServer): void {
                 "Compare an agent output or metric against expected baseline patterns and flag statistical outliers before they propagate downstream. Uses z-score analysis for numeric values and Levenshtein similarity for strings.",
             inputSchema: {
                 value: z
-                    .union([safeNumericSchema, z.string()])
+                    .union([safeNumericSchema, z.string().max(16384)])
                     .describe("The current observed value or agent output to check"),
                 baseline: z
                     .union([
@@ -306,14 +320,16 @@ export function detectAnomalyTool(server: McpServer): void {
 
                 const { MIN_ACTIVE_SAMPLES } = getBaselineConfig();
                 const learnedRow = await getBaselineAsync(metric_name);
+                const isDegraded = learnedRow?.status === "degraded";
                 const isBaselineActive =
                     learnedRow !== undefined &&
+                    !isDegraded &&
                     (learnedRow.status === "active" || learnedRow.observation_count >= MIN_ACTIVE_SAMPLES);
 
                 const confidencePercent = learnedRow
                     ? Number(
-                          (Math.min(learnedRow.observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
-                      )
+                        (Math.min(learnedRow.observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
+                    )
                     : 0;
 
                 if (learnedRow && isBaselineActive && typeof value === "number") {
@@ -326,6 +342,11 @@ export function detectAnomalyTool(server: McpServer): void {
                     const anomalyDetected = Math.abs(zScore) > threshold;
                     const severity = classifyNumericSeverity(zScore, sens);
 
+                    const safeZScore = Number.isFinite(zScore)
+                        ? Math.round(zScore * 10000) / 10000
+                        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
+                    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : (zScore > 0 ? "+INF" : "-INF");
+
                     const baselineSummary: BaselineSummaryNumeric = {
                         mean: Math.round(avg * 10000) / 10000,
                         stddev: Math.round(sd * 10000) / 10000,
@@ -335,16 +356,12 @@ export function detectAnomalyTool(server: McpServer): void {
                     };
 
                     const verdict = anomalyDetected
-                        ? `⚠️ Anomaly detected on "${metric_name}": z-score ${zScore.toFixed(3)} exceeds ${threshold}σ threshold (${sens} sensitivity)`
-                        : `✅ "${metric_name}" is within normal range: z-score ${zScore.toFixed(3)} ≤ ${threshold}σ`;
+                        ? `⚠️ Anomaly detected on "${metric_name}": z-score ${zDisplay} exceeds ${threshold}σ threshold (${sens} sensitivity)`
+                        : `✅ "${metric_name}" is within normal range: z-score ${zDisplay} ≤ ${threshold}σ`;
 
                     const recommendation = anomalyDetected
                         ? `Severity is ${severity.toUpperCase()}. Investigate "${metric_name}" before proceeding. Value ${value} deviates significantly from learned baseline mean of ${avg.toFixed(4)}.`
                         : `Value is statistically consistent with learned baseline. Safe to proceed.`;
-
-                    const safeZScore = Number.isFinite(zScore)
-                        ? Math.round(zScore * 10000) / 10000
-                        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
 
                     if (anomalyDetected) {
                         const ctx = getTenantContext();
@@ -381,6 +398,17 @@ export function detectAnomalyTool(server: McpServer): void {
                             confidence_percent: confidencePercent,
                             observation_count: learnedRow.observation_count,
                         },
+                        timestamp: new Date().toISOString(),
+                    });
+                }
+
+                if (isDegraded) {
+                    return buildResponse({
+                        error: "BASELINE_DEGRADED",
+                        metric_name,
+                        status: "degraded",
+                        message: `Learned baseline for "${metric_name}" is degraded (poisoned outlier rate or stale observations). Call reset_baseline or pass a manual baseline array.`,
+                        hint: "Use reset_baseline to clear compromised baseline data before relying on adaptive anomaly detection.",
                         timestamp: new Date().toISOString(),
                     });
                 }

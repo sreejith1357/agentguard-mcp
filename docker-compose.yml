@@ -9,19 +9,26 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
+      - HOST=${HOST:-0.0.0.0}
       - NODE_ENV=production
       - DB_PATH=/app/data/agentguard.db
-      # SECURITY — set both of these to strong random values before going live
-      # Generate: openssl rand -hex 32
-      - AGENTGUARD_API_KEY=${AGENTGUARD_API_KEY}
-      - AGENTGUARD_ADMIN_KEY=${AGENTGUARD_ADMIN_KEY}
+      # SECURITY — Both keys MUST be set and MUST be distinct before going live.
+      # The server refuses to start if AGENTGUARD_ADMIN_KEY equals AGENTGUARD_API_KEY.
+      # Generate two separate keys: openssl rand -hex 32
+      - AGENTGUARD_API_KEY=${AGENTGUARD_API_KEY:-}
+      - AGENTGUARD_ADMIN_KEY=${AGENTGUARD_ADMIN_KEY:-}
+      # Fail-closed by default: /admin and /mcp refuse unauthenticated requests unless
+      # AGENTGUARD_DEV_MODE=true AND HOST is loopback-only (127.0.0.1 / ::1).
+      - AGENTGUARD_DEV_MODE=${AGENTGUARD_DEV_MODE:-false}
       # Rate limit: 500 requests per 15 minutes per IP (appropriate for AI agent workloads)
       - RATE_LIMIT_MAX=${RATE_LIMIT_MAX:-500}
       # Database backend: sqlite (default) or postgres
       - STORAGE_BACKEND=${STORAGE_BACKEND:-sqlite}
       - DATABASE_URL=${DATABASE_URL:-}
-      # Optional CORS restriction
-      - CORS_ORIGIN=${CORS_ORIGIN:-*}
+      # Optional CORS allowlist (comma-separated origins; leave blank to block browser cross-origin in production)
+      - CORS_ORIGIN=${CORS_ORIGIN:-}
+      # Set TRUST_PROXY=1 only when deployed behind a trusted reverse proxy
+      - TRUST_PROXY=${TRUST_PROXY:-false}
     volumes:
       - agentguard_data:/app/data
     deploy:

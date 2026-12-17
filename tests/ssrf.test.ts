@@ -50,6 +50,18 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
             assert.equal(getSSRFBlockCategory("192.0.2.1"), "ipv4_private"); // TEST-NET-1
             assert.equal(getSSRFBlockCategory("198.51.100.1"), "ipv4_private"); // TEST-NET-2
             assert.equal(getSSRFBlockCategory("203.0.113.1"), "ipv4_private"); // TEST-NET-3
+            assert.equal(getSSRFBlockCategory("192.0.0.1"), "ipv4_private"); // IETF Protocol Assignments 192.0.0.0/24
+            assert.equal(getSSRFBlockCategory("192.0.0.254"), "ipv4_private");
+        });
+
+        it("blocks IPv6 NAT64 (64:ff9b::/96, 64:ff9b:1::/48) and 6to4 (2002::/16) transition ranges", () => {
+            assert.notEqual(getSSRFBlockCategory("64:ff9b::127.0.0.1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b::8.8.8.8"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1::1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1:dead::1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1::127.0.0.1"), null);
+            assert.notEqual(getSSRFBlockCategory("2002:7f00:1::"), null);
+            assert.notEqual(getSSRFBlockCategory("2002::1"), null);
         });
 
         it("blocks IPv6 loopback, link-local, ULA, and multicast", () => {
@@ -282,6 +294,51 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                 assert.equal(lastReceivedHostHeader, `custom-safe-domain.org:${publicPort}`);
             } finally {
                 dns.resolve4 = origResolve4;
+            }
+        });
+
+        it("rejects non-hex IPv6 words, blocks Teredo / 6to4-relay CIDRs, and strips auth headers on cross-origin redirect", async () => {
+            assert.equal(parseIPv6("2001:zzzz::1"), null);
+            assert.equal(parseIPv6("2001:12g4::1"), null);
+            assert.equal(getSSRFBlockCategory("2001:0000:4136:e378:8000:63bf:3fff:fdd2"), "ipv6_mapped");
+            assert.equal(getSSRFBlockCategory("192.88.99.1"), "ipv4_private");
+
+            let receivedAuthOnSecondOrigin: string | undefined;
+            let receivedCookieOnSecondOrigin: string | undefined;
+            const targetServer = http.createServer((req, res) => {
+                receivedAuthOnSecondOrigin = req.headers.authorization;
+                receivedCookieOnSecondOrigin = req.headers.cookie;
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("final-ok");
+            });
+            await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", () => resolve()));
+            const targetPort = (targetServer.address() as any).port;
+
+            const bounceServer = http.createServer((_req, res) => {
+                res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/dest` });
+                res.end();
+            });
+            await new Promise<void>((resolve) => bounceServer.listen(0, "127.0.0.1", () => resolve()));
+            const bouncePort = (bounceServer.address() as any).port;
+
+            try {
+                const resp = await executeSSRFRequest(`http://127.0.0.1:${bouncePort}/start`, {
+                    allowLoopback: true,
+                    captureBody: true,
+                    headers: {
+                        Authorization: "Bearer super-secret",
+                        Cookie: "session=secret",
+                    },
+                });
+                assert.equal(resp.status, 200);
+                assert.equal(resp.body, "final-ok");
+                assert.equal(receivedAuthOnSecondOrigin, undefined);
+                assert.equal(receivedCookieOnSecondOrigin, undefined);
+            } finally {
+                await Promise.all([
+                    new Promise<void>((resolve) => targetServer.close(() => resolve())),
+                    new Promise<void>((resolve) => bounceServer.close(() => resolve())),
+                ]);
             }
         });
     });

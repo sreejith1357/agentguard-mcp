@@ -12,8 +12,10 @@ import {
     PostgresCircuitBreakerRepository,
     PostgresBaselineRepository,
     PostgresCausalTraceRepository,
+    PostgresControlPlaneRepository,
     type PgQueryExecutor,
 } from "../src/repositories/postgresRepository.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 
 describe("PostgreSQL Repository Implementation", () => {
     function createMockPool() {
@@ -186,6 +188,318 @@ describe("PostgreSQL Repository Implementation", () => {
         const lineage = await traceRepo.getLineageForFailures("pg-sess", ["cp-2"]);
         assert.equal(lineage.length, 2);
         assert.ok(queries.some((q) => q.text.includes("WITH RECURSIVE lineage")));
+    });
+
+    it("executes parameterized SQL across all control-plane operations (tenants, keys, rate limits, call logs, webhooks, audit, maintenance)", async () => {
+        const queries: { text: string; values?: unknown[] }[] = [];
+        const tenants = new Map<string, any>();
+        const apiKeys = new Map<string, any>();
+        const buckets = new Map<string, { window_start: number; count: number }>();
+        const callLogs: any[] = [];
+        const webhooks = new Map<string, any>();
+        const deliveries: any[] = [];
+        const audits: any[] = [];
+
+        const cpExecutor: PgQueryExecutor = {
+            async query(text: string, values: unknown[] = []) {
+                queries.push({ text, values });
+                if (text.trim() === "SELECT 1" || text.includes("CREATE TABLE IF NOT EXISTS")) {
+                    return { rows: [{ ok: 1 }], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO tenants")) {
+                    const row = {
+                        tenant_id: values[0],
+                        name: values[1],
+                        plan: values[2],
+                        monthly_quota: values[3],
+                        status: "active",
+                        created_at: values[4],
+                        email: values[5],
+                        notes: values[6],
+                    };
+                    tenants.set(String(values[0]), row);
+                    return { rows: [row], rowCount: 1 };
+                }
+                if (text.includes("SELECT * FROM tenants WHERE tenant_id = $1")) {
+                    const row = tenants.get(String(values[0]));
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (text.includes("INSERT INTO api_keys")) {
+                    apiKeys.set(String(values[0]), {
+                        id: values[0],
+                        tenant_id: values[1],
+                        key_hash: values[2],
+                        prefix: values[3],
+                        name: values[4],
+                        is_active: true,
+                        expires_at: values[5],
+                        scopes_json: values[6],
+                        created_at: values[7],
+                        last_used_at: null,
+                    });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (text.includes("FROM api_keys k") && text.includes("WHERE k.key_hash = $1")) {
+                    const key = [...apiKeys.values()].find((k) => k.key_hash === values[0] && k.is_active);
+                    const t = key ? tenants.get(key.tenant_id) : undefined;
+                    if (!key || !t || t.status !== "active") return { rows: [], rowCount: 0 };
+                    return {
+                        rows: [{
+                            key_id: key.id,
+                            tenant_id: key.tenant_id,
+                            plan: t.plan,
+                            monthly_quota: t.monthly_quota,
+                            status: t.status,
+                            expires_at: key.expires_at,
+                            scopes_json: key.scopes_json,
+                        }],
+                        rowCount: 1,
+                    };
+                }
+                if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    const [tid, win, units, limit] = values as [string, number, number, number];
+                    const existing = buckets.get(tid);
+                    const cur = !existing || existing.window_start !== win ? 0 : existing.count;
+                    if (cur + units > limit) return { rows: [], rowCount: 0 };
+                    buckets.set(tid, { window_start: win, count: cur + units });
+                    return { rows: [{ count: cur + units }], rowCount: 1 };
+                }
+                if (text.includes("SELECT window_start, count FROM rate_limit_buckets")) {
+                    const row = buckets.get(String(values[0]));
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (text.includes("INSERT INTO call_logs")) {
+                    callLogs.push({
+                        id: callLogs.length + 1,
+                        tenant_id: values[0],
+                        project_id: values[1],
+                        env: values[2],
+                        tool_name: values[3],
+                        success: values[4],
+                        response_time_ms: values[5],
+                        error_code: values[6],
+                        called_at: values[7],
+                        month_key: values[8],
+                    });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (text.includes("SELECT COUNT(*)::int AS cnt FROM call_logs")) {
+                    const cnt = callLogs.filter((c) => c.tenant_id === values[0] && c.month_key === values[1]).length;
+                    return { rows: [{ cnt }], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO webhooks")) {
+                    webhooks.set(String(values[0]), {
+                        id: values[0],
+                        tenant_id: values[1],
+                        url: values[2],
+                        secret: values[3],
+                        events_json: values[4],
+                        is_active: true,
+                        created_at: values[5],
+                    });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO webhook_deliveries")) {
+                    deliveries.push({ id: values[0], webhook_id: values[1], tenant_id: values[2] });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO admin_audit_logs")) {
+                    audits.push({ id: values[0], action: values[1], tenant_id: values[2] });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (text.includes("DELETE FROM call_logs WHERE called_at < $1")) {
+                    return { rows: [], rowCount: callLogs.length };
+                }
+                if (text.includes("DELETE FROM tenants WHERE tenant_id = $1")) {
+                    const existed = tenants.delete(String(values[0]));
+                    return { rows: existed ? [{ tenant_id: values[0] }] : [], rowCount: existed ? 1 : 0 };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+
+        const pool = new PostgresConnectionPool("postgres://mock:5432/db", 10, cpExecutor);
+        const cpRepo = new PostgresControlPlaneRepository(pool);
+        const now = new Date().toISOString();
+
+        const tenant = await cpRepo.upsertTenant({
+            tenant_id: "pg-tenant",
+            name: "Postgres Corp",
+            plan: "pro",
+            monthly_quota: 500000,
+            created_at: now,
+            email: null,
+            notes: null,
+        });
+        assert.equal(tenant.tenant_id, "pg-tenant");
+
+        await cpRepo.insertApiKey({
+            id: "k-pg-1",
+            tenant_id: "pg-tenant",
+            key_hash: "hash_pg_1",
+            prefix: "ag_live_pg...",
+            name: "PG Key",
+            expires_at: null,
+            scopes_json: '["health_check"]',
+            created_at: now,
+        });
+        const verified = await cpRepo.verifyApiKeyByHash("hash_pg_1");
+        assert.equal(verified?.tenant_id, "pg-tenant");
+        assert.equal(verified?.key_id, "k-pg-1");
+
+        const winStart = Math.floor(Date.now() / 60000) * 60000;
+        const rl1 = await cpRepo.consumeRateLimitUnit("pg-tenant", winStart, 2, 3);
+        const rl2 = await cpRepo.consumeRateLimitUnit("pg-tenant", winStart, 2, 3);
+        assert.equal(rl1.allowed, true);
+        assert.equal(rl1.countAfter, 2);
+        assert.equal(rl2.allowed, false);
+        assert.equal(rl2.countAfter, 2);
+
+        await cpRepo.insertCallLog({
+            tenant_id: "pg-tenant",
+            project_id: "default-project",
+            env: "production",
+            tool_name: "health_check",
+            success: true,
+            response_time_ms: 15,
+            error_code: null,
+            called_at: now,
+            month_key: now.slice(0, 7),
+        });
+        assert.equal(await cpRepo.getMonthlyCallCount("pg-tenant", now.slice(0, 7)), 1);
+
+        await cpRepo.insertWebhook({
+            id: "wh-pg-1",
+            tenant_id: "pg-tenant",
+            url: "https://hooks.example.com",
+            secret: "whsec_pg",
+            events_json: '["circuit.tripped"]',
+            created_at: now,
+        });
+        await cpRepo.insertAdminAuditLog({
+            id: "audit-pg-1",
+            action: "CREATE_TENANT",
+            tenant_id: "pg-tenant",
+            details: "ok",
+            ip_address: "127.0.0.1",
+            created_at: now,
+        });
+        const maint = await cpRepo.runMaintenance({
+            sessionCutoff: now,
+            callLogCutoff: now,
+            auditCutoff: now,
+            rateBucketCutoffMs: Date.now(),
+        });
+        assert.equal(maint.deleted_call_logs, 1);
+        assert.equal(await cpRepo.deleteTenantCascade("pg-tenant"), true);
+        assert.ok(queries.some((q) => q.text.includes("INSERT INTO rate_limit_buckets")));
+
+        // Verify factory switching accepts custom PostgresConnectionPool cleanly
+        RepositoryFactory.getInstance().setBackend("postgres", pool);
+        assert.equal(RepositoryFactory.getInstance().getBackend(), "postgres");
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    it("enforces bounded TTL L1 cache, UNION recursive CTE, and SQL LIMIT pushdown in Postgres repositories", async () => {
+        const queries: { text: string; values?: unknown[] }[] = [];
+        const cbStore = new Map<string, any>([
+            ["t1:p1:svc", {
+                tenant_id: "t1",
+                project_id: "p1",
+                name: "svc",
+                state: "CLOSED",
+                failure_count: 0,
+                success_count: 1,
+                half_open_success_count: 0,
+                last_failure_at: null,
+                last_success_at: null,
+                opened_at: null,
+                half_opened_at: null,
+                last_error: null,
+                last_response_time_ms: null,
+                updated_at: new Date().toISOString(),
+            }],
+        ]);
+        const executor: PgQueryExecutor = {
+            async query(text: string, values: unknown[] = []) {
+                queries.push({ text, values });
+                if (text.includes("FROM circuit_breakers")) {
+                    const row = cbStore.get(`${values[0]}:${values[1]}:${values[2]}`);
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (text.includes("SELECT COUNT(*)::int AS count FROM session_checkpoints")) {
+                    return { rows: [{ count: 10 }], rowCount: 1 };
+                }
+                if (text.includes("FROM session_checkpoints") && text.includes("ORDER BY created_at DESC LIMIT")) {
+                    return {
+                        rows: [
+                            {
+                                checkpoint_id: "cp-2",
+                                tenant_id: "t1",
+                                project_id: "p1",
+                                session_id: "s1",
+                                parent_checkpoint_id: null,
+                                checkpoint_type: "tool_call",
+                                tool_name: null,
+                                status: null,
+                                content: "two",
+                                metadata_json: null,
+                                tags_json: null,
+                                payload_json: null,
+                                created_at: "2026-01-01T00:02:00Z",
+                            },
+                            {
+                                checkpoint_id: "cp-1",
+                                tenant_id: "t1",
+                                project_id: "p1",
+                                session_id: "s1",
+                                parent_checkpoint_id: null,
+                                checkpoint_type: "tool_call",
+                                tool_name: null,
+                                status: null,
+                                content: "one",
+                                metadata_json: null,
+                                tags_json: null,
+                                payload_json: null,
+                                created_at: "2026-01-01T00:01:00Z",
+                            },
+                        ],
+                        rowCount: 2,
+                    };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+
+        const pool = new PostgresConnectionPool("postgres://mock:5432/db", 5, executor);
+        const cbRepo = new PostgresCircuitBreakerRepository(pool);
+        const origTtl = process.env.PG_L1_CACHE_TTL_MS;
+        try {
+            process.env.PG_L1_CACHE_TTL_MS = "0";
+            await cbRepo.get("svc", "t1", "p1");
+            await cbRepo.get("svc", "t1", "p1");
+            assert.equal(queries.filter((q) => q.text.includes("FROM circuit_breakers")).length, 2);
+
+            process.env.PG_L1_CACHE_TTL_MS = "5000";
+            await cbRepo.get("svc", "t1", "p1");
+            await cbRepo.get("svc", "t1", "p1");
+            assert.equal(queries.filter((q) => q.text.includes("FROM circuit_breakers")).length, 3);
+        } finally {
+            if (origTtl === undefined) delete process.env.PG_L1_CACHE_TTL_MS;
+            else process.env.PG_L1_CACHE_TTL_MS = origTtl;
+        }
+
+        const traceRepo = new PostgresCausalTraceRepository(pool);
+        const hist = await traceRepo.queryHistory({ session_id: "s1", limit: 2, tenant_id: "t1", project_id: "p1" });
+        assert.equal(hist.totalFound, 10);
+        assert.equal(hist.entries[0].id, "cp-1");
+        assert.equal(hist.entries[1].id, "cp-2");
+        assert.ok(queries.some((q) => q.text.includes("ORDER BY created_at DESC LIMIT")));
+
+        await traceRepo.getLineageForFailures("s1", ["cp-2"], "t1", "p1");
+        const cteQuery = queries.find((q) => q.text.includes("WITH RECURSIVE lineage"));
+        assert.ok(cteQuery);
+        assert.ok(!cteQuery.text.includes("UNION ALL"));
     });
 });
 

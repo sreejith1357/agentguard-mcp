@@ -11,7 +11,7 @@ class AgentGuardError(Exception):
 
 class AgentGuardClient:
     """
-    Synchronous Python Client SDK for AgentGuard MCP v3.1.2.
+    Synchronous Python Client SDK for AgentGuard MCP v3.2.0.
     Provides methods for all 12 AgentGuard MCP tools with automatic transient retries.
     """
 
@@ -46,7 +46,12 @@ class AgentGuardClient:
     def __exit__(self, *args: Any) -> None:
         self.close()
 
-    def _call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def _call_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        retry_on_error: bool = True,
+    ) -> Dict[str, Any]:
         url = f"{self.endpoint}/mcp"
         payload = {
             "jsonrpc": "2.0",
@@ -58,8 +63,9 @@ class AgentGuardClient:
             },
         }
 
+        max_attempts = (self.max_retries + 1) if retry_on_error else 1
         last_exc: Optional[Exception] = None
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(max_attempts):
             try:
                 response = self._client.post(url, json=payload)
                 if response.status_code == 429:
@@ -69,7 +75,7 @@ class AgentGuardClient:
                     err_data = response.json()
                     raise AgentGuardError(f"Auth error ({response.status_code}): {err_data.get('message')}")
 
-                if response.status_code >= 500 and attempt < self.max_retries:
+                if response.status_code >= 500 and attempt < max_attempts - 1:
                     time.sleep(0.25 * (2 ** attempt))
                     continue
 
@@ -100,7 +106,7 @@ class AgentGuardClient:
                 return result
             except (httpx.TransportError, httpx.TimeoutException) as e:
                 last_exc = e
-                if attempt < self.max_retries:
+                if attempt < max_attempts - 1:
                     time.sleep(0.25 * (2 ** attempt))
                     continue
                 raise AgentGuardError(f"HTTP request failed after {attempt + 1} attempts: {e}") from e
@@ -133,7 +139,7 @@ class AgentGuardClient:
 
     def validate_tool_response(
         self,
-        data: Union[str, Dict[str, Any], List[Any]],
+        data: Optional[Union[str, Dict[str, Any], List[Any]]] = None,
         schema: Optional[Dict[str, str]] = None,
         required_fields: Optional[List[str]] = None,
         max_age_seconds: Optional[float] = None,
@@ -143,7 +149,9 @@ class AgentGuardClient:
         raw_response: Optional[Union[str, Dict[str, Any], List[Any]]] = None,
     ) -> Dict[str, Any]:
         """Validate tool response against schema, freshness, custom rules, and prompt injection."""
-        payload_data = raw_response if raw_response is not None and data is None else data
+        payload_data = raw_response if data is None else data
+        if payload_data is None:
+            raise ValueError("Either 'data' or 'raw_response' must be provided.")
         args: Dict[str, Any] = {
             "data": payload_data,
             "check_prompt_injection": check_prompt_injection,
@@ -181,7 +189,7 @@ class AgentGuardClient:
             args["error_message"] = error_message
         if response_time_ms is not None:
             args["response_time_ms"] = response_time_ms
-        return self._call_tool("report_tool_result", args)
+        return self._call_tool("report_tool_result", args, retry_on_error=False)
 
     def reset_circuit(self, tool_name: str, reason: Optional[str] = None, reset_counters: bool = False) -> Dict[str, Any]:
         """Manually reset a circuit breaker back to CLOSED state."""
@@ -277,7 +285,7 @@ class AgentGuardClient:
             args["tool_input"] = tool_input
         if step_index is not None:
             args["step_index"] = step_index
-        return self._call_tool("log_checkpoint", args)
+        return self._call_tool("log_checkpoint", args, retry_on_error=False)
 
     def get_session_history(
         self,

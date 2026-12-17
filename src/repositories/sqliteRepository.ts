@@ -12,11 +12,28 @@ import type {
     ICircuitBreakerRepository,
     IBaselineRepository,
     ICausalTraceRepository,
+    IControlPlaneRepository,
+    ControlPlaneTenantRecord,
+    ControlPlaneApiKeyRow,
+    ControlPlaneVerifiedKey,
+    ControlPlaneCallLogInput,
+    ControlPlaneUsageStats,
+    ControlPlaneWebhookRow,
+    ControlPlaneWebhookDelivery,
+    ControlPlaneAuditLog,
+    ControlPlaneMaintenanceResult,
     QueryHistoryOptions,
     QueryHistoryResult,
+    AtomicCircuitRecordParams,
+    AtomicCircuitRecordResult,
+    AtomicCircuitTransitionResult,
+    AtomicBaselineUpdateParams,
+    AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { getTenantContext } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { computeNextCircuitRow } from "../utils/circuitStore.js";
+import { computeNextBaselineRow } from "../utils/metricStore.js";
 
 const MAX_CACHE_SIZE = 10_000;
 
@@ -41,6 +58,35 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         return `${tid}:${pid}:${name}`;
     }
 
+    private setCached(key: string, row: CircuitRow | null): void {
+        if (this.cache.size >= MAX_CACHE_SIZE && !this.cache.has(key)) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) this.cache.delete(oldest);
+        }
+        this.cache.set(key, row);
+    }
+
+    private stmtUpsert = db.prepare<CircuitRow>(`
+        INSERT INTO circuit_breakers
+            (tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
+             last_failure_at, last_success_at, opened_at, half_opened_at, last_error, last_response_time_ms, updated_at)
+        VALUES
+            (@tenant_id, @project_id, @name, @state, @failure_count, @success_count, @half_open_success_count,
+             @last_failure_at, @last_success_at, @opened_at, @half_opened_at, @last_error, @last_response_time_ms, @updated_at)
+        ON CONFLICT(tenant_id, project_id, name) DO UPDATE SET
+            state                   = excluded.state,
+            failure_count           = excluded.failure_count,
+            success_count           = excluded.success_count,
+            half_open_success_count = excluded.half_open_success_count,
+            last_failure_at         = excluded.last_failure_at,
+            last_success_at         = excluded.last_success_at,
+            opened_at               = excluded.opened_at,
+            half_opened_at          = excluded.half_opened_at,
+            last_error              = excluded.last_error,
+            last_response_time_ms   = excluded.last_response_time_ms,
+            updated_at              = excluded.updated_at
+    `);
+
     clearCache(): void {
         this.cache.clear();
     }
@@ -56,13 +102,7 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         }
 
         const row = this.stmtGet.get(tid, pid, name);
-
-        if (this.cache.size >= MAX_CACHE_SIZE) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest) this.cache.delete(oldest);
-        }
-
-        this.cache.set(key, row ?? null);
+        this.setCached(key, row ?? null);
         return row;
     }
 
@@ -73,56 +113,137 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
 
-        const existing = this.get(name, tid, pid);
+        const tx = db.transaction(() => {
+            const existing = this.stmtGet.get(tid, pid, name);
+            const merged: CircuitRow = Object.assign(
+                {
+                    tenant_id: tid,
+                    project_id: pid,
+                    name,
+                    state: "CLOSED" as const,
+                    failure_count: 0,
+                    success_count: 0,
+                    half_open_success_count: 0,
+                    last_failure_at: null,
+                    last_success_at: null,
+                    opened_at: null,
+                    half_opened_at: null,
+                    last_error: null,
+                    last_response_time_ms: null,
+                    updated_at: now,
+                },
+                existing ?? {},
+                data,
+                { updated_at: now, tenant_id: tid, project_id: pid }
+            );
 
-        const merged: CircuitRow = Object.assign(
-            {
+            this.stmtUpsert.run(merged);
+            this.setCached(key, merged);
+        });
+        tx();
+    }
+
+    recordResultAtomic(params: AtomicCircuitRecordParams): AtomicCircuitRecordResult {
+        const ctx = getTenantContext();
+        const tid = params.tenantId ?? ctx.tenant_id;
+        const pid = params.projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, params.name);
+
+        const tx = db.transaction(() => {
+            const existing = this.stmtGet.get(tid, pid, params.name);
+            const result = computeNextCircuitRow(existing, {
                 tenant_id: tid,
                 project_id: pid,
-                name,
-                state: "CLOSED" as const,
-                failure_count: 0,
-                success_count: 0,
+                name: params.name,
+                success: params.success,
+                error_message: params.error_message,
+                response_time_ms: params.response_time_ms,
+                failureThreshold: params.failureThreshold,
+                successThreshold: params.successThreshold,
+            });
+            this.stmtUpsert.run(result.row);
+            this.setCached(key, result.row);
+            return result;
+        });
+
+        return tx();
+    }
+
+    tryTransitionOpenToHalfOpen(
+        name: string,
+        cooldownSeconds: number,
+        tenantId?: string,
+        projectId?: string
+    ): AtomicCircuitTransitionResult {
+        const ctx = getTenantContext();
+        const tid = tenantId ?? ctx.tenant_id;
+        const pid = projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, name);
+
+        const tx = db.transaction(() => {
+            const existing = this.stmtGet.get(tid, pid, name);
+            if (!existing || existing.state !== "OPEN" || !existing.opened_at) {
+                this.setCached(key, existing ?? null);
+                return { transitioned: false, row: existing };
+            }
+            const elapsedSeconds = (Date.now() - new Date(existing.opened_at).getTime()) / 1000;
+            if (elapsedSeconds < cooldownSeconds) {
+                this.setCached(key, existing);
+                return { transitioned: false, row: existing };
+            }
+            const now = new Date().toISOString();
+            const updated: CircuitRow = {
+                ...existing,
+                state: "HALF_OPEN",
+                half_opened_at: now,
                 half_open_success_count: 0,
-                last_failure_at: null,
-                last_success_at: null,
-                opened_at: null,
-                half_opened_at: null,
-                last_error: null,
-                last_response_time_ms: null,
                 updated_at: now,
-            },
-            existing ?? {},
-            data,
-            { updated_at: now, tenant_id: tid, project_id: pid }
-        );
+            };
+            this.stmtUpsert.run(updated);
+            this.setCached(key, updated);
+            return { transitioned: true, row: updated };
+        });
 
-        if (this.cache.size >= MAX_CACHE_SIZE && !this.cache.has(key)) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest) this.cache.delete(oldest);
-        }
-        this.cache.set(key, merged);
+        return tx();
+    }
 
-        db.prepare(`
-            INSERT INTO circuit_breakers
-                (tenant_id, project_id, name, state, failure_count, success_count, half_open_success_count,
-                 last_failure_at, last_success_at, opened_at, half_opened_at, last_error, last_response_time_ms, updated_at)
-            VALUES
-                (@tenant_id, @project_id, @name, @state, @failure_count, @success_count, @half_open_success_count,
-                 @last_failure_at, @last_success_at, @opened_at, @half_opened_at, @last_error, @last_response_time_ms, @updated_at)
-            ON CONFLICT(tenant_id, project_id, name) DO UPDATE SET
-                state                   = excluded.state,
-                failure_count           = excluded.failure_count,
-                success_count           = excluded.success_count,
-                half_open_success_count = excluded.half_open_success_count,
-                last_failure_at         = excluded.last_failure_at,
-                last_success_at         = excluded.last_success_at,
-                opened_at               = excluded.opened_at,
-                half_opened_at          = excluded.half_opened_at,
-                last_error              = excluded.last_error,
-                last_response_time_ms   = excluded.last_response_time_ms,
-                updated_at              = excluded.updated_at
-        `).run(merged);
+    tryRecoverStaleHalfOpen(
+        name: string,
+        halfOpenTimeoutSeconds: number,
+        tenantId?: string,
+        projectId?: string
+    ): AtomicCircuitTransitionResult {
+        const ctx = getTenantContext();
+        const tid = tenantId ?? ctx.tenant_id;
+        const pid = projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, name);
+
+        const tx = db.transaction(() => {
+            const existing = this.stmtGet.get(tid, pid, name);
+            if (!existing || existing.state !== "HALF_OPEN" || !existing.half_opened_at) {
+                this.setCached(key, existing ?? null);
+                return { transitioned: false, row: existing };
+            }
+            const elapsedSeconds = (Date.now() - new Date(existing.half_opened_at).getTime()) / 1000;
+            if (elapsedSeconds < halfOpenTimeoutSeconds) {
+                this.setCached(key, existing);
+                return { transitioned: false, row: existing };
+            }
+            const now = new Date().toISOString();
+            const updated: CircuitRow = {
+                ...existing,
+                state: "OPEN",
+                opened_at: now,
+                half_opened_at: null,
+                half_open_success_count: 0,
+                updated_at: now,
+            };
+            this.stmtUpsert.run(updated);
+            this.setCached(key, updated);
+            return { transitioned: true, row: updated };
+        });
+
+        return tx();
     }
 
     getAll(tenantId?: string, projectId?: string): CircuitRow[] {
@@ -130,6 +251,30 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
         const tid = tenantId ?? ctx.tenant_id;
         const pid = projectId ?? ctx.project_id;
         return this.stmtGetAll.all(tid, pid);
+    }
+
+    getAllAcrossTenants(tenantId?: string, projectId?: string): CircuitRow[] {
+        if (tenantId && tenantId !== "all") {
+            if (projectId) {
+                return this.stmtGetAll.all(tenantId, projectId);
+            }
+            return db
+                .prepare("SELECT * FROM circuit_breakers WHERE tenant_id = ? ORDER BY project_id ASC, name ASC")
+                .all(tenantId) as CircuitRow[];
+        }
+        return db
+            .prepare("SELECT * FROM circuit_breakers ORDER BY tenant_id ASC, project_id ASC, name ASC")
+            .all() as CircuitRow[];
+    }
+
+    getStateCounts(): { state: string; cnt: number }[] {
+        try {
+            return db
+                .prepare("SELECT state, COUNT(*) as cnt FROM circuit_breakers GROUP BY state")
+                .all() as { state: string; cnt: number }[];
+        } catch {
+            return [];
+        }
     }
 
     delete(name: string, tenantId?: string, projectId?: string): void {
@@ -219,6 +364,32 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         return row;
     }
 
+    private stmtUpsertBaseline = db.prepare<BaselineRow>(`
+        INSERT INTO metric_baselines
+            (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
+             status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
+        VALUES
+            (@tenant_id, @project_id, @metric_name, @ema_mean, @ema_variance, @observation_count,
+             @status, @winsorized_count, @first_observed_at, @last_observed_at, @window_size, @updated_at)
+        ON CONFLICT(tenant_id, project_id, metric_name) DO UPDATE SET
+            ema_mean          = excluded.ema_mean,
+            ema_variance      = excluded.ema_variance,
+            observation_count = excluded.observation_count,
+            status            = excluded.status,
+            winsorized_count  = excluded.winsorized_count,
+            last_observed_at  = excluded.last_observed_at,
+            window_size       = excluded.window_size,
+            updated_at        = excluded.updated_at
+    `);
+
+    private setCachedBaseline(key: string, row: BaselineRow | null): void {
+        if (this.cache.size >= MAX_CACHE_SIZE && !this.cache.has(key)) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) this.cache.delete(oldest);
+        }
+        this.cache.set(key, row);
+    }
+
     upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): void {
         const ctx = getTenantContext();
         const tid = tenantId ?? ctx.tenant_id;
@@ -226,51 +397,63 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         const key = this.getCacheKey(tid, pid, metricName);
         const now = new Date().toISOString();
 
-        const existing = this.get(metricName, tid, pid);
+        const tx = db.transaction(() => {
+            const existing = this.stmtGetBaseline.get(tid, pid, metricName);
 
-        const merged: BaselineRow = Object.assign(
-            {
+            const merged: BaselineRow = Object.assign(
+                {
+                    tenant_id: tid,
+                    project_id: pid,
+                    metric_name: metricName,
+                    ema_mean: 0,
+                    ema_variance: 0,
+                    observation_count: 0,
+                    status: "learning" as const,
+                    winsorized_count: 0,
+                    first_observed_at: now,
+                    last_observed_at: now,
+                    window_size: 20,
+                    updated_at: now,
+                },
+                existing ?? {},
+                data,
+                { updated_at: now, tenant_id: tid, project_id: pid }
+            );
+
+            this.stmtUpsertBaseline.run(merged);
+            this.setCachedBaseline(key, merged);
+        });
+        tx();
+    }
+
+    recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): AtomicBaselineUpdateResult {
+        const ctx = getTenantContext();
+        const tid = params.tenantId ?? ctx.tenant_id;
+        const pid = params.projectId ?? ctx.project_id;
+        const key = this.getCacheKey(tid, pid, params.metricName);
+
+        const tx = db.transaction(() => {
+            const now = new Date().toISOString();
+            this.stmtInsertObs.run({
                 tenant_id: tid,
                 project_id: pid,
-                metric_name: metricName,
-                ema_mean: 0,
-                ema_variance: 0,
-                observation_count: 0,
-                status: "learning" as const,
-                winsorized_count: 0,
-                first_observed_at: now,
-                last_observed_at: now,
-                window_size: 20,
-                updated_at: now,
-            },
-            existing ?? {},
-            data,
-            { updated_at: now, tenant_id: tid, project_id: pid }
-        );
+                metric_name: params.metricName,
+                value: params.value,
+                recorded_at: now,
+            });
+            const existing = this.stmtGetBaseline.get(tid, pid, params.metricName);
+            const result = computeNextBaselineRow(existing, {
+                ...params,
+                tenant_id: tid,
+                project_id: pid,
+                now,
+            });
+            this.stmtUpsertBaseline.run(result.row);
+            this.setCachedBaseline(key, result.row);
+            return result;
+        });
 
-        if (this.cache.size >= MAX_CACHE_SIZE && !this.cache.has(key)) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest) this.cache.delete(oldest);
-        }
-        this.cache.set(key, merged);
-
-        db.prepare(`
-            INSERT INTO metric_baselines
-                (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
-                 status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
-            VALUES
-                (@tenant_id, @project_id, @metric_name, @ema_mean, @ema_variance, @observation_count,
-                 @status, @winsorized_count, @first_observed_at, @last_observed_at, @window_size, @updated_at)
-            ON CONFLICT(tenant_id, project_id, metric_name) DO UPDATE SET
-                ema_mean          = excluded.ema_mean,
-                ema_variance      = excluded.ema_variance,
-                observation_count = excluded.observation_count,
-                status            = excluded.status,
-                winsorized_count  = excluded.winsorized_count,
-                last_observed_at  = excluded.last_observed_at,
-                window_size       = excluded.window_size,
-                updated_at        = excluded.updated_at
-        `).run(merged);
+        return tx();
     }
 
     reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): void {
@@ -461,36 +644,49 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
             tag_match = "all",
         } = options;
 
-        let sql = `SELECT * FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ?`;
+        let whereClause = `WHERE tenant_id = ? AND project_id = ? AND session_id = ?`;
         const params: any[] = [tid, pid, session_id];
 
-        if (checkpoint_type) { sql += ` AND checkpoint_type = ?`; params.push(checkpoint_type); }
-        if (since_timestamp) { sql += ` AND created_at >= ?`; params.push(since_timestamp); }
-        if (until_timestamp) { sql += ` AND created_at <= ?`; params.push(until_timestamp); }
+        if (checkpoint_type) { whereClause += ` AND checkpoint_type = ?`; params.push(checkpoint_type); }
+        if (since_timestamp) { whereClause += ` AND created_at >= ?`; params.push(since_timestamp); }
+        if (until_timestamp) { whereClause += ` AND created_at <= ?`; params.push(until_timestamp); }
 
-        sql += ` ORDER BY created_at ASC`;
+        // Push LIMIT/OFFSET down to SQL whenever tag filtering is not requested.
+        if (!tags || tags.length === 0) {
+            const countRow = db.prepare(`SELECT COUNT(*) AS count FROM session_checkpoints ${whereClause}`).get(...params) as { count: number };
+            const totalFound = countRow?.count ?? 0;
 
-        const rows = db.prepare(sql).all(...params) as CheckpointRow[];
+            let rows: CheckpointRow[];
+            if (offset > 0) {
+                rows = db.prepare(
+                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?`
+                ).all(...params, limit, offset) as CheckpointRow[];
+            } else {
+                rows = db.prepare(
+                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`
+                ).all(...params, limit) as CheckpointRow[];
+                rows.reverse();
+            }
+
+            const paginated = rows.map(mapRowToEntry);
+            return {
+                entries: paginated,
+                totalFound,
+                hasMore: offset > 0 ? offset + paginated.length < totalFound : totalFound > limit,
+            };
+        }
+
+        const rows = db.prepare(`SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC`).all(...params) as CheckpointRow[];
         let entries = rows.map(mapRowToEntry);
 
-        if (tags && tags.length > 0) {
-            if (tag_match === "any") {
-                entries = entries.filter((e) => e.tags && tags.some((t) => e.tags!.includes(t)));
-            } else {
-                entries = entries.filter((e) => e.tags && tags.every((t) => e.tags!.includes(t)));
-            }
+        if (tag_match === "any") {
+            entries = entries.filter((e) => e.tags && tags.some((t) => e.tags!.includes(t)));
+        } else {
+            entries = entries.filter((e) => e.tags && tags.every((t) => e.tags!.includes(t)));
         }
 
         const totalFound = entries.length;
-        // Apply offset from most recent end or chronological pagination:
-        // If offset is 0, keep backward-compatible slice(-limit) for latest entries;
-        // if offset > 0, slice chronologically with offset & limit.
-        let paginated: CheckpointEntry[];
-        if (offset > 0) {
-            paginated = entries.slice(offset, offset + limit);
-        } else {
-            paginated = entries.slice(-limit);
-        }
+        const paginated = offset > 0 ? entries.slice(offset, offset + limit) : entries.slice(-limit);
 
         return {
             entries: paginated,
@@ -512,7 +708,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
                 FROM session_checkpoints
                 WHERE checkpoint_id IN (${placeholders}) AND tenant_id = ? AND project_id = ? AND session_id = ?
 
-                UNION ALL
+                UNION
 
                 SELECT c.checkpoint_id, c.parent_checkpoint_id, l.depth + 1
                 FROM session_checkpoints c
@@ -544,6 +740,550 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         return {
             total_sessions: row?.total_sessions || 0,
             total_checkpoints: row?.total_checkpoints || 0,
+        };
+    }
+}
+
+// ===========================================================================
+// 4. SqliteControlPlaneRepository
+// ===========================================================================
+
+function computePercentile(sorted: number[], p: number): number {
+    if (sorted.length === 0) return 0;
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+    return Number(sorted[idx].toFixed(2));
+}
+
+export class SqliteControlPlaneRepository implements IControlPlaneRepository {
+    private stmtInsertCall = db.prepare(`
+        INSERT INTO call_logs (
+            tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    verifyApiKeyByHash(keyHash: string): ControlPlaneVerifiedKey | null {
+        const row = db.prepare(`
+            SELECT k.id as key_id, k.tenant_id, t.plan, t.monthly_quota, t.status, k.expires_at, k.scopes_json
+            FROM api_keys k
+            JOIN tenants t ON k.tenant_id = t.tenant_id
+            WHERE k.key_hash = ? AND k.is_active = 1 AND t.status = 'active'
+        `).get(keyHash) as ControlPlaneVerifiedKey | undefined;
+        return row ?? null;
+    }
+
+    touchApiKeyLastUsed(keyId: string, usedAt: string): void {
+        try {
+            db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(usedAt, keyId);
+        } catch { /* non-fatal */ }
+    }
+
+    insertApiKey(record: {
+        id: string;
+        tenant_id: string;
+        key_hash: string;
+        prefix: string;
+        name: string;
+        expires_at: string | null;
+        scopes_json: string | null;
+        created_at: string;
+    }): void {
+        db.prepare(`
+            INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+        `).run(
+            record.id,
+            record.tenant_id,
+            record.key_hash,
+            record.prefix,
+            record.name,
+            record.expires_at,
+            record.scopes_json,
+            record.created_at
+        );
+    }
+
+    listApiKeys(tenant_id?: string): ControlPlaneApiKeyRow[] {
+        const rows = (
+            tenant_id && tenant_id !== "all"
+                ? db.prepare(`SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`).all(tenant_id)
+                : db.prepare(`SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`).all()
+        ) as any[];
+        return rows.map((r) => ({
+            id: r.id,
+            tenant_id: r.tenant_id,
+            key_hash: r.key_hash,
+            prefix: r.prefix,
+            name: r.name,
+            is_active: Boolean(r.is_active),
+            expires_at: r.expires_at || null,
+            scopes_json: r.scopes_json || null,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at || null,
+        }));
+    }
+
+    revokeApiKey(keyId: string): { revoked: boolean; key_hash?: string } {
+        const existing = db.prepare("SELECT key_hash FROM api_keys WHERE id = ?").get(keyId) as { key_hash: string } | undefined;
+        const result = db.prepare("UPDATE api_keys SET is_active = 0 WHERE id = ? AND is_active = 1").run(keyId);
+        return { revoked: result.changes > 0, key_hash: existing?.key_hash };
+    }
+
+    upsertTenant(record: {
+        tenant_id: string;
+        name: string;
+        plan: "free" | "starter" | "pro" | "team";
+        monthly_quota: number;
+        created_at: string;
+        email: string | null;
+        notes: string | null;
+    }): ControlPlaneTenantRecord {
+        db.prepare(`
+            INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at, email, notes)
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+            ON CONFLICT(tenant_id) DO UPDATE SET
+                name = excluded.name,
+                plan = excluded.plan,
+                monthly_quota = excluded.monthly_quota,
+                email = COALESCE(excluded.email, tenants.email),
+                notes = COALESCE(excluded.notes, tenants.notes)
+        `).run(record.tenant_id, record.name, record.plan, record.monthly_quota, record.created_at, record.email, record.notes);
+        return this.getTenant(record.tenant_id)!;
+    }
+
+    updateTenant(
+        tenant_id: string,
+        fields: {
+            status: "active" | "suspended";
+            plan: "free" | "starter" | "pro" | "team";
+            monthly_quota: number;
+            notes: string | null;
+            email: string | null;
+        }
+    ): ControlPlaneTenantRecord | null {
+        const res = db.prepare(`
+            UPDATE tenants
+            SET status = ?, plan = ?, monthly_quota = ?, notes = ?, email = ?
+            WHERE tenant_id = ?
+        `).run(fields.status, fields.plan, fields.monthly_quota, fields.notes, fields.email, tenant_id);
+        if (res.changes === 0) return null;
+        return this.getTenant(tenant_id);
+    }
+
+    deleteTenantCascade(tenant_id: string): boolean {
+        const deleteTx = db.transaction(() => {
+            db.prepare("DELETE FROM call_logs WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM session_checkpoints WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM circuit_breakers WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM webhooks WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM api_keys WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ?").run(tenant_id);
+            return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);
+        });
+        const result = deleteTx();
+        return result.changes > 0;
+    }
+
+    getTenant(tenant_id: string): ControlPlaneTenantRecord | null {
+        try {
+            const row = db.prepare("SELECT * FROM tenants WHERE tenant_id = ?").get(tenant_id) as any;
+            if (!row) return null;
+            return {
+                tenant_id: row.tenant_id,
+                name: row.name,
+                plan: row.plan,
+                monthly_quota: row.monthly_quota,
+                status: row.status,
+                created_at: row.created_at,
+                notes: row.notes || null,
+                email: row.email || null,
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    listTenants(): ControlPlaneTenantRecord[] {
+        try {
+            const rows = db.prepare("SELECT * FROM tenants ORDER BY created_at DESC").all() as any[];
+            return rows.map((row) => ({
+                tenant_id: row.tenant_id,
+                name: row.name,
+                plan: row.plan,
+                monthly_quota: row.monthly_quota,
+                status: row.status,
+                created_at: row.created_at,
+                notes: row.notes || null,
+                email: row.email || null,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    consumeRateLimitUnit(
+        tenant_id: string,
+        windowStart: number,
+        units: number,
+        perMinuteLimit: number
+    ): { allowed: boolean; countAfter: number } {
+        let allowed = true;
+        let countAfter = units;
+        try {
+            const tx = db.transaction(() => {
+                const existing = db
+                    .prepare("SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = ?")
+                    .get(tenant_id) as { window_start: number; count: number } | undefined;
+
+                const currentCount = !existing || existing.window_start !== windowStart ? 0 : existing.count;
+                const projected = currentCount + units;
+
+                if (projected > perMinuteLimit) {
+                    allowed = false;
+                    countAfter = currentCount;
+                    return;
+                }
+
+                db.prepare(`
+                    INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
+                `).run(tenant_id, windowStart, projected, projected);
+                countAfter = projected;
+            });
+            tx();
+        } catch {
+            allowed = true;
+        }
+        return { allowed, countAfter };
+    }
+
+    clearRateLimitBuckets(): void {
+        try {
+            db.prepare("DELETE FROM rate_limit_buckets").run();
+        } catch { /* ignore */ }
+    }
+
+    insertCallLog(entry: ControlPlaneCallLogInput): void {
+        this.stmtInsertCall.run(
+            entry.tenant_id,
+            entry.project_id,
+            entry.env,
+            entry.tool_name,
+            entry.success ? 1 : 0,
+            entry.response_time_ms,
+            entry.error_code,
+            entry.called_at,
+            entry.month_key
+        );
+    }
+
+    getMonthlyCallCount(tenant_id: string, month_key: string): number {
+        try {
+            const row = db
+                .prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?")
+                .get(tenant_id, month_key) as { cnt: number } | undefined;
+            return row ? row.cnt : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    getUsageStats(tenant_id: string, month_key: string): ControlPlaneUsageStats {
+        const isAll = tenant_id === "all";
+        const whereClause = isAll ? "WHERE month_key = ?" : "WHERE tenant_id = ? AND month_key = ?";
+        const params = isAll ? [month_key] : [tenant_id, month_key];
+
+        try {
+            const summaryRow = db.prepare(`
+                SELECT
+                    COUNT(*) as total_calls,
+                    SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful_calls,
+                    SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as failed_calls,
+                    AVG(response_time_ms) as avg_response_time_ms,
+                    MIN(called_at) as first_call_at,
+                    MAX(called_at) as last_call_at
+                FROM call_logs
+                ${whereClause}
+            `).get(...params) as {
+                total_calls: number;
+                successful_calls: number | null;
+                failed_calls: number | null;
+                avg_response_time_ms: number | null;
+                first_call_at: string | null;
+                last_call_at: string | null;
+            } | undefined;
+
+            const calls_by_tool = db.prepare(`
+                SELECT tool_name, COUNT(*) as count
+                FROM call_logs
+                ${whereClause}
+                GROUP BY tool_name
+                ORDER BY count DESC
+            `).all(...params) as { tool_name: string; count: number }[];
+
+            const error_codes = db.prepare(`
+                SELECT error_code as code, COUNT(*) as count
+                FROM call_logs
+                ${whereClause} AND error_code IS NOT NULL AND error_code != ''
+                GROUP BY error_code
+                ORDER BY count DESC
+            `).all(...params) as { code: string; count: number }[];
+
+            const daily_breakdown = db.prepare(`
+                SELECT substr(called_at, 1, 10) as date, COUNT(*) as count
+                FROM call_logs
+                ${whereClause}
+                GROUP BY substr(called_at, 1, 10)
+                ORDER BY date ASC
+            `).all(...params) as { date: string; count: number }[];
+
+            // Bound latency sample scan to most recent 50,000 samples for memory safety
+            const latencyRows = db.prepare(`
+                SELECT response_time_ms FROM (
+                    SELECT response_time_ms
+                    FROM call_logs
+                    ${whereClause} AND response_time_ms IS NOT NULL
+                    ORDER BY id DESC
+                    LIMIT 50000
+                )
+                ORDER BY response_time_ms ASC
+            `).all(...params) as { response_time_ms: number }[];
+            const latencies = latencyRows.map((r) => r.response_time_ms);
+
+            return {
+                tenant_id,
+                month: month_key,
+                total_calls: summaryRow?.total_calls || 0,
+                successful_calls: summaryRow?.successful_calls || 0,
+                failed_calls: summaryRow?.failed_calls || 0,
+                calls_by_tool,
+                avg_response_time_ms: summaryRow?.avg_response_time_ms
+                    ? Number(summaryRow.avg_response_time_ms.toFixed(2))
+                    : 0,
+                p50_response_time_ms: computePercentile(latencies, 50),
+                p95_response_time_ms: computePercentile(latencies, 95),
+                p99_response_time_ms: computePercentile(latencies, 99),
+                error_codes,
+                daily_breakdown,
+                first_call_at: summaryRow?.first_call_at || null,
+                last_call_at: summaryRow?.last_call_at || null,
+            };
+        } catch {
+            return {
+                tenant_id,
+                month: month_key,
+                total_calls: 0,
+                successful_calls: 0,
+                failed_calls: 0,
+                calls_by_tool: [],
+                avg_response_time_ms: 0,
+                p50_response_time_ms: 0,
+                p95_response_time_ms: 0,
+                p99_response_time_ms: 0,
+                error_codes: [],
+                daily_breakdown: [],
+                first_call_at: null,
+                last_call_at: null,
+            };
+        }
+    }
+
+    getAllTenantsStats(month_key: string): { tenant_id: string; total_calls: number }[] {
+        try {
+            return db.prepare(`
+                SELECT tenant_id, COUNT(*) as total_calls
+                FROM call_logs
+                WHERE month_key = ?
+                GROUP BY tenant_id
+                ORDER BY total_calls DESC
+            `).all(month_key) as { tenant_id: string; total_calls: number }[];
+        } catch {
+            return [];
+        }
+    }
+
+    getMonthlyUsageSummary(month_key: string): { total_calls_this_month: number; active_tenants_this_month: number } {
+        try {
+            const row = db.prepare(`
+                SELECT
+                    COUNT(*) as total_calls_this_month,
+                    COUNT(DISTINCT tenant_id) as active_tenants_this_month
+                FROM call_logs
+                WHERE month_key = ?
+            `).get(month_key) as { total_calls_this_month: number; active_tenants_this_month: number } | undefined;
+            return {
+                total_calls_this_month: row?.total_calls_this_month || 0,
+                active_tenants_this_month: row?.active_tenants_this_month || 0,
+            };
+        } catch {
+            return { total_calls_this_month: 0, active_tenants_this_month: 0 };
+        }
+    }
+
+    insertWebhook(record: {
+        id: string;
+        tenant_id: string;
+        url: string;
+        secret: string;
+        events_json: string;
+        created_at: string;
+    }): void {
+        db.prepare(`
+            INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+        `).run(record.id, record.tenant_id, record.url, record.secret, record.events_json, record.created_at);
+    }
+
+    listWebhooks(tenant_id?: string): ControlPlaneWebhookRow[] {
+        try {
+            const rows = (
+                tenant_id && tenant_id !== "all"
+                    ? db.prepare("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC").all(tenant_id)
+                    : db.prepare("SELECT * FROM webhooks ORDER BY created_at DESC").all()
+            ) as any[];
+            return rows.map((r) => ({
+                id: r.id,
+                tenant_id: r.tenant_id,
+                url: r.url,
+                secret: r.secret,
+                events_json: r.events_json,
+                is_active: Boolean(r.is_active),
+                created_at: r.created_at,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    deleteWebhook(hookId: string): boolean {
+        try {
+            const res = db.prepare("DELETE FROM webhooks WHERE id = ?").run(hookId);
+            return res.changes > 0;
+        } catch {
+            return false;
+        }
+    }
+
+    insertWebhookDelivery(record: ControlPlaneWebhookDelivery): void {
+        try {
+            db.prepare(`
+                INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, status_code, success, attempt, error_message, delivered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+                record.id,
+                record.webhook_id,
+                record.tenant_id,
+                record.event,
+                record.status_code,
+                record.success ? 1 : 0,
+                record.attempt,
+                record.error_message,
+                record.delivered_at
+            );
+        } catch { /* non-fatal */ }
+    }
+
+    listWebhookDeliveries(tenant_id?: string, limit: number = 50): ControlPlaneWebhookDelivery[] {
+        try {
+            const rows = (
+                tenant_id && tenant_id !== "all"
+                    ? db.prepare("SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?").all(tenant_id, limit)
+                    : db.prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?").all(limit)
+            ) as any[];
+            return rows.map((r) => ({
+                id: r.id,
+                webhook_id: r.webhook_id,
+                tenant_id: r.tenant_id,
+                event: r.event,
+                status_code: r.status_code ?? null,
+                success: Boolean(r.success),
+                attempt: r.attempt,
+                error_message: r.error_message ?? null,
+                delivered_at: r.delivered_at,
+            }));
+        } catch {
+            return [];
+        }
+    }
+
+    insertAdminAuditLog(record: ControlPlaneAuditLog): void {
+        try {
+            db.prepare(`
+                INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            `).run(record.id, record.action, record.tenant_id, record.details, record.ip_address, record.created_at);
+        } catch (err) {
+            console.error("[AuditLogger] Failed to write audit log:", err);
+        }
+    }
+
+    listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): ControlPlaneAuditLog[] {
+        try {
+            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at FROM admin_audit_logs WHERE 1=1`;
+            const params: unknown[] = [];
+            if (opts.action) {
+                sql += ` AND action = ?`;
+                params.push(opts.action);
+            }
+            if (opts.tenant_id && opts.tenant_id !== "all") {
+                sql += ` AND tenant_id = ?`;
+                params.push(opts.tenant_id);
+            }
+            if (opts.since) {
+                sql += ` AND created_at >= ?`;
+                params.push(opts.since);
+            }
+            sql += ` ORDER BY created_at DESC LIMIT ?`;
+            params.push(opts.limit);
+            return db.prepare(sql).all(...params) as ControlPlaneAuditLog[];
+        } catch {
+            return [];
+        }
+    }
+
+    runMaintenance(cutoffs: {
+        sessionCutoff: string;
+        callLogCutoff: string;
+        auditCutoff: string;
+        rateBucketCutoffMs: number;
+    }): ControlPlaneMaintenanceResult {
+        const deleted = db.transaction(() => {
+            const cp = db.prepare(`DELETE FROM session_checkpoints WHERE created_at < ?`).run(cutoffs.sessionCutoff);
+            const obs = db.prepare(`DELETE FROM metric_observations WHERE recorded_at < ?`).run(cutoffs.sessionCutoff);
+            const calls = db.prepare(`DELETE FROM call_logs WHERE called_at < ?`).run(cutoffs.callLogCutoff);
+            const audit = db.prepare(`DELETE FROM admin_audit_logs WHERE created_at < ?`).run(cutoffs.auditCutoff);
+            const whd = db.prepare(`DELETE FROM webhook_deliveries WHERE delivered_at < ?`).run(cutoffs.sessionCutoff);
+            const rl = db.prepare(`DELETE FROM rate_limit_buckets WHERE window_start < ?`).run(cutoffs.rateBucketCutoffMs);
+            return {
+                checkpoints: cp.changes,
+                observations: obs.changes,
+                call_logs: calls.changes,
+                audit_logs: audit.changes,
+                webhook_deliveries: whd.changes,
+                rate_buckets: rl.changes,
+            };
+        })();
+
+        let vacuumExecuted = false;
+        try {
+            db.exec("PRAGMA incremental_vacuum;");
+            vacuumExecuted = true;
+        } catch {
+            vacuumExecuted = false;
+        }
+
+        return {
+            deleted_checkpoints: deleted.checkpoints,
+            deleted_observations: deleted.observations,
+            deleted_call_logs: deleted.call_logs,
+            deleted_audit_logs: deleted.audit_logs,
+            deleted_webhook_deliveries: deleted.webhook_deliveries,
+            deleted_rate_buckets: deleted.rate_buckets,
+            vacuum_executed: vacuumExecuted,
+            timestamp: new Date().toISOString(),
         };
     }
 }

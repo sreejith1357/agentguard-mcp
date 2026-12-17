@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AgentGuard MCP — Admin Console v3.1.2</title>
+  <title>AgentGuard MCP — Admin Console v3.2.0</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -178,7 +178,7 @@
       <div>
         <div class="header-title">
           <span>AgentGuard MCP Admin Console</span>
-          <span class="badge-v3">v3.1.2 Enterprise</span>
+          <span class="badge-v3">v3.2.0 Enterprise</span>
         </div>
         <p style="color: #94a3b8; font-size: 13px; margin-top: 4px;">
           Operational gateway for multi-tenant keys, subscriptions, circuit breakers, and audit security.
@@ -250,8 +250,8 @@
           Copy Key
         </button>
       </div>
-      <!-- Bearer token format helper -->
-      <div style="font-size: 11px; color: #94a3b8; font-family: monospace; margin-bottom: 4px;">📋 Send this complete Bearer token to your customer:</div>
+      <!-- Authorization header helper -->
+      <div style="font-size: 11px; color: #94a3b8; font-family: monospace; margin-bottom: 4px;">📋 Send this Authorization header value to your customer (tenant is resolved automatically from the key):</div>
       <div class="bearer-box">
         <span id="bearerTokenDisplay"></span>
         <button class="btn-copy-small" onclick="copyText('bearerTokenDisplay', this)">Copy Bearer</button>
@@ -373,6 +373,14 @@
             <label class="form-label">Key Description</label>
             <input id="inputKeyName" type="text" placeholder="e.g. Production Agent Key" class="form-input" />
           </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label">Tool Scopes (Optional CSV)</label>
+            <input id="inputKeyScopes" type="text" placeholder="e.g. health_check,detect_anomaly" class="form-input" />
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label">Expires In Days (Optional)</label>
+            <input id="inputKeyExpiresDays" type="number" min="1" max="3650" placeholder="Never" class="form-input" />
+          </div>
           <button type="submit" class="btn-submit" style="height: 42px;">
             🔑 Generate Key
           </button>
@@ -392,13 +400,15 @@
                 <th>Prefix</th>
                 <th>Name</th>
                 <th>Tenant ID</th>
+                <th>Scopes</th>
+                <th>Expires</th>
                 <th>Created</th>
                 <th>Last Used</th>
                 <th style="text-align: right;">Action</th>
               </tr>
             </thead>
             <tbody id="apiKeysTableBody">
-              <tr><td colspan="6" style="text-align: center; color: #64748b; padding: 24px;">No API keys found.</td></tr>
+              <tr><td colspan="8" style="text-align: center; color: #64748b; padding: 24px;">No API keys found.</td></tr>
             </tbody>
           </table>
         </div>
@@ -745,6 +755,8 @@
           if (circuits.length > 0) {
             grid.innerHTML = circuits.map(c => {
               const stateClass = c.state === 'CLOSED' ? 'state-closed' : c.state === 'HALF_OPEN' ? 'state-half-open' : 'state-open';
+              const cTenant = c.tenant_id || 'default-tenant';
+              const cProject = c.project_id || 'default-project';
               return `
                 <div class="circuit-card">
                   <div>
@@ -752,10 +764,11 @@
                       <span style="font-family: monospace; font-size: 12px; font-weight: 700; color: #ffffff;">${escapeHtml(c.name)}</span>
                       <span class="state-badge ${stateClass}">${escapeHtml(c.state)}</span>
                     </div>
+                    <div style="font-size: 10px; font-family: monospace; color: #64748b; margin-bottom: 8px;">${escapeHtml(cTenant)} / ${escapeHtml(cProject)}</div>
                     <div style="font-size: 12px; font-family: monospace; color: #94a3b8; display: flex; flex-direction: column; gap: 4px;">
                       <div style="display: flex; justify-content: space-between;">
                         <span>Failures:</span>
-                        <span style="color: ${c.failure_count > 0 ? '#f87171' : '#cbd5e1'}; font-weight: 700;">${Number(c.failure_count)} / 5</span>
+                        <span style="color: ${c.failure_count > 0 ? '#f87171' : '#cbd5e1'}; font-weight: 700;">${Number(c.failure_count)}</span>
                       </div>
                       <div style="display: flex; justify-content: space-between;">
                         <span>Successes:</span>
@@ -764,7 +777,7 @@
                     </div>
                   </div>
                   ${c.state !== 'CLOSED' ? `
-                    <button data-action="reset-circuit" data-circuit="${escapeHtml(c.name)}" class="btn-reset">
+                    <button data-action="reset-circuit" data-circuit="${escapeHtml(c.name)}" data-tenant="${escapeHtml(cTenant)}" data-project="${escapeHtml(cProject)}" class="btn-reset">
                       ↺ Reset Circuit
                     </button>
                   ` : ''}
@@ -887,11 +900,20 @@
       const tbody = document.getElementById('apiKeysTableBody');
       if (!tbody) return;
       if (list.length > 0) {
-        tbody.innerHTML = list.map(k => `
+        tbody.innerHTML = list.map(k => {
+          const scopeBadge = Array.isArray(k.scopes) && k.scopes.length > 0
+            ? escapeHtml(k.scopes.join(', '))
+            : '<span style="color:#64748b;">All tools</span>';
+          const expiresCell = k.expires_at
+            ? escapeHtml(k.expires_at.slice(0, 10))
+            : '<span style="color:#64748b;">Never</span>';
+          return `
           <tr>
             <td style="font-weight: 700; color: #00ff87;">${escapeHtml(k.prefix)}</td>
             <td style="color: #ffffff;">${escapeHtml(k.name)}</td>
             <td>${escapeHtml(k.tenant_id)}</td>
+            <td style="color: #cbd5e1; font-size: 11px;">${scopeBadge}</td>
+            <td style="color: #cbd5e1;">${expiresCell}</td>
             <td style="color: #64748b;">${escapeHtml(k.created_at ? k.created_at.slice(0, 10) : '')}</td>
             <td style="color: #64748b;">${escapeHtml(k.last_used_at ? k.last_used_at.slice(0, 10) : 'Never')}</td>
             <td style="text-align: right;">
@@ -900,9 +922,10 @@
               </button>
             </td>
           </tr>
-        `).join('');
+        `;
+        }).join('');
       } else {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #64748b; padding: 24px;">No API keys matching filter.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: #64748b; padding: 24px;">No API keys matching filter.</td></tr>';
       }
     }
 
@@ -930,7 +953,11 @@
       if (!btn) return;
       const action = btn.getAttribute('data-action');
       if (action === 'reset-circuit') {
-        handleResetCircuit(encodeURIComponent(btn.getAttribute('data-circuit') || ''));
+        handleResetCircuit(
+          encodeURIComponent(btn.getAttribute('data-circuit') || ''),
+          btn.getAttribute('data-tenant') || 'default-tenant',
+          btn.getAttribute('data-project') || 'default-project'
+        );
       } else if (action === 'delete-webhook') {
         handleDeleteWebhook(btn.getAttribute('data-id') || '');
       } else if (action === 'revoke-key') {
@@ -1088,22 +1115,40 @@
       e.preventDefault();
       const tenant_id = document.getElementById('selectKeyTenant').value;
       const name      = document.getElementById('inputKeyName').value.trim() || 'Production Key';
+      const scopesRaw = document.getElementById('inputKeyScopes').value.trim();
+      const expRaw    = document.getElementById('inputKeyExpiresDays').value.trim();
+
+      const payload = { tenant_id, name };
+      if (scopesRaw) {
+        const scopes = scopesRaw.split(',').map(s => s.trim()).filter(Boolean);
+        if (scopes.length > 0) payload.scopes = scopes;
+      }
+      if (expRaw) {
+        const days = parseInt(expRaw, 10);
+        if (!Number.isFinite(days) || days < 1 || days > 3650) {
+          alert('Expires In Days must be an integer between 1 and 3650.');
+          return;
+        }
+        payload.expires_in_days = days;
+      }
 
       try {
         const res = await fetch(`${getServerUrl()}/admin/api-keys`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders() },
-          body: JSON.stringify({ tenant_id, name }),
+          body: JSON.stringify(payload),
         });
         if (handleAuth(res)) return;
         if (res.ok) {
           const d = await res.json();
           const rawKey     = d.api_key;
-          const bearerFmt  = `${tenant_id}:production:prod:${rawKey}`;
+          const bearerFmt  = `Bearer ${rawKey}`;
           document.getElementById('rawKeyDisplay').innerText    = rawKey;
           document.getElementById('bearerTokenDisplay').innerText = bearerFmt;
           document.getElementById('generatedKeyBox').classList.remove('hidden');
           document.getElementById('inputKeyName').value = '';
+          document.getElementById('inputKeyScopes').value = '';
+          document.getElementById('inputKeyExpiresDays').value = '';
           fetchData();
           document.getElementById('generatedKeyBox').scrollIntoView({ behavior: 'smooth' });
         } else {
@@ -1129,11 +1174,15 @@
       } catch (err) { alert('Network error: ' + err.message); }
     }
 
-    async function handleResetCircuit(circuitName) {
+    async function handleResetCircuit(circuitName, tenantId, projectId) {
       try {
         const res = await fetch(`${getServerUrl()}/admin/circuits/${circuitName}/reset`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({
+            tenant_id: tenantId || 'default-tenant',
+            project_id: projectId || 'default-project',
+          }),
         });
         if (handleAuth(res)) return;
         if (!res.ok) {
