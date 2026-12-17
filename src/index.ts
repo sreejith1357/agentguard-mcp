@@ -217,6 +217,38 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
     };
 }
 
+const MAX_MCP_POOL_SIZE = parseEnvInt("MCP_SERVER_POOL_MAX", 64, 1, 512);
+const mcpServerPool: McpServer[] = [];
+let mcpServerCreationsTotal = 0;
+let mcpServerReusesTotal = 0;
+
+function acquireMcpServer(): McpServer {
+    const pooled = mcpServerPool.pop();
+    if (pooled) {
+        mcpServerReusesTotal += 1;
+        return pooled;
+    }
+    mcpServerCreationsTotal += 1;
+    return createMcpServer();
+}
+
+function releaseMcpServer(server: McpServer): void {
+    try {
+        const inner = server.server as unknown as {
+            _transport?: unknown;
+            _clientCapabilities?: unknown;
+            _clientVersion?: unknown;
+        };
+        inner._clientCapabilities = undefined;
+        inner._clientVersion = undefined;
+        if (!inner._transport && mcpServerPool.length < MAX_MCP_POOL_SIZE) {
+            mcpServerPool.push(server);
+        }
+    } catch {
+        // Ignore pool return errors on damaged server instances
+    }
+}
+
 export function createMcpServer(): McpServer {
     const mcp = new McpServer({
         name: SERVER_NAME,
@@ -554,23 +586,50 @@ app.post("/mcp", async (req: Request, res: Response) => {
 
     attachMcpCallTelemetry(req, res, governedIdentity, gov.toolCallNames);
 
+    let requestServer: McpServer | undefined;
+    let transport: StreamableHTTPServerTransport | undefined;
+    let cleanedUp = false;
+    let poisoned = false;
+
+    const cleanup = async () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (transport) {
+            await transport.close().catch(() => {
+                poisoned = true;
+            });
+        }
+        if (requestServer) {
+            await requestServer.close().catch(() => {
+                poisoned = true;
+            });
+            if (!poisoned) {
+                releaseMcpServer(requestServer);
+            }
+        }
+    };
+
+    res.once("close", () => {
+        void cleanup();
+    });
+
     try {
         const handleMcpRequest = async () => {
-            const requestServer = createMcpServer();
-            const transport = new StreamableHTTPServerTransport({
+            requestServer = acquireMcpServer();
+            transport = new StreamableHTTPServerTransport({
                 sessionIdGenerator: undefined,
-            });
-
-            res.on("close", () => {
-                transport.close().catch(() => {});
-                requestServer.close().catch(() => {});
             });
             await requestServer.connect(transport);
             await transport.handleRequest(req, res, req.body);
         };
 
         await tenantContextStorage.run(governedIdentity, handleMcpRequest);
+        if (res.writableEnded) {
+            await cleanup();
+        }
     } catch (error) {
+        poisoned = true;
+        await cleanup();
         console.error("[AgentGuard] MCP request error:", error);
         if (!res.headersSent) {
             res.status(500).json({
@@ -827,7 +886,18 @@ app.get("/admin/usage", async (req: Request, res: Response) => {
 app.get("/admin/metrics", async (_req: Request, res: Response) => {
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
     res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
-    res.send(await getPrometheusMetricsAsync(uptimeSeconds));
+    const baseMetrics = await getPrometheusMetricsAsync(uptimeSeconds);
+    const poolMetrics =
+        `# HELP agentguard_mcp_server_creations_total Total McpServer instances constructed\n` +
+        `# TYPE agentguard_mcp_server_creations_total counter\n` +
+        `agentguard_mcp_server_creations_total ${mcpServerCreationsTotal}\n` +
+        `# HELP agentguard_mcp_server_reuses_total Total stateless /mcp requests served with a pooled McpServer\n` +
+        `# TYPE agentguard_mcp_server_reuses_total counter\n` +
+        `agentguard_mcp_server_reuses_total ${mcpServerReusesTotal}\n` +
+        `# HELP agentguard_mcp_server_pool_available Current idle McpServer instances in pool\n` +
+        `# TYPE agentguard_mcp_server_pool_available gauge\n` +
+        `agentguard_mcp_server_pool_available ${mcpServerPool.length}\n`;
+    res.send(baseMetrics + poolMetrics);
 });
 
 app.get("/admin/tenants", async (_req: Request, res: Response) => {

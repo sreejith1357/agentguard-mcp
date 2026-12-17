@@ -240,4 +240,77 @@ describe("Real Server Process Release Verification", () => {
         assert.equal(rows.length, 1);
         assert.equal(rows[0].tool_name, "get_circuit_state");
     });
+
+    it("AG-032: reuses pooled McpServer instances across stateless POST /mcp requests", async () => {
+        const port = await getFreePort();
+        const dbFile = path.join("/tmp", `ag-real-pool-${Date.now()}.db`);
+        tempFiles.push(dbFile, `${dbFile}-wal`, `${dbFile}-shm`);
+
+        const adminKey = `ag_adm_${crypto.randomBytes(24).toString("hex")}`;
+        const apiKey = `ag_api_${crypto.randomBytes(24).toString("hex")}`;
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const proc = spawn(process.execPath, ["dist/index.js"], {
+            env: {
+                ...process.env,
+                HOST: "127.0.0.1",
+                PORT: String(port),
+                AGENTGUARD_DB_PATH: dbFile,
+                AGENTGUARD_ADMIN_KEY: adminKey,
+                AGENTGUARD_API_KEY: apiKey,
+                AGENTGUARD_DEV_MODE: "false",
+                RATE_LIMIT_MAX: "10000",
+                TENANT_RPM_LIMIT: "10000",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        try {
+            await waitForHealth(baseUrl, proc);
+
+            // 30 stateless /mcp calls across sequential & concurrent bursts
+            const callDetect = (id: number) =>
+                fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: `Bearer ${apiKey}`,
+                    },
+                    body: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id,
+                        method: "tools/call",
+                        params: { name: "detect_anomaly", arguments: { metric_name: "pool_m", value: 10 + id, sensitivity: "medium" } },
+                    }),
+                });
+
+            for (let i = 1; i <= 15; i++) {
+                const res = await callDetect(i);
+                assert.equal(res.status, 200);
+                await res.text();
+            }
+            const burst = await Promise.all(Array.from({ length: 8 }, (_, k) => callDetect(100 + k)));
+            for (const r of burst) {
+                assert.equal(r.status, 200);
+                await r.text();
+            }
+
+            const metricsRes = await fetch(`${baseUrl}/admin/metrics`, {
+                headers: { Authorization: `Bearer ${adminKey}` },
+            });
+            assert.equal(metricsRes.status, 200);
+            const metricsText = await metricsRes.text();
+            const createdMatch = metricsText.match(/agentguard_mcp_server_creations_total\s+(\d+)/);
+            const reusedMatch = metricsText.match(/agentguard_mcp_server_reuses_total\s+(\d+)/);
+            assert.ok(createdMatch, "Expected agentguard_mcp_server_creations_total metric");
+            assert.ok(reusedMatch, "Expected agentguard_mcp_server_reuses_total metric");
+            const creations = Number(createdMatch[1]);
+            const reuses = Number(reusedMatch[1]);
+            assert.ok(creations <= 10, `Expected <= 10 pooled McpServer creations for 23 requests, got ${creations}`);
+            assert.ok(reuses >= 13, `Expected >= 13 pooled McpServer reuses, got ${reuses}`);
+        } finally {
+            proc.kill("SIGTERM");
+            await new Promise((r) => proc.once("exit", r));
+        }
+    });
 });
