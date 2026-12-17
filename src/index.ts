@@ -408,9 +408,15 @@ const trustProxyValue =
           : parseEnvInt("TRUST_PROXY", 1, 0, 10);
 app.set("trust proxy", trustProxyValue);
 
+const VALID_REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,64}$/;
+
 // Request ID & UTF-8 charset enforcement middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
-    const requestId = (req.headers["x-request-id"] as string) || randomUUID();
+    const rawRequestId = req.headers["x-request-id"];
+    const requestId =
+        typeof rawRequestId === "string" && VALID_REQUEST_ID_REGEX.test(rawRequestId)
+            ? rawRequestId
+            : randomUUID();
     req.headers["x-request-id"] = requestId;
     res.setHeader("X-Request-ID", requestId);
 
@@ -527,18 +533,6 @@ app.use(
         },
     })
 );
-
-app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-    if (err?.type === "entity.depth.exceeded") {
-        res.status(400).json({
-            error: "JSON_DEPTH_EXCEEDED",
-            message: `JSON nesting depth exceeds maximum allowed depth of ${MAX_JSON_BODY_DEPTH} levels.`,
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-    next(err);
-});
 
 // Reject array/object query parameters (e.g., ?tenant_id=a&tenant_id=b) with 400
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -1377,6 +1371,59 @@ app.use((_req: Request, res: Response) => {
         error: "Not Found",
         message:
             "Available endpoints: POST /mcp, GET /sse, POST /messages, GET /health, GET /admin (Admin Console UI), GET /admin/usage, GET /admin/metrics, GET /admin/tenants, GET /admin/api-keys, GET /admin/circuits, GET /admin/webhooks, POST /admin/maintenance",
+        timestamp: new Date().toISOString(),
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Global JSON Error Handler (never emit HTML stack traces or raw internals)
+// ---------------------------------------------------------------------------
+
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) {
+        return;
+    }
+    if (err?.type === "entity.depth.exceeded") {
+        res.status(400).json({
+            error: "JSON_DEPTH_EXCEEDED",
+            message: `JSON nesting depth exceeds maximum allowed depth of ${MAX_JSON_BODY_DEPTH} levels.`,
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+        res.status(413).json({
+            error: "PAYLOAD_TOO_LARGE",
+            message: "Request body exceeds maximum allowed size.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    if (err?.type === "entity.parse.failed" || err instanceof SyntaxError) {
+        res.status(400).json({
+            error: "INVALID_JSON",
+            message: "Malformed JSON request body.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    if (err instanceof URIError || err?.status === 400 || err?.statusCode === 400) {
+        res.status(400).json({
+            error: "BAD_REQUEST",
+            message: "Malformed request URL or parameters.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600
+        ? err.status
+        : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
+            ? err.statusCode
+            : 500;
+    console.error("[AgentGuard] Unhandled Express error:", err?.message || String(err));
+    res.status(status).json({
+        error: status >= 500 ? "INTERNAL_SERVER_ERROR" : "REQUEST_ERROR",
+        message: status >= 500 ? "Internal server error" : "Invalid request",
         timestamp: new Date().toISOString(),
     });
 });

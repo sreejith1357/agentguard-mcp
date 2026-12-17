@@ -609,4 +609,55 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         });
         assert.equal(okRes.status, 200);
     });
+
+    it("AG-019: sanitizes X-Request-ID to ^[A-Za-z0-9._-]{1,64}$ and returns JSON errors instead of Express HTML stack traces", async () => {
+        const badTabRes = await fetch(`${baseUrl}/health`, {
+            headers: { "X-Request-ID": "bad\tid-with-control" },
+        });
+        assert.equal(badTabRes.status, 200);
+        const tabReqId = badTabRes.headers.get("x-request-id") || "";
+        assert.notEqual(tabReqId, "bad\tid-with-control");
+        assert.match(tabReqId, /^[A-Za-z0-9._-]{1,64}$/);
+
+        const tooLongRes = await fetch(`${baseUrl}/health`, {
+            headers: { "X-Request-ID": "a".repeat(65) },
+        });
+        const longReqId = tooLongRes.headers.get("x-request-id") || "";
+        assert.notEqual(longReqId, "a".repeat(65));
+        assert.match(longReqId, /^[A-Za-z0-9._-]{1,64}$/);
+
+        const validRes = await fetch(`${baseUrl}/health`, {
+            headers: { "X-Request-ID": "trace_01.ok-99" },
+        });
+        assert.equal(validRes.headers.get("x-request-id"), "trace_01.ok-99");
+
+        // Malformed URL encoding in Express params must produce clean JSON 400, never HTML stack trace
+        const badUriRes = await fetch(`${baseUrl}/admin/circuits/%E0%A4%A/reset`, {
+            method: "POST",
+            headers: { "Authorization": `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(badUriRes.status, 400);
+        assert.match(badUriRes.headers.get("content-type") || "", /application\/json/);
+        const badUriText = await badUriRes.text();
+        assert.ok(!badUriText.includes("<!DOCTYPE"), `Expected JSON error, got HTML: ${badUriText}`);
+        const badUriJson = JSON.parse(badUriText);
+        assert.ok(typeof badUriJson.error === "string" && badUriJson.error.length > 0);
+
+        // Malformed JSON body must also return clean JSON error
+        const badJsonRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": `Bearer ${API_KEY}`,
+            },
+            body: "{not-json",
+        });
+        assert.equal(badJsonRes.status, 400);
+        assert.match(badJsonRes.headers.get("content-type") || "", /application\/json/);
+        const badJsonText = await badJsonRes.text();
+        assert.ok(!badJsonText.includes("<!DOCTYPE"), `Expected JSON error, got HTML: ${badJsonText}`);
+        const badJsonBody = JSON.parse(badJsonText);
+        assert.ok(typeof badJsonBody.error === "string" && badJsonBody.error.length > 0);
+    });
 });
