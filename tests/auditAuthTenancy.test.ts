@@ -523,4 +523,44 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         });
         assert.equal(sseArr.status, 400);
     });
+
+    it("AG-012: clamps ?limit= and direct store limits to [1, 1000] across deliveries and audit logs", async () => {
+        const ts = Date.now();
+        const tid = `ag012-${ts}`;
+        const repo = RepositoryFactory.getInstance().getControlPlaneRepository();
+        const { listWebhookDeliveriesAsync } = await import("../src/utils/webhookDispatcher.js");
+        for (let i = 0; i < 4; i++) {
+            await repo.insertWebhookDelivery({
+                id: `whd-ag012-${ts}-${i}`,
+                webhook_id: `wh-${ts}`,
+                tenant_id: tid,
+                event: "circuit.tripped",
+                status_code: 200,
+                success: true,
+                attempt: 1,
+                error_message: null,
+                delivered_at: new Date(ts + i * 1000).toISOString(),
+            });
+        }
+
+        try {
+            // Route ?limit=-1 must clamp to 1 row instead of returning all 4
+            const negRoute = await fetch(`${baseUrl}/admin/webhooks/deliveries?tenant_id=${tid}&limit=-1`, {
+                headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+            });
+            assert.equal(negRoute.status, 200);
+            const negJson: any = await negRoute.json();
+            assert.equal(negJson.deliveries.length, 1);
+
+            // Store / dispatcher helpers must clamp negative limits to 1 row
+            const directDispatcher = await listWebhookDeliveriesAsync(tid, -1);
+            assert.equal(directDispatcher.length, 1);
+            const directRepo = await repo.listWebhookDeliveries(tid, -1);
+            assert.equal(directRepo.length, 1);
+            const directAudit = await repo.listAdminAuditLogs({ limit: -1 });
+            assert.ok(directAudit.length <= 1);
+        } finally {
+            db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tid);
+        }
+    });
 });

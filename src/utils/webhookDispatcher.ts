@@ -198,9 +198,13 @@ export async function deleteWebhookAsync(id: string): Promise<boolean> {
     }
 }
 
+function clampDeliveryLimit(limit: number): number {
+    return Math.min(Math.max(Number.isFinite(limit) ? Math.trunc(limit) : 50, 1), 1000);
+}
+
 export function listWebhookDeliveries(tenant_id?: string, limit: number = 50): WebhookDeliveryRecord[] {
     try {
-        const res = getControlPlaneRepository().listWebhookDeliveries(tenant_id, limit);
+        const res = getControlPlaneRepository().listWebhookDeliveries(tenant_id, clampDeliveryLimit(limit));
         return res instanceof Promise ? [] : res;
     } catch {
         return [];
@@ -209,7 +213,7 @@ export function listWebhookDeliveries(tenant_id?: string, limit: number = 50): W
 
 export async function listWebhookDeliveriesAsync(tenant_id?: string, limit: number = 50): Promise<WebhookDeliveryRecord[]> {
     try {
-        return await getControlPlaneRepository().listWebhookDeliveries(tenant_id, limit);
+        return await getControlPlaneRepository().listWebhookDeliveries(tenant_id, clampDeliveryLimit(limit));
     } catch {
         return [];
     }

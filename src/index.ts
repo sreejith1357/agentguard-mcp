@@ -1060,7 +1060,8 @@ app.get("/admin/webhooks", async (req: Request, res: Response) => {
 
 app.get("/admin/webhooks/deliveries", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string;
-    const limit = parseInt(String(req.query.limit || "50"), 10) || 50;
+    const rawLimit = parseInt(String(req.query.limit ?? "50"), 10);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 50, 1), 1000);
     res.json({ deliveries: await listWebhookDeliveriesAsync(tenant_id, limit), timestamp: new Date().toISOString() });
 });
 
@@ -1147,7 +1148,8 @@ app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {
 });
 
 app.get("/admin/audit-logs", async (req: Request, res: Response) => {
-    const limit = parseInt(String(req.query.limit || "100"), 10) || 100;
+    const rawLimit = parseInt(String(req.query.limit ?? "100"), 10);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 100, 1), 1000);
     const action = req.query.action as string | undefined;
     const tenant_id = req.query.tenant_id as string | undefined;
     const since = req.query.since as string | undefined;

@@ -1232,11 +1232,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     }
 
     listWebhookDeliveries(tenant_id?: string, limit: number = 50): ControlPlaneWebhookDelivery[] {
+        const safeLimit = Math.min(Math.max(Number.isFinite(limit) ? Math.trunc(limit) : 50, 1), 1000);
         try {
             const rows = (
                 tenant_id && tenant_id !== "all"
-                    ? db.prepare("SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?").all(tenant_id, limit)
-                    : db.prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?").all(limit)
+                    ? db.prepare("SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?").all(tenant_id, safeLimit)
+                    : db.prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?").all(safeLimit)
             ) as any[];
             return rows.map((r) => ({
                 id: r.id,
@@ -1281,8 +1282,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 sql += ` AND created_at >= ?`;
                 params.push(opts.since);
             }
+            const safeLimit = Math.min(Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1), 1000);
             sql += ` ORDER BY created_at DESC LIMIT ?`;
-            params.push(opts.limit);
+            params.push(safeLimit);
             return db.prepare(sql).all(...params) as ControlPlaneAuditLog[];
         } catch {
             return [];
