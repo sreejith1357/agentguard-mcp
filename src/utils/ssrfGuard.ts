@@ -161,9 +161,9 @@ export function extractEmbeddedIPv4(words: number[]): string | null {
  * or null if safe.
  */
 export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
-    let cleanHost = hostname.trim();
+    let cleanHost = hostname.trim().replace(/\.+$/, "");
     if (cleanHost.startsWith("[") && cleanHost.endsWith("]")) {
-        cleanHost = cleanHost.slice(1, -1);
+        cleanHost = cleanHost.slice(1, -1).replace(/\.+$/, "");
     }
     const lowerHost = cleanHost.toLowerCase();
 
@@ -288,7 +288,8 @@ export async function resolveAndValidateTarget(
     hostname: string,
     options: { allowLoopback?: boolean } = {}
 ): Promise<string[]> {
-    const staticCategory = getSSRFBlockCategory(hostname);
+    const normalizedHost = hostname.trim().replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");
+    const staticCategory = getSSRFBlockCategory(normalizedHost);
     if (
         staticCategory &&
         !(
@@ -304,14 +305,14 @@ export async function resolveAndValidateTarget(
     }
 
     // If target is already a valid IP string (IPv4 or IPv6), static check was sufficient
-    if (net.isIP(hostname)) {
-        return [hostname];
+    if (net.isIP(normalizedHost)) {
+        return [normalizedHost];
     }
 
     // Resolve A (IPv4) and AAAA (IPv6) records concurrently
     const [aResults, aaaaResults] = await Promise.all([
-        dns.resolve4(hostname).catch(() => [] as string[]),
-        dns.resolve6(hostname).catch(() => [] as string[]),
+        dns.resolve4(normalizedHost).catch(() => [] as string[]),
+        dns.resolve6(normalizedHost).catch(() => [] as string[]),
     ]);
 
     const allResolved = [...new Set([...aResults, ...aaaaResults])];
@@ -319,7 +320,7 @@ export async function resolveAndValidateTarget(
     if (allResolved.length === 0) {
         // Try standard lookup fallback if resolve4/resolve6 returned nothing
         try {
-            const lookupRes = await dns.lookup(hostname, { all: true });
+            const lookupRes = await dns.lookup(normalizedHost, { all: true });
             for (const item of lookupRes) {
                 if (item.address) allResolved.push(item.address);
             }

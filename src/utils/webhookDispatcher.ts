@@ -11,7 +11,7 @@
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
-import { getSSRFBlockCategory, executeSSRFRequest, SSRFBlockError } from "./ssrfGuard.js";
+import { getSSRFBlockCategory, executeSSRFRequest, resolveAndValidateTarget, SSRFBlockError } from "./ssrfGuard.js";
 
 export const ALLOWED_WEBHOOK_EVENTS = [
     "circuit.tripped",
@@ -130,7 +130,8 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
 }
 
 export async function createWebhookAsync(params: { tenant_id: string; url: string; events?: string[] }): Promise<WebhookRecord> {
-    validateWebhookUrl(params.url);
+    const parsed = validateWebhookUrl(params.url);
+    await resolveAndValidateTarget(parsed.hostname);
     const events = validateWebhookEvents(params.events);
 
     const id = `wh_${crypto.randomBytes(8).toString("hex")}`;

@@ -27,7 +27,7 @@ import {
     executeSSRFRequest,
     SSRFBlockError,
 } from "../src/utils/ssrfGuard.js";
-import { createWebhook, deliverWebhookWithRetry, listWebhooks } from "../src/utils/webhookDispatcher.js";
+import { createWebhook, createWebhookAsync, deliverWebhookWithRetry, listWebhooks } from "../src/utils/webhookDispatcher.js";
 import { createTenant } from "../src/utils/apiKeyStore.js";
 
 describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
@@ -323,6 +323,28 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             assert.equal(parts.v1, expectedHmac);
         } finally {
             await new Promise<void>((r) => hookSrv.close(() => r()));
+        }
+    });
+
+    it("AG-008: blocks trailing-dot hostnames/IPs in getSSRFBlockCategory and private DNS resolution in createWebhookAsync", async () => {
+        for (const host of ["localhost.", "metadata.google.internal.", "svc.local.", "127.0.0.1.", "169.254.169.254."]) {
+            assert.notEqual(getSSRFBlockCategory(host), null, `Expected trailing-dot host ${host} to be blocked`);
+        }
+
+        const tid = `wh-ag008-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "AG008", plan: "pro" });
+        const origResolve4 = dns.resolve4;
+        const origResolve6 = dns.resolve6;
+        try {
+            dns.resolve4 = async () => ["169.254.169.254"];
+            dns.resolve6 = async () => [];
+            await assert.rejects(
+                () => createWebhookAsync({ tenant_id: tid, url: "https://sneaky-internal.example/hook" }),
+                (err: any) => err instanceof SSRFBlockError
+            );
+        } finally {
+            dns.resolve4 = origResolve4;
+            dns.resolve6 = origResolve6;
         }
     });
 });
