@@ -453,4 +453,16 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             cleanupDbFiles(sigDb);
         }
     });
+
+    it("AG-031: README and Admin Console guide match verified runtime controls and remove inaccurate claims", () => {
+        const readme = fs.readFileSync("README.md", "utf8");
+        const adminGuide = fs.readFileSync("docs/admin_console_guide.md", "utf8");
+
+        assert.equal(readme.includes("64MB mmap"), false, "README should not claim unset 64MB mmap pragma");
+        assert.equal(/\bimmutable\b/i.test(adminGuide), false, "Admin guide should not claim audit log is immutable");
+        assert.equal(/append-only/i.test(readme), false, "README should not claim audit log is append-only (TTL pruned)");
+        assert.equal(adminGuide.includes("256-bit API key"), false, "Admin guide should reflect 192-bit generated API keys");
+        assert.equal(adminGuide.includes("403 Forbidden"), false, "Admin guide should state suspended keys return 401 Unauthorized");
+        assert.equal(adminGuide.includes("< 10ms"), false, "Admin guide should not state unbenchmarked <10ms DB claim");
+    });
 });

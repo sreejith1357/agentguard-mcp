@@ -56,7 +56,7 @@ Directly beneath the header bar, four metric cards give you an instant heartbeat
 * **Why it matters**: Each external API or tool used by your agents has a dedicated circuit breaker to stop cascading failures.
 
 ### 4. `AVG LATENCY`
-* **What it displays**: The average database response time (typically `< 10ms` thanks to SQLite WAL mode).
+* **What it displays**: The average database response time (sub-millisecond for in-memory L1 cache reads; typically single-digit to low-tens of milliseconds end-to-end on HTTP calls).
 * **Why it matters**: Verifies that AgentGuard's governance layer adds zero noticeable delay to your agent's execution loop.
 
 ---
@@ -112,7 +112,7 @@ Use this form to onboard a new company, project, or developer:
 #### Action Buttons in Tenants Table:
 * **`📝` (Edit Notes)**: Opens a popup window to edit internal customer notes at any time.
 * **`⏸️` / `▶️` (Suspend / Activate)**: 
-  * Clicking `⏸️` **suspends** the tenant immediately. All API keys associated with this tenant will instantly return `403 Forbidden` errors to the agent!
+  * Clicking `⏸️` **suspends** the tenant. API keys associated with this tenant return `401 Unauthorized` errors (immediately locally, or up to the L1 auth cache TTL across Postgres replicas)!
   * Clicking `▶️` **reactivates** a suspended tenant.
 * **`🗑️` (Delete)**: Permanently deletes the tenant and revokes all their API keys.
 
@@ -127,7 +127,7 @@ Use this form to onboard a new company, project, or developer:
 2. **Key Description**: Give the key a clear label (e.g. `Production Customer Service Agent` or `Staging Bot`).
 3. **Tool Scopes (Optional CSV)**: Restrict this key to specific MCP tools (e.g. `health_check,detect_anomaly`). Leave blank for full tool access.
 4. **Expires In Days (Optional)**: Set an automatic expiration window (`1`–`3650` days). Leave blank for non-expiring keys.
-5. **`🔑 Generate Key` Button**: Generates a cryptographically strong 256-bit API key.
+5. **`🔑 Generate Key` Button**: Generates a cryptographically random 192-bit API key (`24` random bytes).
 
 #### B. The New Key Alert Box (CRITICAL!)
 When you generate a new key, a bright green box appears at the top of the console showing two critical pieces of information:
@@ -160,7 +160,7 @@ When you generate a new key, a bright green box appears at the top of the consol
 
 * **`CLOSED` (Green Badge)**: Normal state. All tool calls pass through without interference.
 * **`OPEN` (Red Badge)**: **TRIPPED STATE!** The target tool or API failed repeatedly (5+ errors). AgentGuard blocks all calls to this tool automatically to prevent budget drain and rate limit bans.
-* **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard allows 1 test call through to see if the target service has recovered.
+* **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard grants a single atomic probe lease (`probe_leased: true`) on `OPEN` → `HALF_OPEN` transition and instructs concurrent callers to wait (`probe_in_flight: true`).
 
 #### Controls in Circuit Grid:
 * **`⚡ Reset Circuit` Button**: If a circuit is `OPEN` (red) or `HALF_OPEN` (yellow), clicking this button manually forces the circuit back to `CLOSED` (green), allowing calls to resume immediately.
@@ -187,7 +187,7 @@ Shows all registered webhooks, their tenant assignment, subscribed event badges,
 
 ### Tab 6: 🛡️ Security Audit Trail
 
-**Purpose**: An immutable, append-only security log recording every administrative action performed in the system.
+**Purpose**: A TTL-retained security log (`AUDIT_LOG_TTL_DAYS`) recording administrative actions performed in the system.
 
 #### Audit Trail Table Columns:
 
