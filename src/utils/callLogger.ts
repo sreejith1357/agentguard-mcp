@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP v3.2.0 — Call Logger, Usage Analytics & Prometheus Metrics Utility
  *

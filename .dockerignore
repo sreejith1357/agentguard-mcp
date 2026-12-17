@@ -1,6 +1,11 @@
 node_modules
 dist
 data
+data/*.jsonl
 .env
 *.env.local
 .DS_Store
+*.db
+*.db-wal
+*.db-shm
+scratch/

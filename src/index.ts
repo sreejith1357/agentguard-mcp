@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";

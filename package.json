@@ -3,7 +3,7 @@
   "version": "3.2.0",
   "description": "Production-grade reliability and security control plane for AI agents.",
   "author": "Sreejith <sjith310@gmail.com>",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/sreejith1357/agentguard-mcp.git"
@@ -35,6 +35,7 @@
     "public",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "smithery.yaml",
     "glama.json",
     "mcp.json",

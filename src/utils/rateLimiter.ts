@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Rate Limiting & Monthly Plan Quota Middleware
  *

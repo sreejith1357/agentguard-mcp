@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Execution Loop & Parameter Repetition Detector
  *

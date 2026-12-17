@@ -10,7 +10,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agentguard-mcp-sdk.svg?color=3775a9&style=flat-square)](https://pypi.org/project/agentguard-mcp-sdk/)
 [![MCP Spec](https://img.shields.io/badge/MCP_Spec-1.30.0-purple.svg?style=flat-square)](https://modelcontextprotocol.io)
 [![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg?style=flat-square)](Dockerfile)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
 [Features](#-key-features) • [Architecture](#-architectural-design) • [Quick Start](#-quick-start) • [Admin Console](#-admin-console) • [MCP Tools](#-mcp-tool-reference) • [SDKs](#-python--node-sdks) • [Version History](#-version-evolution)
 
@@ -101,7 +101,7 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 
 ## 🚀 Quick Start
 
-### 1. Run the MCP Server
+### 1. Run the MCP Server (Requires Node.js >= 22)
 
 > [!IMPORTANT]
 > **Fail-Closed Security Rules (v3.2.0+)**:
@@ -214,4 +214,4 @@ Access the built-in management UI at `http://localhost:3000/admin`:
 
 ## 📜 License & Author
 
-Distributed under the **MIT License**. Created by **Sreejith** ([@sreejith1357](https://github.com/sreejith1357)).
+Distributed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). Created by **Sreejith** ([@sreejith1357](https://github.com/sreejith1357)).

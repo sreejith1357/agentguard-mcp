@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP v3.1.2 — Tool: Adaptive Baseline Learning
  *

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP v3.2.0 — Scheduled Database Maintenance Utility
  *

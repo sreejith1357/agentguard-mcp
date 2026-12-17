@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP v2.1.0 — Multi-Tenant SQLite Database Layer
  *

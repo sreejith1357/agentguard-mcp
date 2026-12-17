@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Request Lifecycle, Batch Governance & Per-Tool Telemetry
  *

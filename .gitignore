@@ -7,6 +7,9 @@ data/*.jsonl
 .DS_Store
 
 # SQLite database and WAL sidecar files
+*.db
+*.db-wal
+*.db-shm
 agentguard.db
 agentguard.db-shm
 agentguard.db-wal

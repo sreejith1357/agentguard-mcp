@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Shared Validation Schemas & Helpers
  * Centralizes numeric safety bounds and common input parsers across tools and routes.

@@ -58,4 +58,4 @@ async with AsyncAgentGuardClient(base_url="http://localhost:3000", api_key="..."
 ```
 
 ## License
-MIT License
+Apache License 2.0

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Shared Type Definitions
  * Central contract types used across all tools and utilities.

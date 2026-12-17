@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import type { CircuitRow, CircuitState } from "../types/index.js";
 import type { AtomicCircuitRecordParams, AtomicCircuitRecordResult, AtomicCircuitTransitionResult } from "../repositories/interfaces.js";
 import { getCircuitBreakerRepository } from "../repositories/factory.js";

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Socket-Level SSRF & DNS Rebinding Guard
  *
