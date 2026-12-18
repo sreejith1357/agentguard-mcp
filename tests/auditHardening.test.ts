@@ -57,4 +57,42 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(ci, /aquasecurity\/trivy-action/);
         assert.match(ci, /test-postgres:/);
     });
+
+    it("AG-044: provides online SQLite WAL backup utility and PostgreSQL restore runbook", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const Database = (await import("better-sqlite3")).default;
+        const { default: db } = await import("../src/db/schema.js");
+        const backupMod: any = await import("../src/utils/backup.js");
+
+        assert.equal(typeof backupMod.createOnlineSqliteBackup, "function");
+        const tmpDest = path.join(os.tmpdir(), `agentguard-backup-${Date.now()}.db`);
+        const tid = `ag044-${Date.now()}`;
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)"
+        ).run(tid, "Backup Test", new Date().toISOString());
+
+        try {
+            const res = await backupMod.createOnlineSqliteBackup(tmpDest, db);
+            assert.equal(res.verified, true);
+            assert.ok(res.sizeBytes > 0);
+            const restoredDb = new Database(tmpDest, { readonly: true });
+            try {
+                const row = restoredDb.prepare("SELECT tenant_id FROM tenants WHERE tenant_id = ?").get(tid) as
+                    | { tenant_id: string }
+                    | undefined;
+                assert.equal(row?.tenant_id, tid, "Online backup must contain committed WAL row");
+            } finally {
+                restoredDb.close();
+            }
+        } finally {
+            db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tid);
+            fs.rmSync(tmpDest, { force: true });
+        }
+
+        const runbook = fs.readFileSync("docs/RUNBOOK_BACKUP_RESTORE.md", "utf8");
+        assert.match(runbook, /pg_dump/i);
+        assert.match(runbook, /pg_restore/i);
+        assert.match(runbook, /backup/i);
+    });
 });

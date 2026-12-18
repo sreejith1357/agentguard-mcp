@@ -49,6 +49,7 @@
     "start": "node dist/index.js",
     "start:stdio": "node dist/index.js --stdio",
     "benchmark": "node load-test/benchmark.mjs",
+    "backup": "node dist/utils/backup.js",
     "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts"
   },
   "type": "commonjs",
