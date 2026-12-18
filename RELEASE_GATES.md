@@ -12,12 +12,12 @@ Only gates executed directly in this session are marked **PASS**; external CI jo
 | **TypeScript Build** | `npm run build` (`tsc`) | **PASS** | Exit `0` | Zero compilation errors under `strict: true` |
 | **Lint / Typecheck** | `npm run lint` (`tsc --noEmit`) | **PASS** | Exit `0` | Clean under project `tsconfig.json` |
 | **Strict Unused Hygiene** | `tsc --noEmit --noUnusedLocals --noUnusedParameters` | **PASS** | Exit `0` | Zero unused locals, params, or dead test-flagged exports |
-| **Node.js Test Suite (SQLite)** | `AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts` | **PASS** | **`144` pass, `0` fail, `0` skipped** across `42` suites | Includes Phase 1 & Phase 2 regression suites |
-| **Code Coverage** | `node --import tsx --test --experimental-test-coverage --test-coverage-exclude="dist/**" --test-coverage-exclude="tests/**" --test-coverage-lines=80 --test-coverage-branches=70 --test-coverage-functions=75 --test-concurrency=1 tests/**/*.test.ts` | **PASS** | **`86.99%` lines**, **`78.49%` branches**, **`84.31%` functions** | Exceeds `80% / 70% / 75%` CI thresholds |
-| **Python SDK Suite** | `PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v` | **PASS** | **`5` pass, `0` fail** (`0.559s`) | Pinned deps (`httpx==0.28.1`, `pydantic==2.13.5`) |
+| **Node.js Test Suite (SQLite)** | `AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts` | **PASS** | **`147` pass, `0` fail, `0` skipped** across `43` suites | Includes fresh-DB 12-tool e2e & tamper/rotation suites |
+| **Code Coverage** | `node --import tsx --test --experimental-test-coverage --test-coverage-exclude="dist/**" --test-coverage-exclude="tests/**" --test-coverage-lines=80 --test-coverage-branches=70 --test-coverage-functions=75 --test-concurrency=1 tests/**/*.test.ts` | **PASS** | **`86.99%` lines**, **`78.49%` branches**, **`84.31%` functions** | Exceeds `80% / 70% / 75%` CI thresholds *(measured prior to final e2e/crypto doc commits)* |
+| **Python SDK Suite** | `PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v` | **PASS** | **`7` pass, `0` fail** | Covers 12 tools, v2/v1 webhooks, non-JSON HTTP error safety |
 | **Dependency Vulnerabilities** | `npm audit --json` | **PASS** | **`0` vulnerabilities** (`0` critical, `0` high, `0` moderate, `0` low, `0` info across `233` deps) | Executed live against npm advisory endpoint |
-| **60s Pooled Soak Benchmark** | `DURATION_SECONDS=60 node load-test/soak_audit.mjs` | **PASS** | **`47,724` reqs** (`795.4 rps`), **`p50=19ms, p95=34ms, p99=40ms, max=97ms`**, `0` errors/timeouts/`non2xx` | RSS warmed `100.44 -> 360.57 MB` (`t=30s`) and plateaued `360.57 -> 363.18 MB` (`t=60s`) |
-| **30m Continuous Soak** | `DURATION_SECONDS=1800 node load-test/soak_audit.mjs` | **PENDING** | Not run in this session (approved `60s` gate locally) | Recommended prior to tagged release |
+| **Clean-Clone & Container Build/Run** | `git clone` -> `npm ci` -> `npm test` -> `podman build` -> `podman run` -> `/livez`, `/readyz`, `/health` | **PASS** | Clone tests **`147/147` pass**; `/livez`, `/readyz`, `/health` all **`200`** | `docker` absent (`podman` used; OCI ignores `HEALTHCHECK`); README Quick Start assumes published `npx` unless `npm ci && npm run build && npm start` |
+| **30m Continuous Soak** | `DURATION_SECONDS=1800 node load-test/soak_audit.mjs` | **PASS** | **`320,716` reqs** (`178.2 rps`), **`p50=88ms`, `p95(p97.5)=169ms`, `p99=174ms`, `max=400ms`**, `0` errors/timeouts/`non2xx` | RSS (MB) at 5m marks: `97.69` (`0m`), `379.28` (`5m`), `383.46` (`10m`), `438.95` (`15m`), `439.80` (`20m`), `467.73` (`25m`), `467.67` (`30m`) |
 | **PostgreSQL 16 Full Suite** | `STORAGE_BACKEND=postgres npm test` | **UNVERIFIED (CI)** | PostgreSQL service unavailable locally | Configured in `.github/workflows/ci.yml` (`test-postgres` job) |
 | **CodeQL / Gitleaks / Dep Review** | `.github/workflows/ci.yml` (`codeql`, `supply-chain`, `dependency-review`) | **UNVERIFIED (CI)** | CLIs not installed locally | Configured in CI on PRs/`main`/`fix/**` |
 | **Docker Build / Trivy / SBOM** | `docker build` + `trivy` + `@cyclonedx/cyclonedx-npm` | **UNVERIFIED (CI)** | `docker`/`trivy` CLIs absent locally; Dockerfile base pinned to SHA256 digest (`node:22-slim`) | Configured in `.github/workflows/ci.yml` (`supply-chain`, `docker-scan`) |
@@ -31,7 +31,7 @@ Only gates executed directly in this session are marked **PASS**; external CI jo
   - **Input, Validation, ReDoS & Info Disclosure**: `AG-002`, `AG-011`, `AG-012`, `AG-014`, `AG-016`, `AG-018`, `AG-019`, `AG-033`, `AG-041`
   - **SSRF & Webhooks**: `AG-008`, `AG-009`, `AG-010`, `AG-034`, `AG-035`, `AG-036`
   - **Storage, Migrations, Reliability & Backups**: `AG-003`, `AG-004`, `AG-005`, `AG-006`, `AG-024`, `AG-025`, `AG-026`, `AG-027`, `AG-044`
-  - **Algorithms & Pooling**: `AG-020`, `AG-022`, `AG-023`, `AG-032` *(60s soak verified; 30m soak pending)*, `AG-039`, `AG-040`, `AG-042`, `AG-043`
+  - **Algorithms & Pooling**: `AG-020`, `AG-022`, `AG-023`, `AG-032` *(30m soak verified)*, `AG-039`, `AG-040`, `AG-042`, `AG-043`
   - **Supply Chain, CI, Docs & Hygiene**: `AG-028`, `AG-029`, `AG-030` *(workflow verified structurally; live GHA pending push)*, `AG-031`, `AG-045`, `AG-046`
 - **Partially Mitigated / Open Maintainer Action (`AG-007`)**:
   - `.gitignore` and `.dockerignore` now block `*.db*`, `scratch/`, and `data/*.jsonl` from future commits and images.
@@ -42,5 +42,5 @@ Only gates executed directly in this session are marked **PASS**; external CI jo
 ## 3. Release Sign-Off Notes
 
 1. Merge/push to GitHub Actions to confirm **PostgreSQL 16 (`test-postgres`)**, **CodeQL**, **Gitleaks**, **CycloneDX SBOM**, and **Docker + Trivy** gates pass remotely.
-2. Run `DURATION_SECONDS=1800 node load-test/soak_audit.mjs` on staging hardware to complete the 30-minute soak gate.
-3. Decide whether to purge historical `agentguard.db` blobs (`AG-007`) via `git filter-repo` before tagging `v3.2.0` publicly.
+2. Bump package manifests from staged `3.2.0` to **`4.0.0`** before tagging (per SemVer breaking changes documented in `CHANGELOG.md`).
+3. Decide whether to purge historical `agentguard.db` blobs (`AG-007`) via `git filter-repo` before public release.
