@@ -670,5 +670,28 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(changelog, /AGENTGUARD_AUDIT_KEY/);
         assert.match(changelog, /tenant_monthly_quotas/);
         assert.match(changelog, /analyze_causality/);
+
+        // Release version 4.0.0 + release workflow tag mismatch enforcement
+        const pkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+        assert.equal(pkgVersion, "4.0.0");
+        const tagOkOut = execFileSync(process.execPath, ["scripts/check-versions.mjs", "--tag", "v4.0.0"], { encoding: "utf8" });
+        assert.match(tagOkOut, /4\.0\.0/);
+
+        let tagMismatchFailed = false;
+        try {
+            execFileSync(process.execPath, ["scripts/check-versions.mjs", "--tag", "v3.2.0"], {
+                encoding: "utf8",
+                stdio: "pipe",
+            });
+        } catch (err: any) {
+            tagMismatchFailed = err.status !== 0;
+            assert.match(`${err.stdout || ""}${err.stderr || ""}`, /tag/i);
+        }
+        assert.equal(tagMismatchFailed, true, "Mismatched git tag must fail scripts/check-versions.mjs");
+
+        assert.equal(fs.existsSync(".github/workflows/release.yml"), true, ".github/workflows/release.yml must exist");
+        const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
+        assert.match(releaseYml, /tags:\s*\n?\s*-\s*["']?v\*/m);
+        assert.match(releaseYml, /check-versions\.mjs\s+--tag/);
     });
 });

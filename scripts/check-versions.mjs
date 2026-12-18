@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Verifies that all package manifests, MCP registry configs, Python SDK files,
- * runtime SERVER_VERSION, and Admin UI version labels match package.json.
+ * runtime SERVER_VERSION, Admin UI version labels, and (when provided) git tag match package.json.
  *
- * Usage: node scripts/check-versions.mjs [--root <dir>]
+ * Usage: node scripts/check-versions.mjs [--root <dir>] [--tag <git-tag>]
  */
 
 import fs from "node:fs";
@@ -12,13 +12,17 @@ import path from "node:path";
 
 function parseArgs(argv) {
     let rootDir = process.cwd();
+    let tag = "";
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === "--root" && argv[i + 1]) {
             rootDir = path.resolve(argv[i + 1]);
             i += 1;
+        } else if (argv[i] === "--tag" && argv[i + 1]) {
+            tag = argv[i + 1].trim();
+            i += 1;
         }
     }
-    return { rootDir };
+    return { rootDir, tag };
 }
 
 function readJson(filePath) {
@@ -35,7 +39,7 @@ function extractMatch(filePath, regex, label) {
 }
 
 function main() {
-    const { rootDir } = parseArgs(process.argv.slice(2));
+    const { rootDir, tag } = parseArgs(process.argv.slice(2));
     const pkgPath = path.join(rootDir, "package.json");
     const expected = readJson(pkgPath).version;
 
@@ -48,6 +52,11 @@ function main() {
     const addCheck = (source, actual) => {
         checks.push({ source, actual, ok: actual === expected });
     };
+
+    if (tag) {
+        const normalizedTag = tag.replace(/^refs\/tags\//, "").replace(/^v/, "");
+        addCheck(`git tag (${tag})`, normalizedTag);
+    }
 
     const lock = readJson(path.join(rootDir, "package-lock.json"));
     addCheck("package-lock.json#version", lock.version);
@@ -138,14 +147,14 @@ function main() {
 
     const failures = checks.filter((c) => !c.ok);
     if (failures.length > 0) {
-        console.error(`FAIL: Manifest version mismatch (expected package.json ${expected}):`);
+        console.error(`FAIL: Version consistency check failed (expected package.json ${expected}):`);
         for (const f of failures) {
             console.error(`  - ${f.source}: found "${f.actual}"`);
         }
         process.exit(1);
     }
 
-    console.log(`OK: All ${checks.length} manifest version references match ${expected}.`);
+    console.log(`OK: All ${checks.length} manifest/tag version references match ${expected}.`);
 }
 
 main();

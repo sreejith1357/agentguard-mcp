@@ -8,7 +8,7 @@ from ._http_utils import extract_error_message
 
 class AsyncAgentGuardClient:
     """
-    Asynchronous Python Client SDK for AgentGuard MCP v3.2.0.
+    Asynchronous Python Client SDK for AgentGuard MCP v4.0.0.
     Designed for async frameworks (LangChain, LlamaIndex, FastAPI, asyncio agents).
     """
 

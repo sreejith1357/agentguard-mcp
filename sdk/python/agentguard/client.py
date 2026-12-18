@@ -12,7 +12,7 @@ class AgentGuardError(Exception):
 
 class AgentGuardClient:
     """
-    Synchronous Python Client SDK for AgentGuard MCP v3.2.0.
+    Synchronous Python Client SDK for AgentGuard MCP v4.0.0.
     Provides methods for all 12 AgentGuard MCP tools with automatic transient retries.
     """
 

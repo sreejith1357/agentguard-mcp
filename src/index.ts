@@ -80,7 +80,7 @@ import { attachMcpCallTelemetry, enforceHttpMcpGovernance, isToolAllowedByScopes
 import { parseEnvInt, validateStartupEnv } from "./utils/validation.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
-export const SERVER_VERSION = "3.2.0";
+export const SERVER_VERSION = "4.0.0";
 const START_TIME = Date.now();
 let isShuttingDown = false;
 

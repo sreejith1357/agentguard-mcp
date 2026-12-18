@@ -382,7 +382,7 @@ export async function deliverWebhookWithRetry(
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    "User-Agent": "AgentGuard-MCP-Webhook/3.2.0",
+                    "User-Agent": "AgentGuard-MCP-Webhook/4.0.0",
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
                     "X-AgentGuard-Signature-Version": "v2",

@@ -357,7 +357,7 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(healthRes.status, 200);
         const healthJson = await healthRes.json();
         assert.equal(healthJson.status, "ok");
-        assert.equal(healthJson.version, "3.2.0");
+        assert.equal(healthJson.version, "4.0.0");
 
         const metricsRes = await fetch(`${baseUrl}/admin/metrics`, {
             headers: { Authorization: `Bearer ${ADMIN_KEY}` },

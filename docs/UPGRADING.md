@@ -1,7 +1,6 @@
 # Upgrading & Rollback Guide
 
-> **Current staged manifests:** `3.2.0` (`package.json`, manifests, Python SDK)  
-> **Recommended release tag:** **`4.0.0`** — changes since `v3.1.2` include breaking runtime, protocol, authentication, webhook signing, SSRF default, and one-way schema changes.
+> **Target release version:** **`4.0.0`** — changes since `v3.1.2` include breaking runtime, protocol, authentication, webhook signing, SSRF default, and one-way schema changes.
 
 ---
 
