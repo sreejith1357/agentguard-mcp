@@ -125,6 +125,10 @@ docker run -p 3000:3000 \
   -e AGENTGUARD_ADMIN_KEY=$(openssl rand -hex 32) \
   -e AGENTGUARD_API_KEY=$(openssl rand -hex 32) \
   sreejith1357/agentguard-mcp
+
+# Option D: Run from a fresh source clone (before npm publish / local development)
+npm ci && npm run build
+AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npm start
 ```
 
 ### 2. Configure Claude Desktop (`claude_desktop_config.json`)

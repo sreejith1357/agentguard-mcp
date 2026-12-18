@@ -2,6 +2,7 @@ import json
 import time
 from typing import Any, Dict, List, Optional, Union
 import httpx
+from ._http_utils import extract_error_message
 
 
 class AgentGuardError(Exception):
@@ -69,11 +70,9 @@ class AgentGuardClient:
             try:
                 response = self._client.post(url, json=payload)
                 if response.status_code == 429:
-                    err_data = response.json()
-                    raise AgentGuardError(f"Rate limit / Quota exceeded: {err_data.get('message')}")
-                if response.status_code == 401 or response.status_code == 403:
-                    err_data = response.json()
-                    raise AgentGuardError(f"Auth error ({response.status_code}): {err_data.get('message')}")
+                    raise AgentGuardError(f"Rate limit / Quota exceeded: {extract_error_message(response)}")
+                if response.status_code in (401, 403):
+                    raise AgentGuardError(f"Auth error ({response.status_code}): {extract_error_message(response)}")
 
                 if response.status_code >= 500 and attempt < max_attempts - 1:
                     time.sleep(0.25 * (2 ** attempt))

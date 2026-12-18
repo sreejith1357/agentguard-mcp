@@ -244,6 +244,20 @@ class TestWebhookSignatureVerification(unittest.TestCase):
             )
         )
 
+    def test_plain_text_proxy_403_raises_agentguard_error(self):
+        client = AgentGuardClient(base_url="http://localhost:3000", api_key="ag_live_test", max_retries=0)
+        client._client.close()
+        client._client = httpx.Client(
+            transport=httpx.MockTransport(lambda req: httpx.Response(403, text="Port 3000 not allowed for HTTP")),
+            headers=client.headers,
+        )
+        try:
+            with self.assertRaises(AgentGuardError) as ctx:
+                client.get_circuit_state("weather_api")
+            self.assertIn("Port 3000 not allowed for HTTP", str(ctx.exception))
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
