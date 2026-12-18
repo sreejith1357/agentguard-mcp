@@ -470,6 +470,86 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         }
     });
 
+    it("AG-031d: verifies with AGENTGUARD_AUDIT_KEY or AGENTGUARD_AUDIT_PREVIOUS_KEY, rotates checkpoints cleanly, and documents rotation in SECURITY.md", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-audit-rotate-${Date.now()}.db`);
+
+        const k1 = "audit_rotation_key_1_min32_chars_secret";
+        const k2 = "audit_rotation_key_2_min32_chars_secret";
+
+        const script = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository } = await import("./src/repositories/factory.js");
+            const { verifySqliteAuditLogChain } = await import("./src/utils/verifyAuditLog.js");
+            const { computeAuditEntryHash, AUDIT_CHAIN_GENESIS } = await import("./src/utils/auditHash.js");
+            const { rotateSqliteAuditCheckpointKey } = await import("./src/utils/rotateAuditKey.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const repo = getControlPlaneRepository();
+
+            const rec = { id: "rot_1", action: "OLD_ACTION", tenant_id: "default-tenant", details: "r1", ip_address: "127.0.0.1", created_at: "2020-01-01T00:00:00.000Z" };
+            const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, rec);
+            db.prepare("INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+                rec.id, rec.action, rec.tenant_id, rec.details, rec.ip_address, rec.created_at, AUDIT_CHAIN_GENESIS, h1
+            );
+
+            process.env.NODE_ENV = "production";
+            process.env.AGENTGUARD_AUDIT_KEY = ${JSON.stringify(k1)};
+            delete process.env.AGENTGUARD_AUDIT_PREVIOUS_KEY;
+
+            repo.runMaintenance({
+                sessionCutoff: "2021-01-01T00:00:00.000Z",
+                callLogCutoff: "2021-01-01T00:00:00.000Z",
+                auditCutoff: "2021-01-01T00:00:00.000Z",
+                rateBucketCutoffMs: Date.parse("2021-01-01T00:00:00.000Z"),
+            });
+
+            // 1. Switch primary to k2 WITHOUT previous key -> verify fails
+            process.env.AGENTGUARD_AUDIT_KEY = ${JSON.stringify(k2)};
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, false);
+
+            // 2. Set AGENTGUARD_AUDIT_PREVIOUS_KEY=k1 -> verifies with either key!
+            process.env.AGENTGUARD_AUDIT_PREVIOUS_KEY = ${JSON.stringify(k1)};
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+            // 3. Re-sign checkpoint to k2 cleanly + idempotent second pass
+            const rot1 = rotateSqliteAuditCheckpointKey({ dbInstance: db });
+            assert.equal(rot1.rotated, 1);
+            assert.equal(rot1.already_current, 0);
+            const rot2 = rotateSqliteAuditCheckpointKey({ dbInstance: db });
+            assert.equal(rot2.rotated, 0);
+            assert.equal(rot2.already_current, 1);
+
+            // 4. Remove previous key -> verifies strictly under k2 alone
+            delete process.env.AGENTGUARD_AUDIT_PREVIOUS_KEY;
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+            // 5. Wrong/tampered key fails closed during rotation attempt
+            process.env.AGENTGUARD_AUDIT_KEY = "unrelated_key_3_secret";
+            delete process.env.AGENTGUARD_AUDIT_PREVIOUS_KEY;
+            assert.throws(() => rotateSqliteAuditCheckpointKey({ dbInstance: db }), /mismatch|verify/i);
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+
+        const secDoc = fs.readFileSync("SECURITY.md", "utf8");
+        assert.match(secDoc, /AGENTGUARD_AUDIT_PREVIOUS_KEY/);
+        assert.match(secDoc, /audit:rotate/);
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        assert.equal(Boolean(pkg.scripts?.["audit:rotate"]), true);
+    });
+
     it("AG-045: includes OSS governance templates, Dependabot, CODEOWNERS, STRIDE threat model, and config reference", () => {
         const requiredFiles = [
             "CONTRIBUTING.md",

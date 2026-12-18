@@ -12,6 +12,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | --- | --- | --- | --- |
 | `AGENTGUARD_ADMIN_KEY` | *(unset)* | Non-empty string (must differ from `AGENTGUARD_API_KEY`) | Master secret for `/admin/*`, `/admin/health`, and `X-Admin-Key` / `Authorization: Bearer`. Server refuses startup if equal to `AGENTGUARD_API_KEY`. |
 | `AGENTGUARD_AUDIT_KEY` | *(required in `NODE_ENV=production`)* | Non-empty secret string | HMAC-SHA256 key used to sign and verify audit retention-pruning checkpoints (`audit_chain_checkpoints`). Non-production falls back to `AGENTGUARD_AUDIT_CHECKPOINT_KEY` or `AGENTGUARD_ADMIN_KEY`. |
+| `AGENTGUARD_AUDIT_PREVIOUS_KEY` | *(unset)* | Non-empty secret string | Optional previous audit key accepted during verification and `npm run audit:rotate` checkpoint re-signing across rolling key rotation. |
 | `AGENTGUARD_AUDIT_CHECKPOINT_KEY` | *(legacy non-prod alias)* | Non-empty secret string | Non-production fallback alias for `AGENTGUARD_AUDIT_KEY`. |
 | `AGENTGUARD_API_KEY` | *(unset)* | Non-empty string | Single-instance master MCP key for `/mcp`, `/sse`, `/messages`. Refused if equal to `AGENTGUARD_ADMIN_KEY`. |
 | `AGENTGUARD_DEV_MODE` | `"false"` | `"true"` \| `"false"` | Enables unauthenticated local dev access **only** when keys are unset and bound strictly to loopback (`127.0.0.1` / `localhost` / `::1`) with local `Host`/`Origin` validation. |
