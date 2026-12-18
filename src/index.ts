@@ -855,7 +855,37 @@ const adminRateLimiter = rateLimit({
 
 app.use("/admin", adminRateLimiter);
 
-// Serve standalone Admin Console HTML with route-specific CSP (only if admin key is set OR explicit localhost dev mode)
+// Serve standalone Admin Console HTML/CSS/JS with strict CSP (no 'unsafe-inline')
+app.get("/admin/app.css", (req: Request, res: Response) => {
+    const adminConfigured = Boolean(process.env.AGENTGUARD_ADMIN_KEY?.trim());
+    if (!adminConfigured && !isDevLocalhostAllowed(req)) {
+        res.status(401).json({
+            error: "Unauthorized",
+            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    res.setHeader("Content-Type", "text/css; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.sendFile(path.resolve(__dirname, "..", "public", "admin.css"));
+});
+
+app.get("/admin/app.js", (req: Request, res: Response) => {
+    const adminConfigured = Boolean(process.env.AGENTGUARD_ADMIN_KEY?.trim());
+    if (!adminConfigured && !isDevLocalhostAllowed(req)) {
+        res.status(401).json({
+            error: "Unauthorized",
+            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.sendFile(path.resolve(__dirname, "..", "public", "admin.js"));
+});
+
 app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
     const adminConfigured = Boolean(process.env.AGENTGUARD_ADMIN_KEY?.trim());
     if (!adminConfigured && !isDevLocalhostAllowed(req)) {
@@ -871,7 +901,7 @@ app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
         const adminPath = path.resolve(__dirname, "..", "public", "admin.html");
         res.setHeader(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' http: https:; img-src 'self' data:;"
+            "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; connect-src 'self'; img-src 'self' data:;"
         );
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         res.setHeader("Pragma", "no-cache");

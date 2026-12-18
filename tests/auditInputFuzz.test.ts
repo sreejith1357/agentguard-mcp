@@ -103,10 +103,10 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         );
     });
 
-    it("verifies escapeHtml in public/admin.html neutralizes arbitrary XSS characters", () => {
-        const html = fs.readFileSync("public/admin.html", "utf8");
-        const fnMatch = html.match(/function escapeHtml\(val\)\s*\{[\s\S]*?\n\s{4}\}/);
-        assert.ok(fnMatch, "escapeHtml helper not found in public/admin.html");
+    it("verifies escapeHtml in public/admin.js neutralizes arbitrary XSS characters", () => {
+        const js = fs.readFileSync("public/admin.js", "utf8");
+        const fnMatch = js.match(/function escapeHtml\(val\)\s*\{[\s\S]*?\n\}/);
+        assert.ok(fnMatch, "escapeHtml helper not found in public/admin.js");
         const ctx: Record<string, any> = {};
         vm.runInNewContext(fnMatch![0], ctx);
         const escapeHtml = ctx.escapeHtml as (v: unknown) => string;

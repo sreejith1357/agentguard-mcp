@@ -380,13 +380,19 @@ describe("MCP Server End-to-End Integration", () => {
         });
         assert.equal(adminHtmlRes.status, 200);
         const htmlText = await adminHtmlRes.text();
-        assert.ok(htmlText.includes("escapeHtml"));
-        assert.ok(adminHtmlRes.headers.get("content-security-policy")?.includes("unsafe-inline"));
+        const csp = adminHtmlRes.headers.get("content-security-policy") || "";
+        assert.equal(csp.includes("unsafe-inline"), false, `Admin CSP must not allow unsafe-inline, got: ${csp}`);
+        assert.ok(csp.includes("script-src 'self'"), `Expected script-src 'self', got: ${csp}`);
+        assert.equal(/<script(?![^>]*\bsrc=)/i.test(htmlText), false, "admin.html must not contain inline <script>");
+        assert.equal(/\son(click|change|submit|input)=/i.test(htmlText), false, "admin.html must not contain inline event handlers");
 
-        // Verify inline <script> inside admin.html has zero syntax errors
-        const scriptMatch = htmlText.match(/<script>([\s\S]*)<\/script>/);
-        assert.ok(scriptMatch && scriptMatch[1], "admin.html should contain inline script");
-        new Function(scriptMatch[1]);
+        const appJsRes = await fetch(`${baseUrl}/admin/app.js`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(appJsRes.status, 200);
+        const appJsText = await appJsRes.text();
+        assert.ok(appJsText.includes("escapeHtml"));
+        new Function(appJsText);
     });
 
     it("supports concurrent /mcp calls and SSE transport (/sse + /messages)", async () => {
