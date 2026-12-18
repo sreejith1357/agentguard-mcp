@@ -367,7 +367,14 @@ export async function deliverWebhookWithRetry(
         data: payload,
     });
     const signingSecret = decryptWebhookSecret(wh.secret);
+    const includeLegacyV1 = (process.env.WEBHOOK_SIGNATURE_V1 || "true").trim().toLowerCase() !== "false";
     const signatureV2 = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
+    const signatureV1 = includeLegacyV1
+        ? crypto.createHmac("sha256", signingSecret).update(body).digest("hex")
+        : null;
+    const signatureHeader = signatureV1
+        ? `t=${timestampSec},v2=${signatureV2},v1=${signatureV1}`
+        : `t=${timestampSec},v2=${signatureV2}`;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
@@ -379,7 +386,7 @@ export async function deliverWebhookWithRetry(
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
                     "X-AgentGuard-Signature-Version": "v2",
-                    "X-AgentGuard-Signature": `t=${timestampSec},v2=${signatureV2}`,
+                    "X-AgentGuard-Signature": signatureHeader,
                 },
                 body,
                 timeoutMs: 5000,

@@ -654,6 +654,47 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 true
             );
 
+            // Same default delivery must satisfy BOTH an old v1-only verifier (HMAC over body) and v2 verifier
+            const legacyV1Verify = (rawBody: string, sigHeader: string, plainSecret: string): boolean => {
+                const parts = Object.fromEntries(sigHeader.split(",").map((s) => s.split("=")));
+                if (!parts.v1) return false;
+                const expected = crypto.createHmac("sha256", plainSecret).update(rawBody).digest("hex");
+                return parts.v1 === expected;
+            };
+            assert.equal(
+                legacyV1Verify((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret),
+                true,
+                "Old v1-only verifier must pass on default dual-signed webhook delivery"
+            );
+
+            // WEBHOOK_SIGNATURE_V1=false disables legacy v1 tag while retaining v2
+            const prevV1Flag = process.env.WEBHOOK_SIGNATURE_V1;
+            process.env.WEBHOOK_SIGNATURE_V1 = "false";
+            try {
+                const deliveredV2Only = await deliverWebhookWithRetry(
+                    { ...unmasked, url: `http://127.0.0.1:${hookPort}/v2only` },
+                    "circuit.tripped",
+                    { ok: true },
+                    { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
+                );
+                assert.equal(deliveredV2Only, true);
+                assert.equal(legacyV1Verify((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret), false);
+                assert.equal(
+                    webhookDisp.verifyWebhookSignature(
+                        (hookSrv as any).lastBody,
+                        (hookSrv as any).lastSig,
+                        created.secret,
+                        300,
+                        undefined,
+                        (hookSrv as any).lastSigVersion
+                    ),
+                    true
+                );
+            } finally {
+                if (prevV1Flag === undefined) delete process.env.WEBHOOK_SIGNATURE_V1;
+                else process.env.WEBHOOK_SIGNATURE_V1 = prevV1Flag;
+            }
+
             // Legacy plaintext row migration (idempotent — no double encryption)
             const legacyId = `wh_legacy_${Date.now()}`;
             const legacySecret = "whsec_legacy_plaintext_secret_987654";

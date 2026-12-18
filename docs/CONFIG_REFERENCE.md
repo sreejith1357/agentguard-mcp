@@ -17,6 +17,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `AGENTGUARD_WEBHOOK_KEK` | *(unset)* | Non-empty secret string | AES-256-GCM Key Encryption Key for encrypting `webhooks.secret` at rest. |
 | `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` | *(unset)* | Non-empty secret string | Optional previous KEK consulted as read fallback during rolling webhook key rotation (`KEK_1 -> KEK_2`). |
 | `AGENTGUARD_WEBHOOK_SECRET_KEY` | *(unset)* | Non-empty secret string | Legacy fallback alias for `AGENTGUARD_WEBHOOK_KEK` if `AGENTGUARD_WEBHOOK_KEK` is unset. |
+| `WEBHOOK_SIGNATURE_V1` | `"true"` | `"true"` \| `"false"` | Emits both `v2` (`${t}.${body}`) and legacy `v1` (`body`) tags in `X-AgentGuard-Signature` by default; set `"false"` to disable `v1`. |
 | `CORS_ORIGIN` | `false` *(disabled)* | Comma-separated origins or `"false"` | Configures Express CORS `origin`. Disabled (`false`) by default in all environments, including dev mode. |
 | `TRUST_PROXY` | `false` *(HTTPS/HTTP default)* | `"true"`, `"false"`, or integer `[0, 10]` | Express `trust proxy` hops setting (`parseEnvInt` range `0..10` when numeric; defaults to `false`). |
 | `API_KEY_CACHE_TTL_MS` | `5000` | Integer `[0, 60000]` | In-memory API key lookup cache TTL (ms). Set `0` to disable caching for immediate revocation visibility. |
