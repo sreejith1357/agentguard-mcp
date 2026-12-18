@@ -154,6 +154,9 @@ export function checkPythonPackages(cwd = process.cwd(), { requirePython = false
             .map((l) => l.trim())
             .filter(Boolean);
         assertValidPackEntries("python sdist", sdistFiles);
+        if (!sdistFiles.some((f) => f.endsWith("/LICENSE")) || !sdistFiles.some((f) => f.endsWith("/NOTICE"))) {
+            throw new Error("python sdist must include LICENSE and NOTICE");
+        }
 
         const wheelListRaw = execFileSync(
             "python3",
@@ -169,6 +172,9 @@ export function checkPythonPackages(cwd = process.cwd(), { requirePython = false
             .map((l) => l.trim())
             .filter(Boolean);
         assertValidPackEntries("python wheel", wheelFiles);
+        if (!wheelFiles.some((f) => /(?:^|\/)LICENSE$/.test(f)) || !wheelFiles.some((f) => /(?:^|\/)NOTICE$/.test(f))) {
+            throw new Error("python wheel must include LICENSE and NOTICE");
+        }
 
         return { skipped: false, sdistFiles, wheelFiles, sdistName, wheelName };
     } finally {

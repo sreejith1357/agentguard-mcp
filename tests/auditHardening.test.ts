@@ -740,9 +740,23 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.throws(() => assertValidPackEntries("test-pkg", ["dist/index.js", forbidden]), /forbidden/i);
         }
 
-        // Check Python sdist + wheel archives built cleanly without tests/
+        // Check Python sdist + wheel archives built cleanly without tests/ and include LICENSE + NOTICE
         const manifestIn = fs.existsSync("sdk/python/MANIFEST.in") ? fs.readFileSync("sdk/python/MANIFEST.in", "utf8") : "";
         assert.match(manifestIn, /prune tests/);
+        const pyToml = fs.readFileSync("sdk/python/pyproject.toml", "utf8");
+        assert.match(pyToml, /license-files\s*=\s*\[[^\]]*LICENSE[^\]]*NOTICE/);
+        assert.equal(fs.existsSync("sdk/python/LICENSE"), true, "sdk/python/LICENSE must exist");
+        assert.equal(fs.existsSync("sdk/python/NOTICE"), true, "sdk/python/NOTICE must exist");
+        assert.equal(fs.readFileSync("sdk/python/LICENSE", "utf8"), fs.readFileSync("LICENSE", "utf8"));
+        assert.equal(fs.readFileSync("sdk/python/NOTICE", "utf8"), fs.readFileSync("NOTICE", "utf8"));
+
+        const { checkPythonPackages } = await import("../scripts/check-packaging.mjs");
+        const pyPkg = checkPythonPackages(process.cwd(), { requirePython: true });
+        assert.equal(pyPkg.skipped, false);
+        assert.ok(pyPkg.sdistFiles!.some((f: string) => f.endsWith("/LICENSE")), "Python sdist must include LICENSE");
+        assert.ok(pyPkg.sdistFiles!.some((f: string) => f.endsWith("/NOTICE")), "Python sdist must include NOTICE");
+        assert.ok(pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)LICENSE$/.test(f)), "Python wheel must include LICENSE");
+        assert.ok(pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)NOTICE$/.test(f)), "Python wheel must include NOTICE");
 
         // Simulate build failure on a temp package containing forbidden files in package.json files[]
         const tmpPkgDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-pack-fail-"));

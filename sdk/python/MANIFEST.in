@@ -1,4 +1,4 @@
-include README.md pyproject.toml
+include README.md pyproject.toml LICENSE NOTICE
 recursive-include agentguard *.py
 prune tests
 prune load-test

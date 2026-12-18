@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +9,7 @@ description = "Official Python Client SDK for AgentGuard MCP — Agent Reliabili
 readme = "README.md"
 requires-python = ">=3.8"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [
     {name = "Sreejith", email = "sjith310@gmail.com"}
 ]
