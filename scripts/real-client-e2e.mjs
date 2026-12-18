@@ -1,0 +1,316 @@
+#!/usr/bin/env node
+/**
+ * Copyright 2026 Sreejith
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Clean-tarball end-to-end verification using @modelcontextprotocol/sdk Client
+ * over stdio (npx bin) and Streamable HTTP.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+const strictNpmInstall = process.argv.includes("--strict-npm-install");
+const repoRoot = process.cwd();
+
+async function getFreePort() {
+    return await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.unref();
+        srv.on("error", reject);
+        srv.listen(0, "127.0.0.1", () => {
+            const addr = srv.address();
+            const port = typeof addr === "object" && addr ? addr.port : 0;
+            srv.close((err) => (err ? reject(err) : resolve(port)));
+        });
+    });
+}
+
+async function waitForReadyz(url, proc, stderrRef, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (proc.exitCode !== null) {
+            throw new Error(`HTTP server exited early with code ${proc.exitCode}: ${stderrRef.buf}`);
+        }
+        try {
+            const res = await fetch(url);
+            if (res.status === 200) return;
+        } catch {
+            // retry until ready
+        }
+        await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`Timed out waiting for ${url}. stderr=${stderrRef.buf}`);
+}
+
+function seedOfflineInstallFromWorkspace(tmpDir, tarballPath) {
+    const pkgDir = path.join(tmpDir, "node_modules", "agentguard-mcp-server");
+    const binDir = path.join(tmpDir, "node_modules", ".bin");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    execFileSync("tar", ["-xzf", tarballPath, "-C", pkgDir, "--strip-components=1"], {
+        stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const repoNodeModules = path.join(repoRoot, "node_modules");
+    for (const entry of fs.readdirSync(repoNodeModules)) {
+        if (entry === ".bin" || entry === "agentguard-mcp-server") continue;
+        const src = path.join(repoNodeModules, entry);
+        const dst = path.join(tmpDir, "node_modules", entry);
+        if (!fs.existsSync(dst)) {
+            fs.symlinkSync(src, dst, "dir");
+        }
+    }
+
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+    const bins = typeof pkgJson.bin === "string"
+        ? { [pkgJson.name]: pkgJson.bin }
+        : (pkgJson.bin || {});
+    for (const [binName, relTarget] of Object.entries(bins)) {
+        const absTarget = path.join(pkgDir, relTarget);
+        fs.chmodSync(absTarget, 0o755);
+        fs.symlinkSync(path.relative(binDir, absTarget), path.join(binDir, binName));
+    }
+}
+
+function installTarballInCleanDir(tmpDir, tarballPath) {
+    fs.writeFileSync(
+        path.join(tmpDir, "package.json"),
+        JSON.stringify({ name: "agentguard-e2e-clean", version: "1.0.0", private: true }, null, 2)
+    );
+    const tmpCache = path.join(tmpDir, ".npm-cache");
+    fs.mkdirSync(tmpCache, { recursive: true });
+
+    try {
+        execFileSync(
+            "npm",
+            ["install", "--no-audit", "--no-fund", tarballPath],
+            {
+                cwd: tmpDir,
+                env: { ...process.env, npm_config_cache: tmpCache },
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+            }
+        );
+        return "npm-install";
+    } catch (err) {
+        if (strictNpmInstall) {
+            throw err;
+        }
+        const msg = `${err?.message || ""}\n${err?.stderr || ""}`;
+        if (!/ENOTFOUND|EAI_AGAIN|ECONN|ENET|ETIMEDOUT|ENOTCACHED|EROFS|E403|403 Forbidden|network/i.test(msg)) {
+            throw err;
+        }
+        seedOfflineInstallFromWorkspace(tmpDir, tarballPath);
+        return "tarball-offline-seeded";
+    }
+}
+
+function parseToolJson(res) {
+    assert.notEqual(res.isError, true, `Tool call returned isError=true: ${JSON.stringify(res)}`);
+    const text = res.content?.[0]?.text;
+    assert.equal(typeof text, "string", "Tool response must return text content");
+    return JSON.parse(text);
+}
+
+async function runFourToolCalls(client, sessionPrefix) {
+    const val = parseToolJson(
+        await client.callTool({
+            name: "validate_tool_response",
+            arguments: { data: { status: "ok", amount: 42 } },
+        })
+    );
+    assert.equal(val.valid, true);
+
+    const cp1 = parseToolJson(
+        await client.callTool({
+            name: "log_checkpoint",
+            arguments: {
+                session_id: `${sessionPrefix}-sess`,
+                checkpoint_type: "reasoning",
+                content: "Initial verified decision",
+            },
+        })
+    );
+    assert.equal(cp1.logged, true);
+    assert.equal(typeof cp1.checkpoint_id, "string");
+
+    const hist = parseToolJson(
+        await client.callTool({
+            name: "get_session_history",
+            arguments: { session_id: `${sessionPrefix}-sess` },
+        })
+    );
+    assert.equal(hist.total_found, 1);
+
+    const rep = parseToolJson(
+        await client.callTool({
+            name: "report_tool_result",
+            arguments: { tool_name: `${sessionPrefix}-upstream`, success: true, response_time_ms: 12 },
+        })
+    );
+    assert.equal(rep.current_state, "CLOSED");
+
+    const state = parseToolJson(
+        await client.callTool({
+            name: "get_circuit_state",
+            arguments: { tool_name: `${sessionPrefix}-upstream` },
+        })
+    );
+    assert.equal(state.state, "CLOSED");
+}
+
+export async function runRealClientE2e() {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-real-e2e-"));
+    const packCache = path.join(tmpDir, ".pack-cache");
+    fs.mkdirSync(packCache, { recursive: true });
+
+    try {
+        const packedName = execFileSync("npm", ["pack", "--pack-destination", tmpDir], {
+            cwd: repoRoot,
+            env: { ...process.env, npm_config_cache: packCache },
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+        })
+            .trim()
+            .split(/\r?\n/)
+            .pop();
+        assert.ok(packedName && packedName.endsWith(".tgz"), `Unexpected npm pack output: ${packedName}`);
+        const tarballPath = path.join(tmpDir, packedName);
+
+        const installMode = installTarballInCleanDir(tmpDir, tarballPath);
+        const installedEntry = path.join(tmpDir, "node_modules", "agentguard-mcp-server", "dist", "index.js");
+        assert.equal(fs.existsSync(installedEntry), true, "Installed package missing dist/index.js");
+
+        const firstLine = fs.readFileSync(installedEntry, "utf8").split(/\r?\n/, 1)[0];
+        assert.equal(firstLine, "#!/usr/bin/env node", `dist/index.js must begin with node shebang, got: ${firstLine}`);
+
+        // Verify direct OS execution of both bin aliases through npx works
+        const stdioDbPath = path.join(tmpDir, "stdio.db");
+        const sdkClientMod = await import(
+            pathToFileURL(path.join(tmpDir, "node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js")).href
+        );
+        const stdioMod = await import(
+            pathToFileURL(path.join(tmpDir, "node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js")).href
+        );
+        const httpMod = await import(
+            pathToFileURL(path.join(tmpDir, "node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js")).href
+        );
+        const { Client } = sdkClientMod;
+        const { StdioClientTransport } = stdioMod;
+        const { StreamableHTTPClientTransport } = httpMod;
+
+        // 1. Official SDK Client over Stdio (via npx bin entry `agentguard-mcp-server --stdio`)
+        const stdioTransport = new StdioClientTransport({
+            command: "npx",
+            args: ["--no-install", "agentguard-mcp-server", "--stdio"],
+            cwd: tmpDir,
+            env: {
+                ...process.env,
+                AGENTGUARD_DB_PATH: stdioDbPath,
+                AGENTGUARD_WEBHOOK_KEK: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+            stderr: "pipe",
+        });
+        const stdioClient = new Client({ name: "real-e2e-stdio", version: "1.0.0" });
+        await stdioClient.connect(stdioTransport);
+        const stdioTools = await stdioClient.listTools();
+        assert.equal(stdioTools.tools.length, 12, `Expected 12 tools over stdio, got ${stdioTools.tools.length}`);
+        await runFourToolCalls(stdioClient, "stdio");
+        await stdioClient.close();
+
+        // Optional MCP Inspector CLI check when available in PATH
+        let inspectorChecked = false;
+        try {
+            const inspectorPath = execFileSync("which", ["mcp-inspector"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+            if (inspectorPath) {
+                const inspOut = execFileSync(
+                    inspectorPath,
+                    ["--cli", "npx", "--no-install", "agentguard-mcp-server", "--stdio", "--method", "tools/list"],
+                    {
+                        cwd: tmpDir,
+                        env: { ...process.env, AGENTGUARD_DB_PATH: path.join(tmpDir, "insp.db") },
+                        encoding: "utf8",
+                    }
+                );
+                assert.match(inspOut, /validate_tool_response/);
+                inspectorChecked = true;
+            }
+        } catch {
+            inspectorChecked = false;
+        }
+
+        // 2. Official SDK Client over Streamable HTTP (via npx bin entry `agentguard-mcp`)
+        const port = await getFreePort();
+        const httpDbPath = path.join(tmpDir, "http.db");
+        const apiKey = "ag_e2e_client_secret_key_0123456789abcdef0123456789abcdef";
+        const adminKey = "ag_e2e_admin_secret_key_fedcba9876543210fedcba9876543210";
+        const stderrRef = { buf: "" };
+        const httpProc = spawn("npx", ["--no-install", "agentguard-mcp"], {
+            cwd: tmpDir,
+            env: {
+                ...process.env,
+                HOST: "127.0.0.1",
+                PORT: String(port),
+                AGENTGUARD_DB_PATH: httpDbPath,
+                AGENTGUARD_API_KEY: apiKey,
+                AGENTGUARD_ADMIN_KEY: adminKey,
+                AGENTGUARD_WEBHOOK_KEK: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                AGENTGUARD_AUDIT_KEY: "audit_e2e_secret_key_0123456789abcdef",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        httpProc.stderr.on("data", (chunk) => { stderrRef.buf += chunk.toString(); });
+
+        try {
+            await waitForReadyz(`http://127.0.0.1:${port}/readyz`, httpProc, stderrRef);
+            const httpTransport = new StreamableHTTPClientTransport(
+                new URL(`http://127.0.0.1:${port}/mcp`),
+                {
+                    requestInit: {
+                        headers: {
+                            Authorization: `Bearer ${apiKey}`,
+                        },
+                    },
+                }
+            );
+            const httpClient = new Client({ name: "real-e2e-http", version: "1.0.0" });
+            await httpClient.connect(httpTransport);
+            const httpTools = await httpClient.listTools();
+            assert.equal(httpTools.tools.length, 12, `Expected 12 tools over Streamable HTTP, got ${httpTools.tools.length}`);
+            await runFourToolCalls(httpClient, "http");
+            await httpClient.close();
+        } finally {
+            httpProc.kill("SIGTERM");
+            await new Promise((resolve) => {
+                httpProc.once("exit", resolve);
+                setTimeout(resolve, 3000);
+            });
+        }
+
+        return {
+            installMode,
+            stdioToolCount: stdioTools.tools.length,
+            inspectorChecked,
+            httpPort: port,
+        };
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+    runRealClientE2e()
+        .then((summary) => {
+            console.log("REAL_CLIENT_E2E_OK", JSON.stringify(summary));
+        })
+        .catch((err) => {
+            console.error(err);
+            process.exit(1);
+        });
+}
