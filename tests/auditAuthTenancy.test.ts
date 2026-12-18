@@ -414,10 +414,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.ok(blocked.every((r) => JSON.parse(r.text).reason === "monthly_quota_exceeded"));
 
         const monthKey = new Date().toISOString().slice(0, 7);
-        const bucket = db
-            .prepare("SELECT count FROM rate_limit_buckets WHERE tenant_id = ?")
-            .get(`__quota:${tidA}:${monthKey}`) as { count: number } | undefined;
-        assert.ok((bucket?.count ?? 0) <= limit, `Reserved bucket count ${bucket?.count} exceeded limit ${limit}`);
+        const quotaRow = db
+            .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
+            .get(tidA, monthKey) as { count: number } | undefined;
+        assert.ok((quotaRow?.count ?? 0) <= limit, `Reserved quota count ${quotaRow?.count} exceeded limit ${limit}`);
 
         // Two-tenant regression: Tenant B remains completely unaffected
         const bRes = await callToolAs(keyB, "get_circuit_state", { tool_name: "quota_probe" });

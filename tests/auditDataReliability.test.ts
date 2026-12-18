@@ -460,6 +460,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.2.3_sliding_outlier_window",
                 "3.2.4_audit_log_hash_chain",
                 "3.2.5_audit_chain_checkpoints",
+                "3.2.6_tenant_monthly_quotas",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -675,7 +676,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
@@ -1019,6 +1020,99 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         } finally {
             factory.cbRepo = origCb;
             factory.baselineRepo = origBase;
+        }
+    });
+
+    it("uses tenant_monthly_quotas single UPSERT without call_logs table scan, backfills in migration, and defaults CALL_LOG_TTL_DAYS=14", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+        const { execFileSync } = await import("node:child_process");
+
+        const tmpDb = path.join(os.tmpdir(), `agentguard-quota-perf-${Date.now()}.db`);
+        const seedDb = new Database(tmpDb);
+        const monthKey = new Date().toISOString().slice(0, 7);
+        const now = new Date().toISOString();
+        seedDb.exec(`
+            CREATE TABLE tenants (
+                tenant_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                plan TEXT NOT NULL DEFAULT 'free',
+                monthly_quota INTEGER NOT NULL DEFAULT 1000,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                env TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                response_time_ms REAL,
+                error_code TEXT,
+                called_at TEXT NOT NULL,
+                month_key TEXT NOT NULL
+            );
+        `);
+        seedDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 100, 'active', ?)").run("q-legacy", "Legacy Q", now);
+        const insLog = seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'detect_anomaly', 1, 5, NULL, ?, ?)");
+        for (let i = 0; i < 3; i++) insLog.run("q-legacy", now, monthKey);
+        seedDb.close();
+
+        const checkScript = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository } = await import("./src/repositories/factory.js");
+            const { runDatabaseMaintenance } = await import("./src/utils/maintenance.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const repo = getControlPlaneRepository();
+
+            // 1. Migration backfilled tenant_monthly_quotas from existing call_logs
+            const qRow = db.prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?").get("q-legacy", ${JSON.stringify(monthKey)});
+            assert.equal(qRow?.count, 3, "Expected migration 3.2.6_tenant_monthly_quotas to backfill 3 existing call_logs");
+
+            // 2. EXPLAIN QUERY PLAN for quota UPSERT and lookup must not SCAN
+            const upsertPlan = db.prepare(\`
+                EXPLAIN QUERY PLAN
+                INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(tenant_id, month_key) DO UPDATE SET
+                    count = tenant_monthly_quotas.count + excluded.count
+                WHERE tenant_monthly_quotas.count + excluded.count <= ?
+                RETURNING count
+            \`).all("q-legacy", ${JSON.stringify(monthKey)}, 1, 100);
+            const lookupPlan = db.prepare("EXPLAIN QUERY PLAN SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?").all("q-legacy", ${JSON.stringify(monthKey)});
+            const allDetails = [...upsertPlan, ...lookupPlan].map((r) => String(r.detail || "")).join(" | ");
+            assert.equal(/\\bSCAN\\b/i.test(allDetails), false, "Unexpected SCAN in quota EXPLAIN QUERY PLAN: " + allDetails);
+
+            // 3. Atomic reserve respects backfilled count (3) up to quota 5
+            assert.deepEqual(repo.consumeMonthlyQuotaUnit("q-legacy", ${JSON.stringify(monthKey)}, 2, 5), { allowed: true, countAfter: 5 });
+            assert.deepEqual(repo.consumeMonthlyQuotaUnit("q-legacy", ${JSON.stringify(monthKey)}, 1, 5), { allowed: false, countAfter: 5 });
+
+            // 4. Default CALL_LOG_TTL_DAYS is 14 (prunes 15-day-old logs, keeps 10-day-old logs)
+            const old15 = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+            const recent10 = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+            const ins = db.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES ('q-legacy', 'p', 'prod', 'health_check', 1, 1, NULL, ?, ?)");
+            ins.run(old15, old15.slice(0, 7));
+            ins.run(recent10, recent10.slice(0, 7));
+            await runDatabaseMaintenance();
+            const remOld = db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE called_at = ?").get(old15).cnt;
+            const remRecent = db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE called_at = ?").get(recent10).cnt;
+            assert.equal(remOld, 0, "Expected 15-day-old call_log pruned under default CALL_LOG_TTL_DAYS=14");
+            assert.equal(remRecent, 1, "Expected 10-day-old call_log retained under default CALL_LOG_TTL_DAYS=14");
+            console.log(JSON.stringify({ ok: true, eqp: lookupPlan.map((r) => r.detail) }));
+        `;
+
+        try {
+            const env = { ...process.env, AGENTGUARD_DB_PATH: tmpDb };
+            delete env.CALL_LOG_TTL_DAYS;
+            const out = execFileSync(process.execPath, ["--import", "tsx", "-e", checkScript], { env, encoding: "utf8" });
+            assert.match(out, /"ok":true/);
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
         }
     });
 });

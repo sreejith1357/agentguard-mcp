@@ -195,6 +195,7 @@ describe("PostgreSQL Repository Implementation", () => {
         const tenants = new Map<string, any>();
         const apiKeys = new Map<string, any>();
         const buckets = new Map<string, { window_start: number; count: number }>();
+        const monthlyQuotas = new Map<string, number>();
         const callLogs: any[] = [];
         const webhooks = new Map<string, any>();
         const deliveries: any[] = [];
@@ -267,6 +268,19 @@ describe("PostgreSQL Repository Implementation", () => {
                 if (text.includes("SELECT window_start, count FROM rate_limit_buckets")) {
                     const row = buckets.get(String(values[0]));
                     return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (text.includes("INSERT INTO tenant_monthly_quotas")) {
+                    const [tid, monthKey, units, quota] = values as [string, string, number, number];
+                    const qKey = `${tid}:${monthKey}`;
+                    const cur = monthlyQuotas.get(qKey) ?? 0;
+                    if (cur + units > quota) return { rows: [], rowCount: 0 };
+                    monthlyQuotas.set(qKey, cur + units);
+                    return { rows: [{ count: cur + units }], rowCount: 1 };
+                }
+                if (text.includes("SELECT count FROM tenant_monthly_quotas")) {
+                    const qKey = `${values[0]}:${values[1]}`;
+                    const cur = monthlyQuotas.get(qKey);
+                    return { rows: cur !== undefined ? [{ count: cur }] : [], rowCount: cur !== undefined ? 1 : 0 };
                 }
                 if (text.includes("INSERT INTO call_logs")) {
                     callLogs.push({
@@ -354,6 +368,11 @@ describe("PostgreSQL Repository Implementation", () => {
         assert.equal(rl1.countAfter, 2);
         assert.equal(rl2.allowed, false);
         assert.equal(rl2.countAfter, 2);
+
+        const q1 = await cpRepo.consumeMonthlyQuotaUnit("pg-tenant", now.slice(0, 7), 2, 3);
+        const q2 = await cpRepo.consumeMonthlyQuotaUnit("pg-tenant", now.slice(0, 7), 2, 3);
+        assert.deepEqual(q1, { allowed: true, countAfter: 2 });
+        assert.deepEqual(q2, { allowed: false, countAfter: 2 });
 
         await cpRepo.insertCallLog({
             tenant_id: "pg-tenant",

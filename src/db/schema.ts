@@ -391,6 +391,16 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             `);
 
             database.exec(`
+                CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
+                    tenant_id TEXT NOT NULL,
+                    month_key TEXT NOT NULL,
+                    count     INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, month_key),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+            `);
+
+            database.exec(`
                 CREATE TABLE IF NOT EXISTS api_keys (
                     id           TEXT PRIMARY KEY,
                     tenant_id    TEXT NOT NULL,
@@ -759,6 +769,35 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     hmac_signature         TEXT NOT NULL DEFAULT '',
                     updated_at             TEXT NOT NULL
                 );
+            `);
+        },
+    },
+    {
+        version: "3.2.6_tenant_monthly_quotas",
+        description: "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
+        up(database) {
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
+                    tenant_id TEXT NOT NULL,
+                    month_key TEXT NOT NULL,
+                    count     INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, month_key),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+            `);
+            database.exec(`
+                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                FROM call_logs
+                WHERE tenant_id IS NOT NULL AND tenant_id != '';
+            `);
+            database.exec(`
+                INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
+                SELECT tenant_id, month_key, COUNT(*)
+                FROM call_logs
+                GROUP BY tenant_id, month_key
+                ON CONFLICT(tenant_id, month_key) DO UPDATE SET
+                    count = MAX(tenant_monthly_quotas.count, excluded.count);
             `);
         },
     },

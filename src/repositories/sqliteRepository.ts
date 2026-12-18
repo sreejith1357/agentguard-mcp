@@ -822,6 +822,19 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    private stmtReserveMonthlyQuota = db.prepare<[string, string, number, number], { count: number }>(`
+        INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
+        VALUES (?, ?, ?)
+        ON CONFLICT(tenant_id, month_key) DO UPDATE SET
+            count = tenant_monthly_quotas.count + excluded.count
+        WHERE tenant_monthly_quotas.count + excluded.count <= ?
+        RETURNING count
+    `);
+
+    private stmtGetMonthlyQuotaCount = db.prepare<[string, string], { count: number }>(
+        "SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?"
+    );
+
     verifyApiKeyByHash(keyHash: string): ControlPlaneVerifiedKey | null {
         const row = db.prepare(`
             SELECT k.id as key_id, k.tenant_id, t.plan, t.monthly_quota, t.status, k.expires_at, k.scopes_json
@@ -940,6 +953,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             db.prepare("DELETE FROM webhook_deliveries WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM webhooks WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM api_keys WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM tenant_monthly_quotas WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ? OR tenant_id LIKE ?").run(tenant_id, `__quota:${tenant_id}:%`);
             return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);
         });
@@ -1023,40 +1037,16 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         units: number,
         monthlyQuota: number
     ): { allowed: boolean; countAfter: number } {
-        const bucketKey = `__quota:${tenant_id}:${monthKey}`;
-        const [yearStr, monthStr] = monthKey.split("-");
-        const monthEndMs = Date.UTC(Number(yearStr), Number(monthStr), 1);
-        let allowed = true;
-        let countAfter = units;
-
-        const tx = db.transaction(() => {
-            const existing = db
-                .prepare("SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = ?")
-                .get(bucketKey) as { window_start: number; count: number } | undefined;
-            const actualRow = db
-                .prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?")
-                .get(tenant_id, monthKey) as { cnt: number };
-
-            const bucketCount = existing && existing.window_start === monthEndMs ? existing.count : 0;
-            const currentUsed = Math.max(bucketCount, actualRow?.cnt ?? 0);
-            const projected = currentUsed + units;
-
-            if (projected > monthlyQuota) {
-                allowed = false;
-                countAfter = currentUsed;
-                return;
-            }
-
-            db.prepare(`
-                INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
-                VALUES (?, ?, ?)
-                ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
-            `).run(bucketKey, monthEndMs, projected, projected);
-            countAfter = projected;
-        });
-        tx();
-
-        return { allowed, countAfter };
+        if (units > monthlyQuota || monthlyQuota <= 0) {
+            const current = this.stmtGetMonthlyQuotaCount.get(tenant_id, monthKey);
+            return { allowed: false, countAfter: current?.count ?? 0 };
+        }
+        const reserved = this.stmtReserveMonthlyQuota.get(tenant_id, monthKey, units, monthlyQuota);
+        if (reserved) {
+            return { allowed: true, countAfter: reserved.count };
+        }
+        const current = this.stmtGetMonthlyQuotaCount.get(tenant_id, monthKey);
+        return { allowed: false, countAfter: current?.count ?? 0 };
     }
 
     clearRateLimitBuckets(): void {

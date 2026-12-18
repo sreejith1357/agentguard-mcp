@@ -19,7 +19,7 @@ export type MaintenanceResult = ControlPlaneMaintenanceResult;
  */
 export async function runDatabaseMaintenance(
     retentionDays: number = parseEnvInt("SESSION_TTL_DAYS", 30, 1),
-    callLogDays: number = parseEnvInt("CALL_LOG_TTL_DAYS", 90, 1),
+    callLogDays: number = parseEnvInt("CALL_LOG_TTL_DAYS", 14, 1),
     auditLogDays: number = parseEnvInt("AUDIT_LOG_TTL_DAYS", 180, 1)
 ): Promise<MaintenanceResult> {
     const nowMs = Date.now();

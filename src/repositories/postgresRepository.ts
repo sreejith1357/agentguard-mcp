@@ -232,6 +232,13 @@ CREATE INDEX IF NOT EXISTS idx_pg_call_logs_month ON call_logs(month_key);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tool ON call_logs(tenant_id, tool_name);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_called ON call_logs(called_at);
 
+CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
+    tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    month_key TEXT NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, month_key)
+);
+
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     tenant_id    TEXT PRIMARY KEY,
     window_start BIGINT NOT NULL,
@@ -470,6 +477,35 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
                     hmac_signature         TEXT NOT NULL DEFAULT '',
                     updated_at             TEXT NOT NULL
                 )
+            `);
+        },
+    },
+    {
+        version: "3.2.6_tenant_monthly_quotas",
+        description: "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
+        async up(exec) {
+            await exec.query(`
+                CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
+                    tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                    month_key TEXT NOT NULL,
+                    count     INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, month_key)
+                )
+            `);
+            await exec.query(`
+                INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                FROM call_logs
+                WHERE tenant_id IS NOT NULL AND tenant_id <> ''
+                ON CONFLICT (tenant_id) DO NOTHING
+            `);
+            await exec.query(`
+                INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
+                SELECT tenant_id, month_key, COUNT(*)::int
+                FROM call_logs
+                GROUP BY tenant_id, month_key
+                ON CONFLICT (tenant_id, month_key) DO UPDATE SET
+                    count = GREATEST(tenant_monthly_quotas.count, EXCLUDED.count)
             `);
         },
     },
@@ -1745,6 +1781,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             await exec.query(`DELETE FROM webhook_deliveries WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM tenant_monthly_quotas WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [tenant_id, `__quota:${tenant_id}:%`]);
             const res = await exec.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
             return (res.rowCount ?? res.rows.length) > 0;
@@ -1831,37 +1868,30 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         units: number,
         monthlyQuota: number
     ): Promise<{ allowed: boolean; countAfter: number }> {
-        const bucketKey = `__quota:${tenant_id}:${monthKey}`;
-        const [yearStr, monthStr] = monthKey.split("-");
-        const monthEndMs = Date.UTC(Number(yearStr), Number(monthStr), 1);
-
-        return await this.pool.runInTransaction(async (exec) => {
-            const forUpdate = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
-            const existingRes = await exec.query<{ window_start: string | number; count: string | number }>(
-                `SELECT window_start, count FROM rate_limit_buckets WHERE tenant_id = $1${forUpdate}`,
-                [bucketKey]
-            );
-            const actualRes = await exec.query<{ cnt: string | number }>(
-                `SELECT COUNT(*)::int AS cnt FROM call_logs WHERE tenant_id = $1 AND month_key = $2`,
+        if (units > monthlyQuota || monthlyQuota <= 0) {
+            const curRes = await this.pool.query<{ count: string | number }>(
+                `SELECT count FROM tenant_monthly_quotas WHERE tenant_id = $1 AND month_key = $2`,
                 [tenant_id, monthKey]
             );
-            const existing = existingRes.rows[0];
-            const bucketCount = existing && Number(existing.window_start) === monthEndMs ? Number(existing.count) : 0;
-            const currentUsed = Math.max(bucketCount, Number(actualRes.rows[0]?.cnt ?? 0));
-            const projected = currentUsed + units;
-
-            if (projected > monthlyQuota) {
-                return { allowed: false, countAfter: currentUsed };
-            }
-
-            await exec.query(
-                `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (tenant_id) DO UPDATE SET window_start = EXCLUDED.window_start, count = $4`,
-                [bucketKey, monthEndMs, projected, projected]
-            );
-            return { allowed: true, countAfter: projected };
-        });
+            return { allowed: false, countAfter: Number(curRes.rows[0]?.count ?? 0) };
+        }
+        const res = await this.pool.query<{ count: string | number }>(
+            `INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, month_key) DO UPDATE SET
+                 count = tenant_monthly_quotas.count + EXCLUDED.count
+             WHERE tenant_monthly_quotas.count + EXCLUDED.count <= $4
+             RETURNING count`,
+            [tenant_id, monthKey, units, monthlyQuota]
+        );
+        if (res.rows[0]) {
+            return { allowed: true, countAfter: Number(res.rows[0].count) };
+        }
+        const curRes = await this.pool.query<{ count: string | number }>(
+            `SELECT count FROM tenant_monthly_quotas WHERE tenant_id = $1 AND month_key = $2`,
+            [tenant_id, monthKey]
+        );
+        return { allowed: false, countAfter: Number(curRes.rows[0]?.count ?? 0) };
     }
 
     async clearRateLimitBuckets(): Promise<void> {
