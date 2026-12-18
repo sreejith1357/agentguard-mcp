@@ -57,5 +57,21 @@ async with AsyncAgentGuardClient(base_url="http://localhost:3000", api_key="..."
     state = await client.get_circuit_state("search_api")
 ```
 
+### Webhook Signature Verification (`v2` & `v1` Migration)
+
+```python
+from agentguard import verify_webhook_signature
+
+is_valid = verify_webhook_signature(
+    body=request.body,
+    signature_header=request.headers["X-AgentGuard-Signature"],
+    secret="whsec_...",
+    signature_version=request.headers.get("X-AgentGuard-Signature-Version"),  # "v2"
+)
+```
+
+- **v2** (`X-AgentGuard-Signature-Version: v2`, `X-AgentGuard-Signature: t=<unix>,v2=<hmac>`): Signs `f"{t}.{raw_body}"` with HMAC-SHA256 and enforces a 300-second replay window.
+- **v1 fallback**: `verify_webhook_signature` still accepts `v1=<hmac>` payloads when `signature_version` is `"v1"` or omitted so receivers can upgrade smoothly before requiring `signature_version="v2"`.
+
 ## License
 Apache License 2.0

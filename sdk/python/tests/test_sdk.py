@@ -166,5 +166,84 @@ class TestAgentGuardAsyncClient(unittest.TestCase):
             client.close()
 
 
+class TestWebhookSignatureVerification(unittest.TestCase):
+    def test_v2_verification_and_v1_backward_compat(self):
+        import hashlib
+        import hmac
+        import json
+        from agentguard import verify_webhook_signature
+
+        secret = "whsec_python_test_key"
+        body = json.dumps({"event": "circuit.tripped", "data": {"tool": "search"}})
+        now_sec = 1_700_000_000
+        sig_v2 = hmac.new(secret.encode("utf-8"), f"{now_sec}.{body}".encode("utf-8"), hashlib.sha256).hexdigest()
+        sig_legacy_v1 = hmac.new(secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        # Valid v2 with version header
+        self.assertTrue(
+            verify_webhook_signature(
+                body,
+                f"t={now_sec},v2={sig_v2}",
+                secret,
+                signature_version="v2",
+                tolerance_seconds=300,
+                now_seconds=now_sec + 60,
+            )
+        )
+        # Tampered timestamp rejected
+        self.assertFalse(
+            verify_webhook_signature(
+                body,
+                f"t={now_sec + 1},v2={sig_v2}",
+                secret,
+                signature_version="v2",
+                tolerance_seconds=300,
+                now_seconds=now_sec + 60,
+            )
+        )
+        # Expired replay rejected
+        self.assertFalse(
+            verify_webhook_signature(
+                body,
+                f"t={now_sec},v2={sig_v2}",
+                secret,
+                signature_version="v2",
+                tolerance_seconds=300,
+                now_seconds=now_sec + 301,
+            )
+        )
+        # Version downgrade mismatch rejected when X-AgentGuard-Signature-Version is v2
+        self.assertFalse(
+            verify_webhook_signature(
+                body,
+                f"t={now_sec},v1={sig_v2}",
+                secret,
+                signature_version="v2",
+                tolerance_seconds=300,
+                now_seconds=now_sec,
+            )
+        )
+        # Backward-compatible v1 (timestamped and legacy body-only)
+        self.assertTrue(
+            verify_webhook_signature(
+                body,
+                f"t={now_sec},v1={sig_v2}",
+                secret,
+                tolerance_seconds=300,
+                now_seconds=now_sec + 60,
+            )
+        )
+        self.assertTrue(
+            verify_webhook_signature(
+                body,
+                f"v1={sig_legacy_v1}",
+                secret,
+                signature_version="v1",
+                tolerance_seconds=300,
+                now_seconds=now_sec + 60,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

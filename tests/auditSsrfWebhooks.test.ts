@@ -284,6 +284,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         assert.notEqual(listed[0].secret, created.secret);
 
         let receivedSig = "";
+        let receivedSigVersion = "";
         let receivedBody = "";
         const hookSrv = http.createServer((req, res) => {
             if (req.url === "/redir-meta") {
@@ -295,6 +296,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
                 receivedSig = String(req.headers["x-agentguard-signature"] || "");
+                receivedSigVersion = String(req.headers["x-agentguard-signature-version"] || "");
                 receivedBody = Buffer.concat(chunks).toString("utf8");
                 res.writeHead(200);
                 res.end("ok");
@@ -327,9 +329,10 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
             );
             assert.equal(delivered, true);
+            assert.equal(receivedSigVersion, "v2");
             const parts = Object.fromEntries(receivedSig.split(",").map((s) => s.split("=")));
             const expectedHmac = crypto.createHmac("sha256", created.secret).update(`${parts.t}.${receivedBody}`).digest("hex");
-            assert.equal(parts.v1, expectedHmac);
+            assert.equal(parts.v2, expectedHmac);
         } finally {
             await new Promise<void>((r) => hookSrv.close(() => r()));
         }
@@ -560,21 +563,29 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         assert.equal(typeof webhookCrypto.encryptWebhookSecret, "function", "Expected encryptWebhookSecret export");
         assert.equal(typeof webhookCrypto.decryptWebhookSecret, "function", "Expected decryptWebhookSecret export");
 
-        // 1. Signature over `${t}.${body}` & timestamp tolerance verification
+        // 1. Signature v2 (`X-AgentGuard-Signature-Version: v2`, `t=...,v2=...`) + backward-compatible v1 receivers
         const secret = "whsec_ag036_test_signing_key_123456";
         const body = JSON.stringify({ event: "circuit.tripped", data: { tool: "search" } });
         const nowSec = 1_700_000_000;
         const goodSig = crypto.createHmac("sha256", secret).update(`${nowSec}.${body}`).digest("hex");
+        const legacyBodyOnlySig = crypto.createHmac("sha256", secret).update(body).digest("hex");
 
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec + 100, "v2"), true);
+        // Reject tampered timestamp even with same v2
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec + 1},v2=${goodSig}`, secret, 300, nowSec + 100, "v2"), false);
+        // Reject downgrade when header asserts v2 but payload only carries v1
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100, "v2"), false);
+        // Backward compatibility: still accept v1 (timestamped and legacy body-only) when version header is absent or v1
         assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100), true);
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `v1=${legacyBodyOnlySig}`, secret, 300, nowSec + 100, "v1"), true);
         // Reject tampered timestamp even with same v1
         assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec + 1},v1=${goodSig}`, secret, 300, nowSec + 100), false);
         // Reject stale timestamp past tolerance
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 301), false);
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec + 301, "v2"), false);
         // Reject far-future timestamp past tolerance
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec - 301), false);
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec - 301, "v2"), false);
         // Reject wrong HMAC
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${"0".repeat(64)}`, secret, 300, nowSec), false);
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${"0".repeat(64)}`, secret, 300, nowSec, "v2"), false);
 
         // 2. AES-256-GCM secret encryption at rest + plaintext row migration
         const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
@@ -586,6 +597,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
                 (hookSrv as any).lastSig = String(req.headers["x-agentguard-signature"] || "");
+                (hookSrv as any).lastSigVersion = String(req.headers["x-agentguard-signature-version"] || "");
                 (hookSrv as any).lastBody = Buffer.concat(chunks).toString("utf8");
                 res.writeHead(200);
                 res.end("ok");
@@ -629,8 +641,16 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
             );
             assert.equal(delivered, true);
+            assert.equal((hookSrv as any).lastSigVersion, "v2");
             assert.equal(
-                webhookDisp.verifyWebhookSignature((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret, 300),
+                webhookDisp.verifyWebhookSignature(
+                    (hookSrv as any).lastBody,
+                    (hookSrv as any).lastSig,
+                    created.secret,
+                    300,
+                    undefined,
+                    (hookSrv as any).lastSigVersion
+                ),
                 true
             );
 

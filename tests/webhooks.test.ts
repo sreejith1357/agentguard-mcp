@@ -21,6 +21,7 @@ describe("Webhook Security, Signing & Retries", () => {
     let port: number;
     let attempts = 0;
     let lastSignature = "";
+    let lastSignatureVersion = "";
     let lastBody = "";
 
     before(() => new Promise<void>((resolve) => {
@@ -30,6 +31,7 @@ describe("Webhook Security, Signing & Retries", () => {
             req.on("end", () => {
                 attempts += 1;
                 lastSignature = String(req.headers["x-agentguard-signature"] || "");
+                lastSignatureVersion = String(req.headers["x-agentguard-signature-version"] || "");
                 lastBody = Buffer.concat(chunks).toString("utf8");
 
                 // Fail first attempt, succeed second
@@ -104,10 +106,11 @@ describe("Webhook Security, Signing & Retries", () => {
         assert.equal(delivered, true);
         assert.equal(attempts, 2);
 
-        // Verify HMAC signature matches `${t}.${body}`
+        // Verify v2 signature version header + HMAC signature matches `${t}.${body}`
+        assert.equal(lastSignatureVersion, "v2");
         const parts = Object.fromEntries(lastSignature.split(",").map((p) => p.split("=")));
         const expectedSig = crypto.createHmac("sha256", wh.secret).update(`${parts.t}.${lastBody}`).digest("hex");
-        assert.equal(parts.v1, expectedSig);
+        assert.equal(parts.v2, expectedSig);
 
         const deliveries = listWebhookDeliveries("default-tenant", 10).filter((d) => d.webhook_id === wh.id);
         assert.equal(deliveries.length, 2);

@@ -281,38 +281,70 @@ export interface WebhookDispatchOptions {
 }
 
 /**
- * Verifies an `X-AgentGuard-Signature` header (`t=<unix_sec>,v1=<hex_hmac>`) signed over `${t}.${body}`
- * within `toleranceSeconds` (default 300s).
+ * Verifies an `X-AgentGuard-Signature` header:
+ *  - v2 (`X-AgentGuard-Signature-Version: v2`, `t=<unix_sec>,v2=<hex_hmac>`): HMAC-SHA256 over `${t}.${body}` within `toleranceSeconds`.
+ *  - v1 (`t=<unix_sec>,v1=<hex_hmac>` or legacy `v1=<hex_hmac>`): accepted when `signatureVersionHeader` is omitted or `"v1"`
+ *    for receiver backward compatibility during v1 -> v2 migration.
  */
 export function verifyWebhookSignature(
     body: string,
     signatureHeader: string,
     secret: string,
     toleranceSeconds: number = 300,
-    nowSeconds: number = Math.floor(Date.now() / 1000)
+    nowSeconds: number = Math.floor(Date.now() / 1000),
+    signatureVersionHeader?: string
 ): boolean {
     if (!signatureHeader || !secret) return false;
+    const reqVersion = signatureVersionHeader?.trim().toLowerCase();
+    if (reqVersion && reqVersion !== "v1" && reqVersion !== "v2") {
+        return false;
+    }
+
     const parts: Record<string, string> = {};
     for (const segment of signatureHeader.split(",")) {
         const eqIdx = segment.indexOf("=");
         if (eqIdx <= 0) continue;
         parts[segment.slice(0, eqIdx).trim()] = segment.slice(eqIdx + 1).trim();
     }
-    const tStr = parts.t;
-    const sigHex = parts.v1;
-    if (!tStr || !sigHex || !/^\d+$/.test(tStr) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
-        return false;
-    }
-    const tNum = Number(tStr);
-    if (!Number.isFinite(tNum) || Math.abs(nowSeconds - tNum) > toleranceSeconds) {
-        return false;
-    }
+
     const plainSecret = decryptWebhookSecret(secret);
-    const expectedHex = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
-    const actualBuf = Buffer.from(sigHex.toLowerCase(), "hex");
-    const expectedBuf = Buffer.from(expectedHex, "hex");
-    if (actualBuf.length !== expectedBuf.length) return false;
-    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+    const compareHex = (actualHex: string, expectedHex: string): boolean => {
+        if (!/^[0-9a-f]{64}$/i.test(actualHex)) return false;
+        const actualBuf = Buffer.from(actualHex.toLowerCase(), "hex");
+        const expectedBuf = Buffer.from(expectedHex, "hex");
+        return actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+    };
+
+    const tStr = parts.t;
+    const hasTimestamp = typeof tStr === "string" && tStr.length > 0;
+    const timestampValid = (() => {
+        if (!hasTimestamp || !/^\d+$/.test(tStr)) return false;
+        const tNum = Number(tStr);
+        return Number.isFinite(tNum) && Math.abs(nowSeconds - tNum) <= toleranceSeconds;
+    })();
+
+    // Prefer v2 (required when X-AgentGuard-Signature-Version is v2)
+    if (parts.v2 && reqVersion !== "v1") {
+        if (!timestampValid) return false;
+        const expectedV2 = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
+        return compareHex(parts.v2, expectedV2);
+    }
+    if (reqVersion === "v2") {
+        return false;
+    }
+
+    // Legacy v1 fallback for receivers upgrading from v1 -> v2
+    if (!parts.v1) return false;
+    if (hasTimestamp) {
+        if (!timestampValid) return false;
+        const expectedTimestampedV1 = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
+        if (compareHex(parts.v1, expectedTimestampedV1)) return true;
+        const expectedBodyOnlyV1 = crypto.createHmac("sha256", plainSecret).update(body).digest("hex");
+        return compareHex(parts.v1, expectedBodyOnlyV1);
+    }
+
+    const expectedLegacyV1 = crypto.createHmac("sha256", plainSecret).update(body).digest("hex");
+    return compareHex(parts.v1, expectedLegacyV1);
 }
 
 /**
@@ -335,7 +367,7 @@ export async function deliverWebhookWithRetry(
         data: payload,
     });
     const signingSecret = decryptWebhookSecret(wh.secret);
-    const signature = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
+    const signatureV2 = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
@@ -346,7 +378,8 @@ export async function deliverWebhookWithRetry(
                     "User-Agent": "AgentGuard-MCP-Webhook/3.2.0",
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
-                    "X-AgentGuard-Signature": `t=${timestampSec},v1=${signature}`,
+                    "X-AgentGuard-Signature-Version": "v2",
+                    "X-AgentGuard-Signature": `t=${timestampSec},v2=${signatureV2}`,
                 },
                 body,
                 timeoutMs: 5000,

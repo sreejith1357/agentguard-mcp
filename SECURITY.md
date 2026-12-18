@@ -11,5 +11,5 @@ If you discover a security vulnerability in AgentGuard MCP (including SSRF bypas
 - **API Key Storage & Governance**: Keys are hashed with SHA-256 prior to persistence and support optional expiration (`expires_at`) and tool-level scopes (`scopes`) enforced across all transports including JSON-RPC batches and SSE `/messages`.
 - **Signature-Based Prompt Injection & ReDoS Safeguards**: Injection scanning inspects JSON payloads up to depth 24 along with percent-encoded and base64-encoded segments using deterministic signature matching (signature-based detection, not semantic ML classification). Custom validation rules reject unsafe backtracking/nested-quantifier regexes and bound scanned string lengths.
 - **CORS & Proxy Defaults**: CORS is disabled (`CORS_ORIGIN=false`) by default in all environments unless explicitly configured (no wildcard `*`), and `TRUST_PROXY` defaults to `false` unless explicitly configured.
-- **Webhook Integrity**: Outbound webhook payloads are signed with HMAC-SHA256 (`X-AgentGuard-Signature: t=...,v1=...`).
+- **Webhook Integrity**: Outbound webhook payloads are signed with HMAC-SHA256 over `${t}.${body}` (`X-AgentGuard-Signature-Version: v2`, `X-AgentGuard-Signature: t=...,v2=...`), while receiver verification helpers retain backward-compatible `v1` support during migration.
 

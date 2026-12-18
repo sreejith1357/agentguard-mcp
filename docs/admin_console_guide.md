@@ -183,6 +183,16 @@ When you generate a new key, a bright green box appears at the top of the consol
 #### B. Active Webhooks Table
 Shows all registered webhooks, their tenant assignment, subscribed event badges, and a `🗑️ Delete` button to unregister them.
 
+#### C. Webhook Signature Verification & `v1 -> v2` Migration
+Outbound webhook POST requests include:
+- `X-AgentGuard-Signature-Version: v2`
+- `X-AgentGuard-Signature: t=<unix_seconds>,v2=<hex_hmac_sha256>` where the HMAC input is `` `${t}.${raw_body}` ``.
+
+**Migration steps for receivers:**
+1. Update your webhook verification middleware (or Python SDK `verify_webhook_signature`) to read `X-AgentGuard-Signature-Version` and verify `v2` over `${t}.${raw_body}` within a 300s timestamp tolerance.
+2. During transition, both AgentGuard `verifyWebhookSignature` and Python SDK `verify_webhook_signature` continue accepting `v1=<hmac>` headers when `X-AgentGuard-Signature-Version` is omitted or `"v1"`.
+3. Once your receivers validate `v2`, pass `signature_version=request.headers.get("X-AgentGuard-Signature-Version")` (or require `"v2"`) to reject legacy `v1` downgrades.
+
 ---
 
 ### Tab 6: 🛡️ Security Audit Trail

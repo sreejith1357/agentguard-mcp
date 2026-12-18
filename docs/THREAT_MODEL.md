@@ -26,7 +26,7 @@ AgentGuard MCP Server operates as an **advisory** MCP governance server and mult
 | Missing tenant context silently falling back to a default tenant | HTTP/SSE requests without resolved auth throw `MissingTenantContextError` (fail-closed); `"default-tenant"` fallback is restricted exclusively to `--stdio` / `MCP_TRANSPORT=stdio` | `src/utils/auth.ts` |
 | SSE session hijacking across callers or tenants | `/messages` requires the exact same `api_key_id` identity (and tenant) that opened the `/sse` session (`403` otherwise) | `src/index.ts` |
 | DNS rebinding / Host header / CSRF Origin spoofing in local dev mode | When `AGENTGUARD_DEV_MODE=true`, non-loopback `HOST` fails closed, non-local `Host`/`Origin` headers are rejected, and `CORS_ORIGIN` defaults to `false` across all environments | `src/index.ts`, `src/utils/auth.ts` |
-| Unauthenticated webhook spoofing | Outbound webhooks signed with HMAC-SHA256 over `${timestamp}.${rawBody}` (`X-AgentGuard-Signature: t=...,v1=...`) to enable receiver replay-window verification | `src/utils/webhookDispatcher.ts` |
+| Unauthenticated webhook spoofing | Outbound webhooks signed with HMAC-SHA256 over `${timestamp}.${rawBody}` (`X-AgentGuard-Signature-Version: v2`, `X-AgentGuard-Signature: t=...,v2=...`, with `v1` receiver fallback during migration) to enable replay-window verification | `src/utils/webhookDispatcher.ts`, `sdk/python/agentguard/webhooks.py` |
 
 ### 2. Tampering (Data, Logs & Outbound Requests)
 
