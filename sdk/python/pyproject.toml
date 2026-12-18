@@ -33,5 +33,9 @@ dev = [
 Homepage = "https://github.com/sreejith1357/agentguard-mcp#readme"
 Repository = "https://github.com/sreejith1357/agentguard-mcp"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["agentguard*"]
+exclude = ["tests*"]

@@ -694,4 +694,76 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(releaseYml, /tags:\s*\n?\s*-\s*["']?v\*/m);
         assert.match(releaseYml, /check-versions\.mjs\s+--tag/);
     });
+
+    it("enforces npm and Python packaging allowlists and fails build if forbidden paths are included", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        assert.match(String(pkg.scripts?.build || ""), /check-packaging\.mjs/, "npm run build must run scripts/check-packaging.mjs");
+        assert.equal(fs.existsSync("scripts/check-packaging.mjs"), true, "scripts/check-packaging.mjs must exist");
+
+        const checkOut = execFileSync(process.execPath, ["scripts/check-packaging.mjs", "--require-python"], {
+            encoding: "utf8",
+            stdio: "pipe",
+        });
+        assert.match(checkOut, /npm pack OK/i);
+        assert.match(checkOut, /python sdist OK/i);
+        assert.match(checkOut, /python wheel OK/i);
+
+        // Clean repo must never pack tests, load-test, scratch, db, .env, or preload files in npm or python
+        const { findForbiddenPackEntries, assertValidPackEntries } = await import("../scripts/check-packaging.mjs");
+        for (const forbidden of [
+            "load-test/soak_audit.mjs",
+            "scratch/debug.txt",
+            "tests/tools.test.ts",
+            "agentguard.db",
+            "data/agentguard.db-wal",
+            ".env",
+            ".env.production",
+            "soak_preload.cjs",
+            "dist/soak-preload.js",
+            "agentguard_mcp_sdk-4.0.0/tests/test_sdk.py",
+        ]) {
+            const hits = findForbiddenPackEntries([forbidden]);
+            assert.equal(hits.length, 1, `Expected ${forbidden} to be rejected`);
+            assert.throws(() => assertValidPackEntries("test-pkg", ["dist/index.js", forbidden]), /forbidden/i);
+        }
+
+        // Check Python sdist + wheel archives built cleanly without tests/
+        const manifestIn = fs.existsSync("sdk/python/MANIFEST.in") ? fs.readFileSync("sdk/python/MANIFEST.in", "utf8") : "";
+        assert.match(manifestIn, /prune tests/);
+
+        // Simulate build failure on a temp package containing forbidden files in package.json files[]
+        const tmpPkgDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-pack-fail-"));
+        try {
+            fs.mkdirSync(path.join(tmpPkgDir, "dist"), { recursive: true });
+            fs.mkdirSync(path.join(tmpPkgDir, "tests"), { recursive: true });
+            fs.writeFileSync(path.join(tmpPkgDir, "dist/index.js"), "// ok\n");
+            fs.writeFileSync(path.join(tmpPkgDir, "tests/leak.test.ts"), "// leak\n");
+            fs.writeFileSync(path.join(tmpPkgDir, ".env.secret"), "SECRET=1\n");
+            fs.writeFileSync(
+                path.join(tmpPkgDir, "package.json"),
+                JSON.stringify({
+                    name: "agentguard-pack-fail-test",
+                    version: "4.0.0",
+                    files: ["dist", "tests", ".env.secret"],
+                }, null, 2)
+            );
+            let failed = false;
+            try {
+                execFileSync(process.execPath, [path.resolve("scripts/check-packaging.mjs"), "--npm-only", "--cwd", tmpPkgDir], {
+                    encoding: "utf8",
+                    stdio: "pipe",
+                });
+            } catch (err: any) {
+                failed = err.status !== 0;
+                assert.match(`${err.stdout || ""}${err.stderr || ""}`, /forbidden/i);
+            }
+            assert.equal(failed, true, "Packaging check must fail non-zero when tests/ or .env* are included");
+        } finally {
+            fs.rmSync(tmpPkgDir, { recursive: true, force: true });
+        }
+    });
 });

@@ -10,9 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
 COPY package*.json ./
 RUN npm ci
 
-# Copy source code and build TypeScript
+# Copy source code, packaging check script, and build TypeScript
 COPY tsconfig.json ./
 COPY src/ ./src/
+COPY scripts/ ./scripts/
 RUN npm run build
 
 # Prune devDependencies to keep runtime image lightweight
