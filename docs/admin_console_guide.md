@@ -163,7 +163,7 @@ When you generate a new key, a bright green box appears at the top of the consol
 * **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard grants a single atomic probe lease (`probe_leased: true`) on `OPEN` → `HALF_OPEN` transition and instructs concurrent callers to wait (`probe_in_flight: true`).
 
 #### Controls in Circuit Grid:
-* **`⚡ Reset Circuit` Button**: If a circuit is `OPEN` (red) or `HALF_OPEN` (yellow), clicking this button manually forces the circuit back to `CLOSED` (green), allowing calls to resume immediately.
+* **`⚡ Reset Circuit` Button**: If a circuit is `OPEN` (red) or `HALF_OPEN` (yellow), clicking this button atomically resets the circuit back to `CLOSED` (green) in the database without clobbering concurrent status updates.
 
 ---
 

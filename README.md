@@ -48,11 +48,11 @@ Most AI agent observability platforms operate purely **after the fact**—loggin
 ### 🛡️ Active Execution Governance
 * **Infinite Loop & Trajectory Checkpointing**: Real-time detection of duplicate parameter patterns and recursive execution loops (`log_checkpoint`).
 * **Schema & Output Sanitization**: Validates tool payload structures, data freshness, and performs **signature-based** prompt injection detection (deterministic regex, delimiter, Unicode smuggling, and base64-decoded pattern matching — not an ML semantic classifier) (`validate_tool_response`).
-* **Statistical Anomaly Detection**: Calculates Z-scores and sliding-window Exponential Moving Averages (EMA) to flag latency drift or anomalous output sizes (`detect_anomaly`).
+* **Statistical Anomaly Detection**: Calculates Z-scores and Finch (2009) online Exponential Moving Averages (EMA mean & `(1 - alpha)`-scaled variance) with a `1e-6` relative epsilon floor for fractional `[0, 1]` metrics and sliding-window outlier-ratio tracking (`>30%` recent outliers marks `degraded` and auto-recovers once sustained inliers flush the window) (`detect_anomaly`, `record_observation`).
 
 ### ⚡ Circuit Breaker Reliability Grid
 * **Automated Failure Isolation**: Automatically trips breakers from `CLOSED` to `OPEN` after 5 consecutive tool failures (`report_tool_result`, `get_circuit_state`).
-* **Canary Recovery Testing**: Transitions to `HALF_OPEN` after a 60-second cooldown window to safely test downstream endpoint recovery.
+* **Canary Recovery Testing**: Atomically transitions `OPEN` → `HALF_OPEN` after cooldown, granting a single `probe_leased` token while telling concurrent callers to wait, and supports transactional `reset_circuit` recovery.
 
 ### 🏢 Multi-Tenant Security & Storage Tier
 * **Hashed Token Authentication**: Supports tenant-scoped Bearer tokens with SHA-256 key hashing in database storage (`apiKeyStore.ts`).
@@ -83,12 +83,12 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 | :--- | :--- | :--- |
 | `report_tool_result` | Reports tool call success or failure to update circuit failure counters. | `tool_name`, `success`, `error_message` |
 | `get_circuit_state` | Queries current pre-flight breaker state (`CLOSED`, `OPEN`, `HALF_OPEN`). | `tool_name` |
-| `reset_circuit` | Manually resets an `OPEN` or `HALF_OPEN` circuit back to `CLOSED`. | `tool_name`, `reason` |
+| `reset_circuit` | Atomically resets a circuit back to `CLOSED` without clobbering concurrent failure trips. | `tool_name`, `reason`, `reset_counters` |
 
 ### 3. Causal Chain Analysis Module
 | Tool | Description | Key Inputs |
 | :--- | :--- | :--- |
-| `analyze_causality` | Performs Breadth-First Search (BFS) over parent checkpoint IDs to locate root-cause failure steps. | `session_id`, `failed_checkpoint_ids` |
+| `analyze_causality` | Traverses same-session parent links via recursive CTE to pinpoint deepest ancestors (flagging `lineage_truncated` beyond depth 100 and preserving up to 2,000 nodes). | `session_id`, `failed_checkpoint_ids` |
 
 ### 4. Adaptive Baseline Learning Module
 | Tool | Description | Key Inputs |
