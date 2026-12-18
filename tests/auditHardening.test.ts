@@ -159,4 +159,56 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.equal(/v3\.2\.0 Enterprise|Enterprise SaaS/i.test(readme), false);
         assert.equal(/Production-grade/i.test(pkg.description), false);
     });
+
+    it("AG-045: includes OSS governance templates, Dependabot, CODEOWNERS, STRIDE threat model, and config reference", () => {
+        const requiredFiles = [
+            "CONTRIBUTING.md",
+            "CODE_OF_CONDUCT.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/CODEOWNERS",
+            ".github/dependabot.yml",
+            ".github/ISSUE_TEMPLATE/bug_report.md",
+            ".github/ISSUE_TEMPLATE/feature_request.md",
+            ".github/ISSUE_TEMPLATE/config.yml",
+            "docs/THREAT_MODEL.md",
+            "docs/CONFIG_REFERENCE.md",
+        ];
+
+        for (const relPath of requiredFiles) {
+            assert.equal(fs.existsSync(relPath), true, `Expected governance/docs file ${relPath} to exist`);
+            assert.ok(fs.readFileSync(relPath, "utf8").trim().length > 40, `Expected non-empty content in ${relPath}`);
+        }
+
+        const dependabot = fs.readFileSync(".github/dependabot.yml", "utf8");
+        assert.match(dependabot, /package-ecosystem:\s*["']?npm["']?/);
+        assert.match(dependabot, /package-ecosystem:\s*["']?github-actions["']?/);
+        assert.match(dependabot, /package-ecosystem:\s*["']?pip["']?/);
+
+        const threatModel = fs.readFileSync("docs/THREAT_MODEL.md", "utf8");
+        for (const strideCategory of [
+            "Spoofing",
+            "Tampering",
+            "Repudiation",
+            "Information Disclosure",
+            "Denial of Service",
+            "Elevation of Privilege",
+        ]) {
+            assert.match(threatModel, new RegExp(strideCategory, "i"), `STRIDE section missing ${strideCategory}`);
+        }
+
+        const configRef = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
+        for (const envVar of [
+            "AGENTGUARD_ADMIN_KEY",
+            "AGENTGUARD_API_KEY",
+            "AGENTGUARD_DEV_MODE",
+            "AGENTGUARD_WEBHOOK_KEK",
+            "STORAGE_BACKEND",
+            "CORS_ORIGIN",
+            "TRUST_PROXY",
+            "RATE_LIMIT_FAIL_MODE",
+            "MCP_SERVER_POOL_MAX",
+        ]) {
+            assert.match(configRef, new RegExp(`\\b${envVar}\\b`), `CONFIG_REFERENCE.md missing ${envVar}`);
+        }
+    });
 });

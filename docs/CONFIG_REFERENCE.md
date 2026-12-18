@@ -1,0 +1,102 @@
+# Configuration Reference
+
+All environment variables read by AgentGuard MCP Server are documented below alongside their validated defaults and bounds from `src/`.
+
+Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_MODE`, `DATABASE_URL` / `POSTGRES_URL`, or bounded integer configs throw `Invalid startup configuration` before listening or opening database connections.
+
+---
+
+## Authentication, Dev Mode & CORS
+
+| Variable | Default | Valid Values / Range | Description |
+| --- | --- | --- | --- |
+| `AGENTGUARD_ADMIN_KEY` | *(unset)* | Non-empty string (must differ from `AGENTGUARD_API_KEY`) | Master secret for `/admin/*`, `/admin/health`, and `X-Admin-Key` / `Authorization: Bearer`. Server refuses startup if equal to `AGENTGUARD_API_KEY`. |
+| `AGENTGUARD_API_KEY` | *(unset)* | Non-empty string | Single-instance master MCP key for `/mcp`, `/sse`, `/messages`. Refused if equal to `AGENTGUARD_ADMIN_KEY`. |
+| `AGENTGUARD_DEV_MODE` | `"false"` | `"true"` \| `"false"` | Enables unauthenticated local dev access **only** when keys are unset and bound strictly to loopback (`127.0.0.1` / `localhost` / `::1`) with local `Host`/`Origin` validation. |
+| `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` | `"true"` | `"true"` \| `"false"` | Controls whether callers using `AGENTGUARD_API_KEY` may scope requests with `X-Tenant-ID` / `X-Project-ID`. Set `"false"` to pin master key to `default-tenant`. |
+| `AGENTGUARD_WEBHOOK_KEK` | *(unset)* | Non-empty secret string | AES-256-GCM Key Encryption Key for encrypting `webhooks.secret` at rest. |
+| `AGENTGUARD_WEBHOOK_SECRET_KEY` | *(unset)* | Non-empty secret string | Legacy fallback alias for `AGENTGUARD_WEBHOOK_KEK` if `AGENTGUARD_WEBHOOK_KEK` is unset. |
+| `CORS_ORIGIN` | `false` *(disabled)* | Comma-separated origins or `"false"` | Configures Express CORS `origin`. Disabled (`false`) by default in all environments, including dev mode. |
+| `TRUST_PROXY` | `false` *(HTTPS/HTTP default)* | `"true"`, `"false"`, or integer `[0, 10]` | Express `trust proxy` hops setting (`parseEnvInt` range `0..10` when numeric; defaults to `false`). |
+| `API_KEY_CACHE_TTL_MS` | `5000` | Integer `[0, 60000]` | In-memory API key lookup cache TTL (ms). Set `0` to disable caching for immediate revocation visibility. |
+| `ADMIN_AUTH_FAIL_MAX` | `10` | Integer `[1, 1000]` | Maximum failed `/admin/*` authentication attempts per IP per 60s window before `429`. |
+
+---
+
+## Transport, Server & Pooling
+
+| Variable | Default | Valid Values / Range | Description |
+| --- | --- | --- | --- |
+| `MCP_TRANSPORT` | *(HTTP mode)* | `"stdio"` \| *(unset for HTTP)* | Switches entrypoint to `--stdio` mode (`stdin`/`stdout` transport). |
+| `HOST` | `"0.0.0.0"` (`"127.0.0.1"` if `AGENTGUARD_DEV_MODE=true`) | Non-empty bind host | HTTP bind address. Must be loopback when `AGENTGUARD_DEV_MODE=true` without keys. |
+| `PORT` | `3000` | Integer `[1, 65535]` | HTTP listen port. |
+| `NODE_ENV` | `"development"` | Standard Node env string | Affects stdio `tenantCtx.env`, production key checks (`AGENTGUARD_WEBHOOK_KEK`), and operational logging. |
+| `MCP_SERVER_POOL_MAX` | `64` | Integer `[1, 512]` | Maximum reusable stateless `McpServer` instances kept in memory pool (`acquireMcpServer` / `releaseMcpServer`). |
+| `MAX_SSE_SESSIONS` | `1000` | Integer `[1, 100000]` | Maximum concurrent legacy `/sse` sessions. |
+| `SSE_SESSION_IDLE_MS` | `1800000` *(30 min)* | Integer `[10000, 86400000]` | Idle timeout before stale `/sse` sessions are closed and pruned. |
+| `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Integer `[1000, 600000]` | Node `server.requestTimeout` in ms. |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | Integer `[1000, 120000]` | Node `server.keepAliveTimeout` in ms. |
+| `HTTP_HEADERS_TIMEOUT_MS` | `15000` | Integer `[1000, 120000]` *(>= keepAlive + 1000)* | Node `server.headersTimeout` in ms. |
+| `SHUTDOWN_GRACE_MS` | `0` | Integer `[0, 30000]` | Grace period before draining connections after `SIGTERM`/`SIGINT` (`/readyz` immediately flips to `503`). |
+
+### Stdio-Only Identity Overrides
+
+Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never in HTTP mode):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AGENTGUARD_STDIO_TENANT_ID` | `"default-tenant"` | Tenant ID bound to local stdio sessions. |
+| `AGENTGUARD_STDIO_PROJECT_ID` | `"default-project"` | Project ID bound to local stdio sessions. |
+| `AGENTGUARD_STDIO_SCOPES` | *(unrestricted)* | Comma-separated tool scope allowlist for stdio mode. |
+
+---
+
+## Storage: SQLite & PostgreSQL
+
+| Variable | Default | Valid Values / Range | Description |
+| --- | --- | --- | --- |
+| `STORAGE_BACKEND` | `"sqlite"` | `"sqlite"` \| `"postgres"` | Storage backend selector (`postgres` requires `DATABASE_URL` or `POSTGRES_URL`). |
+| `AGENTGUARD_DB_PATH` | `./agentguard.db` | File path | SQLite database path (takes precedence over `DB_PATH`). |
+| `DB_PATH` | `./agentguard.db` | File path | Legacy alias for `AGENTGUARD_DB_PATH`. |
+| `WAL_CHECKPOINT_INTERVAL_MS` | `60000` | Integer `>= 10` | Interval in ms for background `PRAGMA wal_checkpoint(PASSIVE)` (SQLite). |
+| `DATABASE_URL` | *(unset)* | `postgres://...` or `postgresql://...` | PostgreSQL connection string (takes precedence over `POSTGRES_URL`). |
+| `POSTGRES_URL` | *(unset)* | `postgres://...` or `postgresql://...` | Alternative PostgreSQL connection string env var. |
+| `DATABASE_SSL` | *(unset)* | `"true"` \| `"false"` | Enables TLS for PostgreSQL pool when `"true"`. |
+| `PGSSLMODE` | *(unset)* | `"require"` \| `"verify-ca"` \| `"verify-full"` \| ... | Standard Postgres SSL mode (`require`/`verify-*` enables TLS). |
+| `DATABASE_SSL_REJECT_UNAUTHORIZED` | `"true"` | `"true"` \| `"false"` | Controls certificate verification (`rejectUnauthorized: false` only when explicitly `"false"`). |
+| `PG_POOL_MAX` | `20` | Integer `[1, 200]` | Maximum PostgreSQL `pg.Pool` connections. |
+| `PG_STATEMENT_TIMEOUT_MS` | `15000` | Integer `[500, 300000]` | Per-statement server timeout in ms for PostgreSQL queries. |
+| `PG_QUERY_TIMEOUT_MS` | `15000` | Integer `[500, 300000]` | Client-side `pg` query timeout in ms. |
+| `PG_L1_CACHE_TTL_MS` | `2000` | Integer `[0, 300000]` | Short-lived L1 read cache TTL in `PostgresRepository`. |
+
+---
+
+## Rate Limiting, Retention & Security Guards
+
+| Variable | Default | Valid Values / Range | Description |
+| --- | --- | --- | --- |
+| `RATE_LIMIT_MAX` | `500` | Integer `>= 1` | Global Express HTTP IP rate limit max requests per 60s window (`healthRateLimiter` uses 60s public `/health` cap). |
+| `TENANT_RPM_LIMIT` | `600` | Integer `>= 1` | Default per-tenant requests-per-minute quota ceiling when no tenant override is stored (`RATE_LIMIT_RPM` fallback alias). |
+| `RATE_LIMIT_FAIL_MODE` | `"closed"` | `"closed"` \| `"fallback"` | Behavior when storage quota checks fail: `"closed"` rejects with fail-closed error; `"fallback"` uses in-process memory counters. |
+| `ALLOWED_HTTP_PORTS` | `"80,443"` | Comma-separated ports `[1, 65535]` | Allowed destination ports in `ssrfGuard.ts` for `health_check` and webhooks. |
+| `SSRF_ALLOWED_PORTS` | *(unset)* | Comma-separated ports `[1, 65535]` | Fallback alias if `ALLOWED_HTTP_PORTS` is unset. |
+| `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |
+| `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Maximum stored checkpoints per session before older checkpoints prune. |
+| `SESSION_TTL_DAYS` | `30` | Integer `>= 1` | Retention window in days for sessions and legacy file storage cleanup. |
+| `CALL_LOG_TTL_DAYS` | `90` | Integer `>= 1` | Retention window in days for `call_logs` batched pruning (`5000` rows/batch). |
+| `AUDIT_LOG_TTL_DAYS` | `180` | Integer `>= 1` | Retention window in days for `admin_audit_logs` maintenance pruning. |
+
+---
+
+## Anomaly Detection, Baselines & Circuit Breakers
+
+| Variable | Default | Valid Values / Range | Description |
+| --- | --- | --- | --- |
+| `EMA_WINDOW_SIZE` | `20` | Integer `[2, 1000]` | Exponential Moving Average window (`alpha = 2 / (N + 1)`). |
+| `BASELINE_MIN_ACTIVE_SAMPLES` | `50` | Integer `[5, 10000]` | Minimum observations before baseline exits warmup / active calibration. |
+| `BASELINE_STALE_DAYS` | `14` | Integer `[1, 3650]` | Days without observations before a baseline is marked stale. |
+| `MAX_OBSERVATIONS_PER_METRIC` | `5000` | Integer `>= 1` | Maximum `metric_observations` retained per tenant/agent/metric sliding window. |
+| `CIRCUIT_FAILURE_THRESHOLD` | `5` | Integer `[1, 1000]` | Default consecutive failures required to trip a circuit breaker to `OPEN`. |
+| `CIRCUIT_COOLDOWN_SECONDS` | `60` | Integer `[1, 86400]` | Cooldown duration in `OPEN` state before transitioning to `HALF_OPEN`. |
+| `CIRCUIT_SUCCESS_THRESHOLD` | `1` | Integer `[1, 100]` | Successful probe calls in `HALF_OPEN` required to close the circuit. |
+| `CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS` | `120` | Integer `[5, 86400]` | Maximum lease duration for an in-flight `HALF_OPEN` single probe before expiry. |
