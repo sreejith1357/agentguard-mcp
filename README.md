@@ -60,7 +60,7 @@ Most AI agent observability platforms operate purely **after the fact**—loggin
 ### 🏢 Multi-Tenant Security & Storage Tier
 * **Hashed Token Authentication**: Supports tenant-scoped Bearer tokens with SHA-256 key hashing in database storage (`apiKeyStore.ts`).
 * **Dual Database Architecture**: Zero-config SQLite (WAL mode, 5s busy timeout, incremental auto-vacuum, relational FK enforcement) + production PostgreSQL repository abstraction (`sqliteRepository.ts`, `postgresRepository.ts`).
-* **Security Audit Trail**: Tamper-evident, SHA-256 hash-chained administrative audit log (`prev_hash` → `entry_hash`, TTL-pruned per `AUDIT_LOG_TTL_DAYS`) capturing administrative events, tenant updates, and IP addresses (`auditLogger.ts`).
+* **Security Audit Trail**: Tamper-evident, SHA-256 hash-chained administrative audit log (`prev_hash` → `entry_hash`, TTL-pruned per `AUDIT_LOG_TTL_DAYS`, verified via `npm run audit:verify`) capturing administrative events, tenant updates, and IP addresses (`auditLogger.ts`).
 
 ### 🖥️ Admin Console & Webhook Dispatcher
 * **Live Administration Web UI**: Standalone browser application available at `/admin` for real-time tenant subscription management, key generation, circuit resets, and audit log inspection.

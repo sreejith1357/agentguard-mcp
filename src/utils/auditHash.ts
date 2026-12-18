@@ -35,15 +35,22 @@ export function computeAuditEntryHash(
  * Verifies a chronological (ascending) slice of audit log entries for hash-chain integrity.
  * Supports TTL-pruned tails where the first retained entry's `prev_hash` links to `"GENESIS"` or a pruned predecessor.
  */
-export function verifyAuditLogChain(entriesAscending: ControlPlaneAuditLog[]): {
+export function verifyAuditLogChain(
+    entriesAscending: ControlPlaneAuditLog[],
+    options: { requireGenesis?: boolean } = {}
+): {
     valid: boolean;
     checked: number;
     brokenAtId?: string;
 } {
+    const requireGenesis = options.requireGenesis === true;
     for (let i = 0; i < entriesAscending.length; i++) {
         const entry = entriesAscending[i];
         if (!entry.prev_hash || !entry.entry_hash) {
             return { valid: false, checked: i + 1, brokenAtId: entry.id };
+        }
+        if (i === 0 && requireGenesis && entry.prev_hash !== AUDIT_CHAIN_GENESIS) {
+            return { valid: false, checked: 1, brokenAtId: entry.id };
         }
         if (i > 0 && entry.prev_hash !== entriesAscending[i - 1].entry_hash) {
             return { valid: false, checked: i + 1, brokenAtId: entry.id };

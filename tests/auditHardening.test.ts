@@ -149,6 +149,83 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         db.prepare("DELETE FROM admin_audit_logs WHERE tenant_id = ?").run(tag);
 
+        // Verify persisted SQLite DB via verifySqliteAuditLogChain & CLI `dist/utils/verifyAuditLog.js` on modify and delete
+        const { execFileSync } = await import("node:child_process");
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const Database = (await import("better-sqlite3")).default;
+        const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
+        const { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } = await import("../src/utils/auditHash.js");
+
+        const tmpAuditDb = path.join(os.tmpdir(), `agentguard-audit-verify-${Date.now()}.db`);
+        const isolatedDb = new Database(tmpAuditDb);
+        isolatedDb.exec(`
+            CREATE TABLE admin_audit_logs (
+                id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                tenant_id TEXT,
+                details TEXT,
+                ip_address TEXT,
+                created_at TEXT NOT NULL,
+                prev_hash TEXT NOT NULL DEFAULT '',
+                entry_hash TEXT NOT NULL DEFAULT ''
+            );
+        `);
+
+        const e1 = { id: "a1", action: "ACT_1", tenant_id: "t1", details: "d1", ip_address: "127.0.0.1", created_at: "2026-01-01T00:00:00.000Z" };
+        const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, e1);
+        const e2 = { id: "a2", action: "ACT_2", tenant_id: "t1", details: "d2", ip_address: "127.0.0.1", created_at: "2026-01-01T00:01:00.000Z" };
+        const h2 = computeAuditEntryHash(h1, e2);
+        const e3 = { id: "a3", action: "ACT_3", tenant_id: "t1", details: "d3", ip_address: "127.0.0.1", created_at: "2026-01-01T00:02:00.000Z" };
+        const h3 = computeAuditEntryHash(h2, e3);
+        const ins = isolatedDb.prepare("INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+        ins.run(e1.id, e1.action, e1.tenant_id, e1.details, e1.ip_address, e1.created_at, AUDIT_CHAIN_GENESIS, h1);
+        ins.run(e2.id, e2.action, e2.tenant_id, e2.details, e2.ip_address, e2.created_at, h1, h2);
+        ins.run(e3.id, e3.action, e3.tenant_id, e3.details, e3.ip_address, e3.created_at, h2, h3);
+
+        try {
+            assert.deepEqual(verifySqliteAuditLogChain({ dbInstance: isolatedDb }), {
+                valid: true,
+                checked: 3,
+                backend: "sqlite",
+                requireGenesis: true,
+            });
+            const validCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], { encoding: "utf8" });
+            assert.equal(JSON.parse(validCliOut).valid, true);
+
+            // Mutating a persisted row's details must fail verification
+            isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'tampered' WHERE id = 'a2'").run();
+            const afterModify = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+            assert.equal(afterModify.valid, false);
+            assert.equal(afterModify.brokenAtId, "a2");
+
+            // Restore e2, then delete middle row a2 -> breaks chain at a3
+            isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'd2' WHERE id = 'a2'").run();
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: isolatedDb }).valid, true);
+            isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a2'").run();
+            const afterMiddleDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+            assert.equal(afterMiddleDelete.valid, false);
+            assert.equal(afterMiddleDelete.brokenAtId, "a3");
+
+            // Verify CLI command exits non-zero on tampered DB and 0 on clean DB
+            let cliFailed = false;
+            try {
+                execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], { stdio: "pipe" });
+            } catch (err: any) {
+                cliFailed = err.status === 1;
+            }
+            assert.equal(cliFailed, true, "CLI verify command must exit 1 when a row was deleted");
+
+            // Deleting genesis row (remaining a3) also fails strict genesis check
+            isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a1'").run();
+            const afterHeadDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+            assert.equal(afterHeadDelete.valid, false);
+            assert.equal(afterHeadDelete.brokenAtId, "a3");
+        } finally {
+            isolatedDb.close();
+            fs.rmSync(tmpAuditDb, { force: true });
+        }
+
         const readme = fs.readFileSync("README.md", "utf8");
         const adminGuide = fs.readFileSync("docs/admin_console_guide.md", "utf8");
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));

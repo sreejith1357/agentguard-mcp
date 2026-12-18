@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Audit Log Chain Verification Utility & CLI (`npm run audit:verify`).
+ * Reads persisted `admin_audit_logs` in chronological order and verifies SHA-256 chaining.
+ */
+
+import Database from "better-sqlite3";
+import path from "node:path";
+import defaultDb, { initializeDatabase } from "../db/schema.js";
+import type { ControlPlaneAuditLog } from "../repositories/interfaces.js";
+import { verifyAuditLogChain } from "./auditHash.js";
+
+export interface AuditChainVerificationReport {
+    valid: boolean;
+    checked: number;
+    brokenAtId?: string;
+    backend: "sqlite" | "postgres";
+    requireGenesis: boolean;
+}
+
+/**
+ * Verifies the stored `admin_audit_logs` hash chain directly from the configured SQLite database.
+ */
+export function verifySqliteAuditLogChain(options: {
+    dbPath?: string;
+    dbInstance?: Database.Database;
+    requireGenesis?: boolean;
+} = {}): AuditChainVerificationReport {
+    const requireGenesis = options.requireGenesis !== false;
+    let targetDb: Database.Database;
+    let shouldClose = false;
+
+    if (options.dbInstance) {
+        targetDb = options.dbInstance;
+    } else if (options.dbPath) {
+        targetDb = new Database(path.resolve(options.dbPath), { readonly: true });
+        shouldClose = true;
+    } else {
+        initializeDatabase();
+        targetDb = defaultDb;
+    }
+
+    try {
+        const rows = targetDb
+            .prepare(
+                `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash
+                 FROM admin_audit_logs
+                 ORDER BY rowid ASC`
+            )
+            .all() as ControlPlaneAuditLog[];
+
+        const res = verifyAuditLogChain(rows, { requireGenesis });
+        return {
+            ...res,
+            backend: "sqlite",
+            requireGenesis,
+        };
+    } finally {
+        if (shouldClose) {
+            targetDb.close();
+        }
+    }
+}
+
+/**
+ * Verifies the stored `admin_audit_logs` hash chain from PostgreSQL (when `STORAGE_BACKEND=postgres`).
+ */
+export async function verifyPostgresAuditLogChain(
+    pgUrl: string,
+    options: { requireGenesis?: boolean } = {}
+): Promise<AuditChainVerificationReport> {
+    const requireGenesis = options.requireGenesis !== false;
+    const { Pool } = await import("pg");
+    const pool = new Pool({ connectionString: pgUrl });
+    try {
+        const res = await pool.query<ControlPlaneAuditLog>(
+            `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash
+             FROM admin_audit_logs
+             ORDER BY created_at ASC, id ASC`
+        );
+        const check = verifyAuditLogChain(res.rows || [], { requireGenesis });
+        return {
+            ...check,
+            backend: "postgres",
+            requireGenesis,
+        };
+    } finally {
+        await pool.end();
+    }
+}
+
+async function runCli(): Promise<void> {
+    const args = process.argv.slice(2);
+    const allowPruned = args.includes("--allow-pruned");
+    const dbArg = args.find((a) => !a.startsWith("-"));
+    const backend = (process.env.STORAGE_BACKEND || "sqlite").trim().toLowerCase();
+
+    let report: AuditChainVerificationReport;
+    if (backend === "postgres") {
+        const pgUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+        if (!pgUrl) {
+            throw new Error("DATABASE_URL or POSTGRES_URL is required when STORAGE_BACKEND=postgres");
+        }
+        report = await verifyPostgresAuditLogChain(pgUrl, { requireGenesis: !allowPruned });
+    } else {
+        const dbPath = dbArg || process.env.AGENTGUARD_DB_PATH || process.env.DB_PATH;
+        report = verifySqliteAuditLogChain({
+            dbPath: dbPath || undefined,
+            requireGenesis: !allowPruned,
+        });
+    }
+
+    console.log(JSON.stringify(report));
+    process.exit(report.valid ? 0 : 1);
+}
+
+if (typeof require !== "undefined" && require.main === module) {
+    runCli().catch((err) => {
+        console.error(
+            JSON.stringify({
+                valid: false,
+                error: err instanceof Error ? err.message : String(err),
+            })
+        );
+        process.exit(1);
+    });
+}
