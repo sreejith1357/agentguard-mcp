@@ -104,9 +104,8 @@ after(() => {
 });
 
 describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
-    it("matches Finch EWMA mean exactly and quantifies EMA variance 1/(1-alpha) inflation", () => {
+    it("AG-039: matches Finch EWMA mean and variance (with 1-alpha factor) exactly", () => {
         const windowSize = 20;
-        const alpha = 2 / (windowSize + 1);
         const series = Array.from({ length: 40 }, (_, i) => 50 + Math.sin(i * 0.4) * 3);
 
         const ref = finchEwmaReference(series, windowSize);
@@ -119,7 +118,7 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                 value: v,
                 requestedWindowSize: windowSize,
                 defaultWindowSize: 20,
-                outlierSigmaFactor: 3.5,
+                outlierSigmaFactor: 4.0,
                 minActiveSamples: 50,
                 staleDays: 7,
             });
@@ -128,12 +127,9 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
         }
 
         assert.ok(Math.abs(row.ema_mean - ref.mean) < 1e-12, "EMA mean should match Finch reference");
-        assert.ok(row.ema_variance > ref.variance, "AgentGuard EMA variance omits (1-alpha) multiplier");
-        const ratio = row.ema_variance / ref.variance;
-        const expectedRatio = 1 / (1 - alpha);
         assert.ok(
-            Math.abs(ratio - expectedRatio) < 0.02,
-            `Expected variance ratio near ${expectedRatio.toFixed(4)}, got ${ratio.toFixed(4)}`
+            Math.abs(row.ema_variance - ref.variance) < 1e-12,
+            `EMA variance (${row.ema_variance}) should match Finch reference (${ref.variance})`
         );
     });
 
@@ -306,6 +302,7 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                     assert.equal(row.observation_count, values.length);
                     if (row.winsorized_count === 0) {
                         assert.ok(Math.abs(row.ema_mean - ref.mean) < 1e-9);
+                        assert.ok(Math.abs(row.ema_variance - ref.variance) < 1e-9);
                     }
                 }
             ),

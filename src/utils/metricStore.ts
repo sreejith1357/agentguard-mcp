@@ -83,10 +83,9 @@ export function computeNextBaselineRow(
             }
         }
 
-        ema_mean = alpha * effective_value_used + (1 - alpha) * oldMean;
-        ema_variance =
-            alpha * Math.pow(effective_value_used - oldMean, 2) +
-            (1 - alpha) * oldVariance;
+        const effectiveDiff = effective_value_used - oldMean;
+        ema_mean = oldMean + alpha * effectiveDiff;
+        ema_variance = (1 - alpha) * (oldVariance + alpha * effectiveDiff * effectiveDiff);
         observation_count = existing.observation_count + 1;
         first_observed_at = existing.first_observed_at;
     }
