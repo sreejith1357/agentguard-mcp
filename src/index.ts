@@ -1503,11 +1503,29 @@ export function applyHttpServerTimeouts(srv: {
     srv.keepAliveTimeout = keepAliveTimeout;
 }
 
+async function ensureStartupTenantSeeded(tenantId: string): Promise<void> {
+    const cleanId = tenantId.trim();
+    if (!cleanId) return;
+    const existing = await getTenantAsync(cleanId);
+    if (!existing) {
+        await createTenantAsync({
+            tenant_id: cleanId,
+            name: cleanId === "default-tenant" ? "Default Tenant" : cleanId,
+            plan: "pro",
+        });
+    }
+}
+
 async function startStdioMode(): Promise<void> {
     registerProcessErrorHooks();
     validateStartupEnv(process.env);
     assertDistinctAuthKeys();
     await RepositoryFactory.getInstance().initialize();
+    await ensureStartupTenantSeeded("default-tenant");
+    const stdioTenantId = process.env.AGENTGUARD_STDIO_TENANT_ID?.trim();
+    if (stdioTenantId && stdioTenantId !== "default-tenant") {
+        await ensureStartupTenantSeeded(stdioTenantId);
+    }
     runDatabaseMaintenance().catch((err) => console.error("[AgentGuard] Maintenance error:", err));
     const transport = new StdioServerTransport();
     await server.connect(transport);
@@ -1521,6 +1539,7 @@ async function startHttpMode(): Promise<void> {
     setRequireExplicitTenantContext(true);
     const repoFactory = RepositoryFactory.getInstance();
     await repoFactory.initialize();
+    await ensureStartupTenantSeeded("default-tenant");
     const activeBackend = repoFactory.getBackend();
     console.log(`[AgentGuard] Storage schema verified (active backend: ${activeBackend.toUpperCase()})`);
     runDatabaseMaintenance().catch((err) =>
