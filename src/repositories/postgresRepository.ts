@@ -121,6 +121,9 @@ CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_parent
 CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_created
     ON session_checkpoints (created_at);
 
+CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_created
+    ON session_checkpoints (tenant_id, created_at);
+
 CREATE TABLE IF NOT EXISTS circuit_breakers (
     tenant_id               TEXT NOT NULL DEFAULT 'default-tenant' REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     project_id              TEXT NOT NULL DEFAULT 'default-project',
@@ -156,6 +159,9 @@ CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_metric_time
 
 CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_metric_id
     ON metric_observations (tenant_id, project_id, metric_name, id);
+
+CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_id
+    ON metric_observations (tenant_id, id);
 
 CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_recorded
     ON metric_observations (recorded_at);
@@ -237,6 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant ON call_logs(tenant_id, month
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_month ON call_logs(month_key);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tool ON call_logs(tenant_id, tool_name);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_called ON call_logs(called_at);
+CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant_id ON call_logs(tenant_id, id);
 
 CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
     tenant_id         TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
@@ -588,6 +595,15 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         description: "Add month_key index on tenant_monthly_quotas for indexed >13-month retention pruning",
         async up(exec) {
             await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key)`);
+        },
+    },
+    {
+        version: "3.3.0_per_tenant_caps_indexes",
+        description: "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
+        async up(exec) {
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_created ON session_checkpoints (tenant_id, created_at)`);
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_id ON metric_observations (tenant_id, id)`);
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant_id ON call_logs (tenant_id, id)`);
         },
     },
 ];
@@ -1194,7 +1210,8 @@ export class PostgresBaselineRepository implements IBaselineRepository {
 
     async recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
-        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 1000, 1);
+        const tenantCap = parseEnvInt("MAX_OBSERVATIONS_PER_TENANT", 5000, 1);
 
         await this.pool.runInTransaction(async (exec) => {
             await exec.query(
@@ -1210,6 +1227,15 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     ORDER BY id DESC OFFSET $4
                  )`,
                 [tid, pid, metricName, cap]
+            );
+            await exec.query(
+                `DELETE FROM metric_observations
+                 WHERE id IN (
+                    SELECT id FROM metric_observations
+                    WHERE tenant_id = $1
+                    ORDER BY id DESC OFFSET $2
+                 )`,
+                [tid, tenantCap]
             );
         });
     }
@@ -1308,7 +1334,8 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.metricName);
 
-        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 1000, 1);
+        const tenantCap = parseEnvInt("MAX_OBSERVATIONS_PER_TENANT", 5000, 1);
         const result = await this.pool.runInTransaction(async (exec) => {
             const now = new Date().toISOString();
             await exec.query(
@@ -1324,6 +1351,15 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     ORDER BY id DESC OFFSET $4
                  )`,
                 [tid, pid, params.metricName, cap]
+            );
+            await exec.query(
+                `DELETE FROM metric_observations
+                 WHERE id IN (
+                    SELECT id FROM metric_observations
+                    WHERE tenant_id = $1
+                    ORDER BY id DESC OFFSET $2
+                 )`,
+                [tid, tenantCap]
             );
 
             const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
@@ -1520,28 +1556,40 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             throw new CheckpointLimitError(sessionId, MAX_CHECKPOINTS);
         }
 
-        await this.pool.query(
-            `INSERT INTO session_checkpoints (
-                checkpoint_id, tenant_id, project_id, session_id, parent_checkpoint_id,
-                checkpoint_type, tool_name, status, content, metadata_json, tags_json,
-                payload_json, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-            [
-                checkpointId,
-                tid,
-                pid,
-                sessionId,
-                entry.parent_checkpoint_id ?? null,
-                entry.checkpoint_type ?? "reasoning",
-                entry.tool_name ?? null,
-                entry.status ?? null,
-                entry.content ?? "",
-                entry.metadata ? JSON.stringify(entry.metadata) : null,
-                entry.tags ? JSON.stringify(entry.tags) : null,
-                entry.payload ? JSON.stringify(entry.payload) : null,
-                entry.created_at ?? new Date().toISOString(),
-            ]
-        );
+        const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
+        await this.pool.runInTransaction(async (exec) => {
+            await exec.query(
+                `INSERT INTO session_checkpoints (
+                    checkpoint_id, tenant_id, project_id, session_id, parent_checkpoint_id,
+                    checkpoint_type, tool_name, status, content, metadata_json, tags_json,
+                    payload_json, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+                [
+                    checkpointId,
+                    tid,
+                    pid,
+                    sessionId,
+                    entry.parent_checkpoint_id ?? null,
+                    entry.checkpoint_type ?? "reasoning",
+                    entry.tool_name ?? null,
+                    entry.status ?? null,
+                    entry.content ?? "",
+                    entry.metadata ? JSON.stringify(entry.metadata) : null,
+                    entry.tags ? JSON.stringify(entry.tags) : null,
+                    entry.payload ? JSON.stringify(entry.payload) : null,
+                    entry.created_at ?? new Date().toISOString(),
+                ]
+            );
+            await exec.query(
+                `DELETE FROM session_checkpoints
+                 WHERE checkpoint_id IN (
+                    SELECT checkpoint_id FROM session_checkpoints
+                    WHERE tenant_id = $1
+                    ORDER BY created_at DESC OFFSET $2
+                 )`,
+                [tid, tenantCap]
+            );
+        });
     }
 
     async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
@@ -1998,6 +2046,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             return;
         }
 
+        const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         await this.pool.runInTransaction(async (exec) => {
             await exec.query(rollupSql, [entry.tenant_id, entry.tool_name, hour, errorInc, responseMs]);
             await exec.query(
@@ -2015,6 +2064,15 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                     entry.called_at,
                     entry.month_key,
                 ]
+            );
+            await exec.query(
+                `DELETE FROM call_logs
+                 WHERE id IN (
+                    SELECT id FROM call_logs
+                    WHERE tenant_id = $1
+                    ORDER BY id DESC OFFSET $2
+                 )`,
+                [entry.tenant_id, callTenantCap]
             );
         });
     }

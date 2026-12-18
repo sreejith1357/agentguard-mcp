@@ -71,6 +71,46 @@ function queryRowCounts(dbPath) {
     }
 }
 
+function queryTableBreakdown(dbPath) {
+    let roDb;
+    try {
+        roDb = new Database(dbPath, { readonly: true, fileMustExist: true });
+        const objects = roDb
+            .prepare("SELECT name, tbl_name, type FROM sqlite_master WHERE type IN ('table', 'index') AND tbl_name NOT LIKE 'sqlite_%'")
+            .all();
+        const tables = [...new Set(objects.filter((o) => o.type === "table").map((o) => o.tbl_name))];
+        const dbstatRows = roDb.prepare("SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name").all();
+        const bytesByObj = new Map(dbstatRows.map((r) => [r.name, Number(r.bytes || 0)]));
+        const objToTable = new Map(objects.map((o) => [o.name, o.tbl_name]));
+
+        const perTable = new Map();
+        for (const t of tables) {
+            perTable.set(t, { table: t, table_bytes: 0, total_bytes: 0, rows: 0 });
+        }
+        for (const [objName, bytes] of bytesByObj.entries()) {
+            const tbl = objToTable.get(objName);
+            if (!tbl || !perTable.has(tbl)) continue;
+            const entry = perTable.get(tbl);
+            entry.total_bytes += bytes;
+            if (objName === tbl) entry.table_bytes += bytes;
+        }
+        for (const entry of perTable.values()) {
+            if (!/^[a-zA-Z0-9_]+$/.test(entry.table)) continue;
+            entry.rows = roDb.prepare(`SELECT COUNT(*) AS cnt FROM ${entry.table}`).get().cnt;
+        }
+        return [...perTable.values()]
+            .map((e) => ({
+                table: e.table,
+                rows: e.rows,
+                table_mb: +(e.table_bytes / (1024 * 1024)).toFixed(3),
+                total_mb: +(e.total_bytes / (1024 * 1024)).toFixed(3),
+            }))
+            .sort((a, b) => b.total_mb - a.total_mb);
+    } finally {
+        if (roDb) roDb.close();
+    }
+}
+
 async function triggerGcProbe(gcPort) {
     const res = await fetch(`http://127.0.0.1:${gcPort}/gc`, { method: "POST" });
     if (!res.ok) throw new Error(`GC probe returned ${res.status}`);
@@ -464,10 +504,23 @@ async function run() {
                 `| ${Math.round(w.elapsed_s / 60 * 10) / 10}m (${w.elapsed_s}s) | ${w.rps} | ${w.p50_ms} | ${w.p97_5_ms} | ${w.p99_ms} | ${w.errors} | ${w.rss_mb} | ${w.gc_heap_mb} | ${w.db_mb} | ${w.wal_mb} | ${w.call_logs} | ${w.rollup_calls} | ${w.metric_observations} |`
             );
         }
-        console.log("\nLOAD_AUDIT_RESULT:", JSON.stringify(summary, null, 2));
-    } finally {
+
+        // Stop server cleanly so WAL flushes, then dump exact dbstat per-table sizes & row counts
         serverProc.kill("SIGTERM");
         await new Promise((r) => serverProc.on("close", r));
+        const breakdown = queryTableBreakdown(tmpDb);
+        summary.table_breakdown = breakdown;
+        console.log("\n| Table | Rows | Data (MB) | Total w/ Indexes (MB) |");
+        console.log("| --- | ---: | ---: | ---: |");
+        for (const t of breakdown) {
+            console.log(`| ${t.table} | ${t.rows} | ${t.table_mb} | ${t.total_mb} |`);
+        }
+        console.log("\nLOAD_AUDIT_RESULT:", JSON.stringify(summary, null, 2));
+    } finally {
+        if (serverProc.exitCode === null) {
+            serverProc.kill("SIGTERM");
+            await new Promise((r) => serverProc.on("close", r));
+        }
         await new Promise((r) => mockServer.close(r));
         for (const s of ["", "-wal", "-shm"]) {
             if (fs.existsSync(tmpDb + s)) fs.unlinkSync(tmpDb + s);

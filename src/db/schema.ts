@@ -280,6 +280,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     ON session_checkpoints (tenant_id, project_id, session_id, checkpoint_type);
                 CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created
                     ON session_checkpoints (created_at);
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_created
+                    ON session_checkpoints (tenant_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_session_checkpoints_parent
                     ON session_checkpoints (parent_checkpoint_id);
             `);
@@ -339,6 +341,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     ON metric_observations (tenant_id, project_id, metric_name, recorded_at);
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_id
                     ON metric_observations (tenant_id, project_id, metric_name, id);
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_id
+                    ON metric_observations (tenant_id, id);
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded
                     ON metric_observations (recorded_at);
             `);
@@ -390,6 +394,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 CREATE INDEX IF NOT EXISTS idx_call_logs_month ON call_logs(month_key);
                 CREATE INDEX IF NOT EXISTS idx_call_logs_tool ON call_logs(tenant_id, tool_name);
                 CREATE INDEX IF NOT EXISTS idx_call_logs_called ON call_logs(called_at);
+                CREATE INDEX IF NOT EXISTS idx_call_logs_tenant_id ON call_logs(tenant_id, id);
             `);
 
             database.exec(`
@@ -894,6 +899,20 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         up(database) {
             database.exec(`
                 CREATE INDEX IF NOT EXISTS idx_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key);
+            `);
+        },
+    },
+    {
+        version: "3.3.0_per_tenant_caps_indexes",
+        description: "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
+        up(database) {
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_created
+                    ON session_checkpoints (tenant_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_id
+                    ON metric_observations (tenant_id, id);
+                CREATE INDEX IF NOT EXISTS idx_call_logs_tenant_id
+                    ON call_logs (tenant_id, id);
             `);
         },
     },

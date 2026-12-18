@@ -393,10 +393,15 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     private stmtTrimObs = db.prepare<[string, string, string, number]>(
         "DELETE FROM metric_observations WHERE id IN (SELECT id FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ? ORDER BY id DESC LIMIT -1 OFFSET ?)"
     );
+    private stmtTrimObsTenant = db.prepare<[string, number]>(
+        "DELETE FROM metric_observations WHERE id IN (SELECT id FROM metric_observations WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)"
+    );
 
     private trimObservations(tid: string, pid: string, metricName: string): void {
-        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 5000, 1);
+        const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 1000, 1);
         this.stmtTrimObs.run(tid, pid, metricName, cap);
+        const tenantCap = parseEnvInt("MAX_OBSERVATIONS_PER_TENANT", 5000, 1);
+        this.stmtTrimObsTenant.run(tid, tenantCap);
     }
 
     private getCacheKey(tid: string, pid: string, name: string): string {
@@ -664,11 +669,15 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     private stmtStats = db.prepare(
         `SELECT COUNT(DISTINCT session_id) AS total_sessions, COUNT(*) AS total_checkpoints FROM session_checkpoints WHERE tenant_id = ? AND project_id = ?`
     );
+    private stmtTrimCheckpointsTenant = db.prepare<[string, number]>(
+        `DELETE FROM session_checkpoints WHERE rowid IN (SELECT rowid FROM session_checkpoints WHERE tenant_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)`
+    );
 
     async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
+        const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
 
         const insertTx = db.transaction(() => {
             const countRow = this.stmtCount.get(tid, pid, sessionId) as { count: number };
@@ -688,9 +697,11 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
                 entry.payload ? JSON.stringify(entry.payload) : null,
                 entry.created_at ?? new Date().toISOString()
             );
+
+            this.stmtTrimCheckpointsTenant.run(tid, tenantCap);
         });
 
-        insertTx();
+        withSqliteBusyRetry(() => insertTx());
     }
 
     async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
@@ -824,6 +835,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    private stmtTrimCallLogsTenant = db.prepare<[string, number]>(
+        "DELETE FROM call_logs WHERE id IN (SELECT id FROM call_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)"
+    );
 
     private stmtUpsertCallRollup = db.prepare<[string, string, string, number, number]>(`
         INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
@@ -1084,6 +1098,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             return;
         }
 
+        const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         const insertBoth = db.transaction(() => {
             this.stmtUpsertCallRollup.run(
                 entry.tenant_id,
@@ -1103,6 +1118,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 entry.called_at,
                 entry.month_key
             );
+            this.stmtTrimCallLogsTenant.run(entry.tenant_id, callTenantCap);
         });
         insertBoth();
     }

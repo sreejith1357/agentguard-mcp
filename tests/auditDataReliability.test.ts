@@ -466,6 +466,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.2.7_metric_obs_trim_index",
                 "3.2.8_call_log_hourly_rollup",
                 "3.2.9_quota_month_index",
+                "3.3.0_per_tenant_caps_indexes",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -681,7 +682,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup", "3.2.9_quota_month_index"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup", "3.2.9_quota_month_index", "3.3.0_per_tenant_caps_indexes"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
@@ -1260,6 +1261,97 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             const eqp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM call_log_hourly_rollup WHERE hour < ?").all(hour399).map((r) => String(r.detail || "")).join(" | ");
             assert.match(eqp, /idx_call_log_rollup_hour/);
             assert.equal(/\\bSCAN\\b/i.test(eqp), false, "Unexpected SCAN on rollup retention: " + eqp);
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
+    it("enforces per-tenant row caps on session_checkpoints, metric_observations, and call_logs, defaults SESSION_TTL_DAYS=7, and avoids TEMP B-TREE", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-tenant-caps-${Date.now()}.db`);
+
+        const script = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository, getBaselineRepository, getCausalTraceRepository } = await import("./src/repositories/factory.js");
+            const { runDatabaseMaintenance } = await import("./src/utils/maintenance.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const ctrl = getControlPlaneRepository();
+            const base = getBaselineRepository();
+            const trace = getCausalTraceRepository();
+            const now = new Date().toISOString();
+            ctrl.upsertTenant({ tenant_id: "cap-a", name: "A", plan: "free", monthly_quota: 100000, created_at: now, email: null, notes: null });
+            ctrl.upsertTenant({ tenant_id: "cap-b", name: "B", plan: "free", monthly_quota: 100000, created_at: now, email: null, notes: null });
+
+            // 1. session_checkpoints per-tenant rolling cap across multiple sessions (Tenant B isolated)
+            process.env.MAX_CHECKPOINTS_PER_TENANT = "10";
+            for (let i = 0; i < 15; i++) {
+                await trace.append("sess_" + (i % 5), {
+                    id: "cp_a_" + i,
+                    checkpoint_type: "reasoning",
+                    content: "step " + i,
+                    created_at: new Date(Date.now() + i * 1000).toISOString(),
+                }, "cap-a", "default-project");
+            }
+            await trace.append("sess_b", { id: "cp_b_0", checkpoint_type: "reasoning", content: "b", created_at: now }, "cap-b", "default-project");
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = 'cap-a'").get().cnt, 10);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = 'cap-b'").get().cnt, 1);
+
+            // 2. metric_observations per-tenant cap across multiple metrics + default per-metric cap=1000
+            process.env.MAX_OBSERVATIONS_PER_TENANT = "10";
+            for (let i = 0; i < 15; i++) {
+                base.recordObservation("m_" + (i % 3), 100 + i, "cap-a", "default-project");
+            }
+            base.recordObservation("m_0", 200, "cap-b", "default-project");
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM metric_observations WHERE tenant_id = 'cap-a'").get().cnt, 10);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM metric_observations WHERE tenant_id = 'cap-b'").get().cnt, 1);
+
+            // 3. call_logs per-tenant cap even in full mode
+            process.env.CALL_LOG_MODE = "full";
+            process.env.MAX_CALL_LOGS_PER_TENANT = "10";
+            for (let i = 0; i < 15; i++) {
+                ctrl.insertCallLog({
+                    tenant_id: "cap-a", project_id: "default-project", env: "prod", tool_name: "health_check",
+                    success: true, response_time_ms: 5, error_code: null, called_at: now, month_key: now.slice(0, 7)
+                });
+            }
+            ctrl.insertCallLog({
+                tenant_id: "cap-b", project_id: "default-project", env: "prod", tool_name: "health_check",
+                success: true, response_time_ms: 5, error_code: null, called_at: now, month_key: now.slice(0, 7)
+            });
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 'cap-a'").get().cnt, 10);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 'cap-b'").get().cnt, 1);
+
+            // 4. Default SESSION_TTL_DAYS=7 prunes 8-day-old session checkpoints & observations, keeps 5-day-old
+            delete process.env.SESSION_TTL_DAYS;
+            const d8 = new Date(Date.now() - 8 * 86400_000).toISOString();
+            const d5 = new Date(Date.now() - 5 * 86400_000).toISOString();
+            db.prepare("INSERT INTO session_checkpoints (checkpoint_id, tenant_id, project_id, session_id, checkpoint_type, content, created_at) VALUES ('old_8', 'cap-b', 'p1', 's', 'reasoning', 'x', ?)").run(d8);
+            db.prepare("INSERT INTO session_checkpoints (checkpoint_id, tenant_id, project_id, session_id, checkpoint_type, content, created_at) VALUES ('keep_5', 'cap-b', 'p1', 's', 'reasoning', 'x', ?)").run(d5);
+            await runDatabaseMaintenance();
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE checkpoint_id = 'old_8'").get().cnt, 0);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE checkpoint_id = 'keep_5'").get().cnt, 1);
+
+            // 5. EXPLAIN QUERY PLAN for all three trim queries must not SCAN or TEMP B-TREE
+            const eqpCp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM session_checkpoints WHERE checkpoint_id IN (SELECT checkpoint_id FROM session_checkpoints WHERE tenant_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)").all("cap-a", 3000).map((r) => String(r.detail || "")).join(" | ");
+            const eqpObs = db.prepare("EXPLAIN QUERY PLAN DELETE FROM metric_observations WHERE id IN (SELECT id FROM metric_observations WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)").all("cap-a", 5000).map((r) => String(r.detail || "")).join(" | ");
+            const eqpCall = db.prepare("EXPLAIN QUERY PLAN DELETE FROM call_logs WHERE id IN (SELECT id FROM call_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)").all("cap-a", 5000).map((r) => String(r.detail || "")).join(" | ");
+            for (const plan of [eqpCp, eqpObs, eqpCall]) {
+                assert.equal(/TEMP B-TREE/i.test(plan), false, "Unexpected TEMP B-TREE: " + plan);
+                assert.equal(/\\bSCAN\\b/i.test(plan), false, "Unexpected SCAN: " + plan);
+            }
         `;
 
         try {

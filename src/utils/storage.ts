@@ -132,7 +132,7 @@ export async function getStorageStats(
  * Execute rolling TTL pruning and incremental vacuuming within a transaction.
  */
 export async function cleanupOldSessions(
-    maxAgeMs: number = parseInt(process.env.SESSION_TTL_DAYS ?? "30", 10) * 24 * 60 * 60 * 1000
+    maxAgeMs: number = parseInt(process.env.SESSION_TTL_DAYS ?? "7", 10) * 24 * 60 * 60 * 1000
 ): Promise<{ deleted_files: number; deleted_records: number }> {
     const nowMs = Date.now();
     const sessionCutoff = new Date(nowMs - maxAgeMs).toISOString();

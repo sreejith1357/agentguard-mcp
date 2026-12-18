@@ -27,7 +27,7 @@ export function computeQuotaCutoffMonth(nowMs: number = Date.now(), keepMonths: 
  * Executes rolling TTL pruning and storage reclamation on the active backend.
  */
 export async function runDatabaseMaintenance(
-    retentionDays: number = parseEnvInt("SESSION_TTL_DAYS", 30, 1),
+    retentionDays: number = parseEnvInt("SESSION_TTL_DAYS", 7, 1),
     callLogDays: number = parseEnvInt("CALL_LOG_TTL_DAYS", 14, 1),
     auditLogDays: number = parseEnvInt("AUDIT_LOG_TTL_DAYS", 180, 1),
     rollupDays: number = parseEnvInt("CALL_LOG_ROLLUP_TTL_DAYS", 400, 1),

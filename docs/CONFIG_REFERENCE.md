@@ -87,9 +87,11 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `ALLOWED_HTTP_PORTS` | `"80,443"` | Comma-separated ports `[1, 65535]` | Allowed destination ports in `ssrfGuard.ts` for `health_check` and webhooks. |
 | `SSRF_ALLOWED_PORTS` | *(unset)* | Comma-separated ports `[1, 65535]` | Fallback alias if `ALLOWED_HTTP_PORTS` is unset. |
 | `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |
-| `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Maximum stored checkpoints per session before older checkpoints prune. |
-| `SESSION_TTL_DAYS` | `30` | Integer `>= 1` | Retention window in days for sessions and legacy file storage cleanup. |
+| `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Maximum stored checkpoints per session before older checkpoints are rejected (`CheckpointLimitError`). |
+| `MAX_CHECKPOINTS_PER_TENANT` | `3000` | Integer `>= 1` | Rolling per-tenant row cap across all sessions in `session_checkpoints`; oldest rows for the tenant are trimmed on insert. |
+| `SESSION_TTL_DAYS` | `7` | Integer `>= 1` | Retention window in days for `session_checkpoints`, `metric_observations`, and `webhook_deliveries` maintenance pruning. |
 | `CALL_LOG_MODE` | `"sampled"` | `"full"` \| `"sampled"` \| `"failures"` | Call logging detail policy: `"sampled"` stores all failures and 1% of successes in `call_logs` while incrementing `call_log_hourly_rollup` for every call; `"failures"` stores only failures in `call_logs`; `"full"` stores every call in both. |
+| `MAX_CALL_LOGS_PER_TENANT` | `5000` | Integer `>= 1` | Rolling per-tenant row cap for detailed rows retained in `call_logs`; oldest rows for the tenant are trimmed when raw logs are persisted. |
 | `CALL_LOG_TTL_DAYS` | `14` | Integer `>= 1` | Retention window in days for `call_logs` batched pruning (`5000` rows/batch; monthly quota counters persist independently in `tenant_monthly_quotas`). |
 | `CALL_LOG_ROLLUP_TTL_DAYS` | `400` | Integer `>= 1` | Retention window in days for hourly analytics summaries in `call_log_hourly_rollup`. |
 | `AUDIT_LOG_TTL_DAYS` | `180` | Integer `>= 1` | Retention window in days for `admin_audit_logs` maintenance pruning. |
@@ -103,7 +105,8 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `EMA_WINDOW_SIZE` | `20` | Integer `[2, 1000]` | Exponential Moving Average window (`alpha = 2 / (N + 1)`). |
 | `BASELINE_MIN_ACTIVE_SAMPLES` | `50` | Integer `[5, 10000]` | Minimum observations before baseline exits warmup / active calibration. |
 | `BASELINE_STALE_DAYS` | `14` | Integer `[1, 3650]` | Days without observations before a baseline is marked stale. |
-| `MAX_OBSERVATIONS_PER_METRIC` | `5000` | Integer `>= 1` | Maximum `metric_observations` retained per tenant/agent/metric sliding window. |
+| `MAX_OBSERVATIONS_PER_METRIC` | `1000` | Integer `>= 1` | Maximum `metric_observations` retained per `(tenant_id, project_id, metric_name)` sliding window. |
+| `MAX_OBSERVATIONS_PER_TENANT` | `5000` | Integer `>= 1` | Rolling per-tenant row cap across all metrics in `metric_observations`; oldest rows for the tenant are trimmed on insert. |
 | `CIRCUIT_FAILURE_THRESHOLD` | `5` | Integer `[1, 1000]` | Default consecutive failures required to trip a circuit breaker to `OPEN`. |
 | `CIRCUIT_COOLDOWN_SECONDS` | `60` | Integer `[1, 86400]` | Cooldown duration in `OPEN` state before transitioning to `HALF_OPEN`. |
 | `CIRCUIT_SUCCESS_THRESHOLD` | `1` | Integer `[1, 100]` | Successful probe calls in `HALF_OPEN` required to close the circuit. |
