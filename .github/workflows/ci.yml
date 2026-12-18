@@ -32,6 +32,9 @@ jobs:
       - name: Strict unused-symbols check
         run: npx --no-install tsc --noEmit --noUnusedLocals --noUnusedParameters
 
+      - name: Verify manifest version consistency
+        run: node scripts/check-versions.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

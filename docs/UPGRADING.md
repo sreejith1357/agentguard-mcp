@@ -1,0 +1,76 @@
+# Upgrading & Rollback Guide
+
+> **Current staged manifests:** `3.2.0` (`package.json`, manifests, Python SDK)  
+> **Recommended release tag:** **`4.0.0`** — changes since `v3.1.2` include breaking runtime, protocol, authentication, webhook signing, SSRF default, and one-way schema changes.
+
+---
+
+## 1. Mandatory Pre-Upgrade Backup (One-Way Migrations)
+
+Versioned migrations in `src/db/schema.ts` and `src/repositories/postgresRepository.ts` are **one-way** and cannot be automatically downgraded by running an older AgentGuard binary. Always back up your database **before** upgrading:
+
+### SQLite (`STORAGE_BACKEND=sqlite`)
+Run the online WAL backup utility (`VACUUM INTO`) while the database is live or quiesced:
+
+```bash
+npm run backup -- /backups/agentguard-pre-upgrade.db
+```
+
+### PostgreSQL (`STORAGE_BACKEND=postgres`)
+Take a full custom-format dump prior to starting the upgraded image:
+
+```bash
+pg_dump --format=custom --no-owner --file=/backups/agentguard-pre-upgrade.dump "$DATABASE_URL"
+```
+
+*(See [`docs/PG_RESTORE_RUNBOOK.md`](PG_RESTORE_RUNBOOK.md) for point-in-time and full restore commands.)*
+
+---
+
+## 2. Upgrading from `v3.1.x`
+
+### Step 1: Upgrade Runtime to Node.js >= 22
+Node.js `20.x` is no longer supported. Update your runtime or use the digest-pinned `Dockerfile` (`node:22-slim`).
+
+### Step 2: Configure Required Production Secrets
+In `NODE_ENV=production`, the server now **fails closed** if key environment variables are missing or misconfigured:
+
+1. **Separate Admin vs MCP Keys**: Set distinct values for `AGENTGUARD_ADMIN_KEY` and `AGENTGUARD_API_KEY` (startup fails if identical). Unset keys refuse `/admin`, `/mcp`, `/sse`, and `/messages` unless `AGENTGUARD_DEV_MODE=true` on loopback (`127.0.0.1` / `localhost` / `::1`) with local `Host`/`Origin`.
+2. **Webhook Secret Encryption (`AGENTGUARD_WEBHOOK_KEK`)**: Set a high-entropy secret (`>= 32` characters / hex / base64). Creation and migration of `webhooks.secret` (`enc:v1:...`) fail closed in production if unset. Existing plaintext rows are encrypted automatically once on startup migration `3.2.2_encrypt_webhook_secrets`.
+3. **Audit Checkpoint Signing (`AGENTGUARD_AUDIT_KEY`)**: Set a dedicated HMAC-SHA256 secret. In production, audit retention pruning and `npm run audit:verify` fail closed if `AGENTGUARD_AUDIT_KEY` is missing. Export the latest hash externally after upgrades via `npm run audit:export-hash`.
+
+### Step 3: Review Changed Defaults & HTTP Contracts
+- **CORS (`CORS_ORIGIN`)**: Defaults to `false` (disabled) in all environments. Browser-hosted consoles on separate origins must configure an explicit allowlist.
+- **Health Probes**: `GET /health` returns minimal server/database status (`200`/`503`) without cross-tenant diagnostics. Point Kubernetes liveness/readiness probes to `GET /livez` and `GET /readyz` (`503` during `SIGTERM` drain), and point internal telemetry dashboards to authenticated `GET /admin/health`.
+- **SSRF Outbound Ports**: `health_check` and webhook delivery allow only ports `80` and `443` by default. Set `ALLOWED_HTTP_PORTS` / `SSRF_ALLOWED_PORTS` if internal/custom ports are required.
+- **Fail-Closed Rate Limits & Quota Counter**: `RATE_LIMIT_FAIL_MODE` defaults to `"closed"` (set `"fallback"` to allow bounded in-process buckets on DB failure). Monthly quotas are reserved atomically at request ingress via `tenant_monthly_quotas` (automatically backfilled from `call_logs` during migration `3.2.6_tenant_monthly_quotas`).
+- **Call Log Retention (`CALL_LOG_TTL_DAYS`)**: Default retention lowered from `90` to `14` days to bound storage growth; set `CALL_LOG_TTL_DAYS=90` to retain longer history.
+- **HTTP Validation**: Repeated query params, JSON nesting depth `> 64`, `NaN`/`Infinity` numerics, non-matching `X-Request-ID` headers (`^[A-Za-z0-9._-]{1,64}$`), and non-local dev `Host`/`Origin` are rejected or normalized with structured JSON error bodies.
+
+### Step 4: Dual Webhook Signing (`v2` + Legacy `v1`) Rollout
+1. **Default Dual Delivery**: AgentGuard emits `X-AgentGuard-Signature-Version: v2` and `X-AgentGuard-Signature: t=<unix_sec>,v2=<hex_v2>,v1=<hex_v1>` (`v2` = HMAC-SHA256 over `${t}.${rawBody}`, `v1` = HMAC-SHA256 over `rawBody`). Legacy `v1` receivers and upgraded `v2` receivers both verify during rollout.
+2. **Upgrade Receivers**: Upgrade your Python (`agentguard-mcp-sdk`) or Node receivers (`verify_webhook_signature` / `verifyWebhookSignature`) to accept `v2` timestamps and `${t}.${rawBody}` signing.
+3. **Disable Legacy `v1`**: Once all webhook consumers verify `v2`, set `WEBHOOK_SIGNATURE_V1=false` to emit `v2` signatures exclusively.
+
+### Step 5: Webhook Key Rotation (Zero Downtime)
+To rotate `AGENTGUARD_WEBHOOK_KEK`:
+1. Set `AGENTGUARD_WEBHOOK_PREVIOUS_KEK=<old_kek>` and `AGENTGUARD_WEBHOOK_KEK=<new_kek>`.
+2. Take a fresh backup first (`npm run backup` or `pg_dump`).
+3. Execute `rotateWebhookSecretsSqlite` / `rotateWebhookSecretsPostgres` cleanly, then remove `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` once complete.
+
+---
+
+## 3. Rollback Procedure
+
+Do **not** downgrade the binary directly against an upgraded database—older releases cannot decrypt `enc:v1:...` webhook secrets, write hash-chained `admin_audit_logs` / `audit_chain_checkpoints`, or interpret migrated schemas cleanly.
+
+1. **Stop traffic & terminate the upgraded AgentGuard instance.**
+2. **Restore pre-upgrade database state:**
+   - **SQLite**: Replace the DB file (and remove stale `-wal` / `-shm` sidecars) from your pre-upgrade backup:
+     ```bash
+     rm -f /app/data/agentguard.db-wal /app/data/agentguard.db-shm
+     cp /backups/agentguard-pre-upgrade.db /app/data/agentguard.db
+     ```
+   - **PostgreSQL**: Restore from `/backups/agentguard-pre-upgrade.dump` following [`docs/PG_RESTORE_RUNBOOK.md`](PG_RESTORE_RUNBOOK.md).
+3. **Deploy the previous container image / git tag (`v3.1.2`)** with the previous environment configuration.
+4. **Verify** `/health` returns `200` and existing API keys / webhooks operate normally.

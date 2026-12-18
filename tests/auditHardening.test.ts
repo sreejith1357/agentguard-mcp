@@ -521,4 +521,74 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.match(configRef, new RegExp(`\\b${envVar}\\b`), `CONFIG_REFERENCE.md missing ${envVar}`);
         }
     });
+
+    it("checks manifest version consistency via scripts/check-versions.mjs, runs in CI, and ships clean CHANGELOG + UPGRADING docs", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+
+        assert.equal(fs.existsSync("scripts/check-versions.mjs"), true, "scripts/check-versions.mjs must exist");
+        const okOut = execFileSync(process.execPath, ["scripts/check-versions.mjs"], { encoding: "utf8" });
+        assert.match(okOut, /match/i);
+
+        // Temp root with mismatched manifest must fail non-zero
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag-ver-"));
+        try {
+            for (const rel of [
+                "package.json",
+                "package-lock.json",
+                "server.json",
+                "mcp.json",
+                "smithery.yaml",
+                "glama.json",
+                "sdk/python/pyproject.toml",
+                "sdk/python/agentguard/__init__.py",
+                "sdk/python/agentguard/client.py",
+                "sdk/python/agentguard/async_client.py",
+                "sdk/python/tests/test_sdk.py",
+                "src/index.ts",
+                "public/admin.html",
+            ]) {
+                const dst = path.join(tmpRoot, rel);
+                fs.mkdirSync(path.dirname(dst), { recursive: true });
+                fs.copyFileSync(rel, dst);
+            }
+            const pkgVer = JSON.parse(fs.readFileSync(path.join(tmpRoot, "package.json"), "utf8")).version;
+            const sj = JSON.parse(fs.readFileSync(path.join(tmpRoot, "server.json"), "utf8"));
+            sj.version = "9.9.9";
+            fs.writeFileSync(path.join(tmpRoot, "server.json"), JSON.stringify(sj, null, 2));
+
+            let exitedNonZero = false;
+            try {
+                execFileSync(process.execPath, ["scripts/check-versions.mjs", "--root", tmpRoot], {
+                    encoding: "utf8",
+                    stdio: "pipe",
+                });
+            } catch (err: any) {
+                exitedNonZero = err.status !== 0;
+                assert.match(`${err.stdout || ""}${err.stderr || ""}`, /server\.json/);
+            }
+            assert.equal(exitedNonZero, true, `Expected mismatch against ${pkgVer} to fail`);
+        } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+
+        const ciYml = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ciYml, /check-versions\.mjs/);
+
+        assert.equal(fs.existsSync("docs/UPGRADING.md"), true, "docs/UPGRADING.md must exist");
+        const upgrading = fs.readFileSync("docs/UPGRADING.md", "utf8");
+        assert.match(upgrading, /rollback/i);
+        assert.match(upgrading, /AGENTGUARD_WEBHOOK_KEK/);
+        assert.match(upgrading, /AGENTGUARD_AUDIT_KEY/);
+
+        const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+        assert.match(changelog, /Keep a Changelog/i);
+        assert.match(changelog, /## \[Unreleased\]/);
+        assert.doesNotMatch(changelog, /autocannon -> hyperid -> uuid/);
+        assert.match(changelog, /WEBHOOK_SIGNATURE_V1/);
+        assert.match(changelog, /AGENTGUARD_AUDIT_KEY/);
+        assert.match(changelog, /tenant_monthly_quotas/);
+        assert.match(changelog, /analyze_causality/);
+    });
 });

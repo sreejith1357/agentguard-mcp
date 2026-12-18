@@ -1,61 +1,63 @@
 # Changelog
 
-All notable changes to AgentGuard MCP will be documented in this file.
+All notable changes to this project will be documented in this file.
 
-## [4.0.0] - Recommended Version (Supersedes Staged `3.2.0` Pre-Release)
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **SemVer Recommendation**: Manifests on `fix/phase2` currently carry `3.2.0` from pre-audit staging, but because the hardened changes since `v3.1.x` introduce multiple backward-incompatible security, runtime, protocol, and HTTP contract breaks, the next tagged release **should be published as `4.0.0` (Major)**.
+## [Unreleased]
 
-### Breaking Changes (Since `v3.1.2`)
-- **Tenant Context & Rate-Limit Fail-Closed Defaults**:
-  - `getTenantContext()` now throws `MissingTenantContextError` in HTTP mode when no `AsyncLocalStorage` tenant context is active; implicit `"default-tenant"` fallback is restricted exclusively to `--stdio` / `MCP_TRANSPORT=stdio`.
-  - `RATE_LIMIT_FAIL_MODE` now defaults to `"closed"` instead of fail-open when storage quota checks fail (set `RATE_LIMIT_FAIL_MODE=fallback` to opt into bounded in-process fallback).
-  - Unauthenticated requests to `/admin`, `/mcp`, `/sse`, and `/messages` are **refused (`401 Unauthorized`)** unless `AGENTGUARD_DEV_MODE=true` is enabled on loopback-only listeners (`127.0.0.1`, `::1`, `localhost`) with local `Host`/`Origin`.
-  - Server startup fails fast when `AGENTGUARD_ADMIN_KEY === AGENTGUARD_API_KEY`, when `STORAGE_BACKEND`/`PORT`/`RATE_LIMIT_FAIL_MODE`/`DATABASE_URL` fail Zod startup validation, or when PostgreSQL fails to connect. Tenant keys never grant `/admin` access; SSE `/messages` returns `403` unless the caller uses the exact API key identity that opened `/sse`.
-- **Webhook Signing (`v2`), Replay Protection & At-Rest Encryption**:
-  - Outbound webhooks now emit `X-AgentGuard-Signature-Version: v2` and `X-AgentGuard-Signature: t=<unix_sec>,v2=<hex_hmac>` signed over `${t}.${rawBody}` (replacing legacy `v1`). Receivers (`verifyWebhookSignature` and Python SDK `verify_webhook_signature`) retain `v1` compatibility during migration unless `v2` is explicitly enforced.
-  - `AGENTGUARD_WEBHOOK_KEK` (or `AGENTGUARD_WEBHOOK_SECRET_KEY`) is required in `NODE_ENV=production` to encrypt `webhooks.secret` (`enc:v1:...`), to decrypt encrypted rows, and when invoking webhook encryption/rotation migrations (failing closed when omitted).
-- **SSRF Outbound Port Restriction (`80` / `443` Default) & Protocol Hardening**:
-  - `health_check` and webhook delivery now restrict outbound destinations to ports `80` and `443` by default (`ALLOWED_HTTP_PORTS` / `SSRF_ALLOWED_PORTS` required to allow non-standard ports), block `https://` → `http://` downgrade redirects, strip trailing DNS dots, block `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`, `192.0.0.0/24`, and destroy response streams at `maxBodyBytes`.
-- **CORS Default Disabled (`false`)**:
-  - Unset `CORS_ORIGIN` now defaults to `false` across **all** environments (removing the prior `*` wildcard default in non-production keyed mode). Browser clients from external origins must configure `CORS_ORIGIN` explicitly.
-- **Minimal Public `/health` Output & Probe Split**:
-  - Public `GET /health` no longer exposes cross-tenant usage totals, open circuit counts, or tenant details, returning only minimal server/database health fields. Full cross-tenant diagnostics moved to authenticated `GET /admin/health`; Kubernetes-style `GET /livez` and `GET /readyz` (`503` during `SIGTERM` drain) were added.
-- **Node.js `>=22` Runtime Requirement**:
-  - Minimum supported Node.js version raised to `>=22` across `package.json`, `Dockerfile` (pinned `node:22-slim` SHA256 digest), and CI (Node 20 dropped).
-- **Strict Input Bounds, Auth Rate Limits & Admin CSP**:
-  - Repeated array/object query parameters return `400`; `limit` query/store bounds clamp to `[1, 1000]`; JSON nesting `> 64` returns `400`; `NaN`/`Infinity` rejected across numeric tool schemas; failed `/admin` auth throttled (`ADMIN_AUTH_FAIL_MAX=10/min`); `/admin` removes `'unsafe-inline'` via externalized `/admin/app.js` and `/admin/app.css`.
+> **Release Version Note:** Workspace manifests currently remain at `3.2.0` pending final release tagging. Because the cumulative changes below introduce breaking security, runtime, API, and schema changes since `v3.1.2`, the recommended next release version is **`4.0.0` (YYYY-MM-DD)**.
 
-### Security, Reliability & Operations (Staged `3.2.0` + `fix/phase2` Hardening)
-- **Tamper-Evident Audit Log Chaining & Verification CLI**: SHA-256 `prev_hash` → `entry_hash` chaining across SQLite & PostgreSQL plus `npm run audit:verify` (`src/utils/verifyAuditLog.ts`).
-- **Linear/Timeout-Killed ReDoS Engine & Algorithm Fixes**: Isolated worker timeout engine in `validate_tool_response`; `(1 - alpha)` EMA variance factor, sliding-window outlier ratio, `HALF_OPEN` single-probe lease, atomic `resetCircuit`, `session_id`-scoped recursive CTE with `lineage_truncated`, and bounded `McpServer` pooling.
-- **Non-Destructive Versioned Migrations & Online Backups**: Transactional `schema_migrations` copy-and-swap upgrades (zero `DROP TABLE` data loss), SQLite WAL `auto_vacuum=INCREMENTAL` + `npm run backup`, webhook key rotation helpers, Python SDK `verify_webhook_signature`, and Apache-2.0 governance docs.
+### Added
+- **Atomic Monthly Quota Counter (`tenant_monthly_quotas`)**: Added dedicated `(tenant_id, month_key, count)` counter table with single-UPSERT atomic reservation at request ingress (`consumeMonthlyQuotaUnit`), removing per-request `COUNT(*) FROM call_logs` scans, plus migration `3.2.6_tenant_monthly_quotas` to backfill counts from historical `call_logs`.
+- **Covering Observation Trim Index**: Added `idx_metric_obs_tenant_metric_id` (`3.2.7_metric_obs_trim_index`) across SQLite and PostgreSQL to eliminate temporary B-tree sorting on `metric_observations` cap enforcement.
+- **Tamper-Evident Audit Log & Signed Checkpoints**: Added SHA-256 `prev_hash` → `entry_hash` chaining on `admin_audit_logs` (`3.2.4_audit_log_hash_chain`), `audit_chain_checkpoints` (`3.2.5_audit_chain_checkpoints`) storing SHA-256 chain hashes signed with `HMAC-SHA256` via `AGENTGUARD_AUDIT_KEY`, `npm run audit:verify`, and `npm run audit:export-hash`.
+- **Dual Webhook Signing (`v2` + Legacy `v1`) & At-Rest KEK Encryption**: Outbound webhooks send `X-AgentGuard-Signature-Version: v2` and `X-AgentGuard-Signature: t=<sec>,v2=<hmac>,v1=<legacy_hmac>` by default (`WEBHOOK_SIGNATURE_V1=true`), with `WEBHOOK_SIGNATURE_V1=false` to disable `v1`, timestamp replay window enforcement, and AES-256-GCM encryption (`enc:v1:...`) + key rotation for `webhooks.secret`.
+- **Versioned Idempotent Migrations & Backups**: Added ordered, transactional `schema_migrations` runners for both SQLite and PostgreSQL, SQLite online WAL backup (`npm run backup`), periodic WAL checkpointing, one-time `auto_vacuum=INCREMENTAL` setup, and [`docs/PG_RESTORE_RUNBOOK.md`](docs/PG_RESTORE_RUNBOOK.md).
+- **Kubernetes Probes & Diagnostics Split**: Added `GET /livez`, `GET /readyz` (`503` during graceful `SIGTERM` drain), and authenticated `GET /admin/health`.
+- **Open-Source Governance & Tooling**: Switched to Apache-2.0 (`LICENSE`, `NOTICE`, SPDX source headers), added `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, GitHub issue/PR templates, `CODEOWNERS`, Dependabot, [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/CONFIG_REFERENCE.md`](docs/CONFIG_REFERENCE.md), [`docs/UPGRADING.md`](docs/UPGRADING.md), `scripts/check-versions.mjs`, mixed-workload soak tooling (`load-test/soak_audit.mjs`), and GitHub Actions CI workflows (including CodeQL, Trivy, Gitleaks, CycloneDX SBOM, and a `postgres:16` CI test job—CI Postgres job configured in `.github/workflows/ci.yml`, locally validated against mock `pg` pools and not yet verified by a pushed GitHub Actions CI run).
 
-## [3.2.0] - 2026-11-27 (Pre-Audit Staging Snapshot)
+### Changed
+- **Breaking — Fail-Closed Tenant & Auth Isolation**:
+  - `getTenantContext()` throws `MissingTenantContextError` in HTTP mode when no `AsyncLocalStorage` context exists; implicit `"default-tenant"` fallback is permitted only in `--stdio` / `MCP_TRANSPORT=stdio`.
+  - Unauthenticated `/admin`, `/mcp`, `/sse`, and `/messages` requests return `401 Unauthorized` unless `AGENTGUARD_DEV_MODE=true` on loopback listeners (`127.0.0.1`, `::1`, `localhost`) with local `Host` and `Origin` headers.
+  - Server startup fails fast when `AGENTGUARD_ADMIN_KEY === AGENTGUARD_API_KEY`, when Zod env config validation fails (`STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_MODE`, `DATABASE_URL`), or when PostgreSQL connection fails. Tenant keys never authorize `/admin/*`; SSE `/messages` returns `403` unless the caller matches the exact API key identity that opened `/sse`.
+- **Breaking — Rate Limit & Quota Fail-Closed Default**: `RATE_LIMIT_FAIL_MODE` defaults to `"closed"` (instead of fail-open) when storage rate/quota checks fail; opt into bounded fallback via `RATE_LIMIT_FAIL_MODE=fallback`. Tool scopes, RPM limits, monthly quotas, and `call_logs` are enforced per `tools/call` across `/mcp` (single & batch), `/sse` + `/messages`, and `--stdio`.
+- **Breaking — Required Production Encryption & Audit Keys**: `AGENTGUARD_WEBHOOK_KEK` (or `AGENTGUARD_WEBHOOK_SECRET_KEY`) is required in `NODE_ENV=production` to encrypt/decrypt/rotate webhook secrets, and `AGENTGUARD_AUDIT_KEY` is required in `NODE_ENV=production` for pruning checkpoint signing and verification (verification rejects forged or stripped HMAC signatures).
+- **Breaking — Schema Tenant Foreign Keys & Startup Seeding**: Added missing `tenant_id` `ON DELETE CASCADE` foreign keys across SQLite and PostgreSQL tenant tables, wrapped `deleteTenantCascade` in transactions, replaced `DROP TABLE` schema upgrades with copy-and-rename upgrades preserving rows, and seeded required tenant rows cleanly on clean-DB startup. Migrations are one-way; see [`docs/UPGRADING.md`](docs/UPGRADING.md) and back up before upgrading.
+- **Breaking — Outbound SSRF Ports & Redirect Policy**: `health_check` and webhook delivery restrict outbound targets to ports `80` and `443` by default (`ALLOWED_HTTP_PORTS` / `SSRF_ALLOWED_PORTS` to customize), block `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`, `192.0.0.0/24`, canonicalize hex/octal/integer IPs, validate webhook DNS at creation, strip trailing dots, block `https` → `http` downgrade redirects, cap total deadline, and destroy streams exceeding `maxBodyBytes`.
+- **Breaking — CORS Default Disabled & Public `/health` Redaction**: Unset `CORS_ORIGIN` defaults to `false` in all environments; public `GET /health` omits cross-tenant usage/circuit counts (moved to `/admin/health`).
+- **Breaking — Node.js >= 22 Required**: Raised minimum `engines.node` to `>=22`, updated `Dockerfile` to digest-pinned `node:22-slim` with a Node healthcheck, and dropped Node 20 from CI.
+- **Breaking — Call Log Retention Default**: Lowered default `CALL_LOG_TTL_DAYS` from `90` to `14` days (batch deletes of 5,000 rows using retention timestamp indexes + jittered `SQLITE_BUSY` retry).
+- **HTTP Request Validation, Request IDs & JSON Error Middleware**:
+  - `X-Request-ID` headers are validated against `^[A-Za-z0-9._-]{1,64}$` and replaced with a generated UUID when invalid or missing.
+  - Added centralized Express JSON error middleware returning structured JSON errors (`JSON_DEPTH_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `INVALID_JSON`, `BAD_REQUEST`, sanitized `500`) across malformed JSON, `entity.depth.exceeded` (`depth > 64`), and URI errors.
+  - Repeated array/object query parameters return `400`; `limit` parameters/stores clamp to `[1, 1000]`; `/admin/*` authentication failures are rate-limited (`ADMIN_AUTH_FAIL_MAX`); Admin Console `/admin` removes `'unsafe-inline'` scripts/styles via `/admin/app.js` and `/admin/app.css`.
+- **Regex Engine & Rule Validation (`validate_tool_response`)**: Replaced static nested-quantifier regex heuristics with `safeRegexTest()` — using linear-time `re2` / `re2-wasm` when installed, or isolated Node `worker_threads` execution with `REGEX_WORKER_TIMEOUT_MS` hard timeout and `worker.terminate()` termination, plus bounded `MAX_REGEX_PATTERN_LEN` and `MAX_REGEX_INPUT_LEN` rule limits.
+- **Statistical & Circuit Algorithm Semantics**:
+  - Updated anomaly z-score standard deviation floor from fixed `1.0` to relative epsilon `max(sqrt(ema_variance), 0.05 * |ema_mean|, 1e-6)`, fixed `(1 - alpha)` EMA variance weighting against Finch EWMA, added sliding-window outlier ratio (`outlier_window`), atomic baseline updates (`recordAndUpdateBaselineAtomic`), and `.finite()` / `Number.isFinite` numeric schema bounds.
+  - Circuit breaker adds atomic `HALF_OPEN` single-probe lease (`probe_leased`, stale lease recovery via `CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS`) and atomic `resetCircuit`.
+  - `analyze_causality` enforces `session_id` isolation in recursive CTEs (SQLite and PostgreSQL), breaks parent cycles cleanly, raises bounded graph traversal limit to `MAX_GRAPH_NODES = 2000`, emits `lineage_truncated` / `graph_truncated`, tie-breaks equally old ancestors toward the deepest ancestor, and clarifies structural dependency semantics (`dependency_note`).
+  - Documented explicitly that prompt-injection detection (`detection_method: "signature-based"`, stacked-determiner patterns) and MCP tools operate as advisory controls unless enforced behind an inline proxy/gateway.
+- **Performance & Memory Management**: Added bounded `McpServer` pooling (`MCP_SERVER_POOL_MAX`) for stateless `/mcp` requests, verified flat heap under forced GC across a 30-minute 20-tenant mixed-workload soak (`0` errors, `p50 = 10ms`, `p99 = 18–21ms`), and upgraded Python SDK (`agentguard-mcp-sdk`) to verify `v2` webhook signatures with `v1` compatibility.
 
-### Breaking Changes
-- **Fail-Closed `/admin` and `/mcp` Defaults**: Unauthenticated requests to `/admin` (HTML & APIs), `/mcp`, `/sse`, and `/messages` are now **refused (`401 Unauthorized`)** when `AGENTGUARD_ADMIN_KEY` / `AGENTGUARD_API_KEY` are unset, unless `AGENTGUARD_DEV_MODE=true` is explicitly enabled **and** the server listens strictly on a loopback interface (`127.0.0.1`, `::1`, or `localhost`).
-- **Strict Admin vs. Tenant Key Separation**: Tenant-facing keys (`AGENTGUARD_API_KEY` and database `api_keys`) are no longer accepted by `/admin/*` endpoints. The server **refuses to start** if `AGENTGUARD_ADMIN_KEY` equals `AGENTGUARD_API_KEY`.
-- **Per-Tool Multi-Transport Governance**: Tool scopes (`403 FORBIDDEN_SCOPE`), per-minute rate limits (`429`), monthly quotas (`429`), and per-tool-call `call_logs` recording are now enforced per `tools/call` item across StreamableHTTP (`/mcp`, including JSON-RPC batches), Legacy SSE (`/sse` + `/messages`), and Stdio.
-- **Expanded SSRF Blocklist**: Added blocks for IPv6 NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), 6to4 (`2002::/16`), and IPv4 `192.0.0.0/24` (IETF Protocol Assignments).
+### Fixed
+- Eliminated `checkpoint` metadata and `tool_input` unbounded payload vectors by enforcing byte, key, and nesting depth bounds (`MAX_PAYLOAD_BYTES`, `MAX_PAYLOAD_KEYS`, `MAX_PAYLOAD_DEPTH`).
+- Fixed signature-based prompt injection matching for stacked modifiers (e.g., `"ignore all the previous instructions"`).
+- Removed unused dead exports and enforced `tsc --noUnusedLocals --noUnusedParameters`.
 
-### Security & Governance
-- **Signature-Based Prompt Injection Hardening**: Updated `src/utils/injectionDetector.ts` to match stacked determiner/qualifier chains (e.g., `"ignore all the previous instructions"`, `"reveal all of your hidden system secrets"`) and explicitly documented `detection_method: "signature-based"` and limitations across code, tool responses, and documentation.
-- **Dependency Maintenance**: Ran `npm audit fix` (without `--force`), updating 8 packages; 3 moderate dev-only advisories remain under `autocannon -> hyperid -> uuid` (requiring breaking `autocannon@9.0.0`).
-- **Version Bump**: Updated all manifests (`package.json`, `package-lock.json`, `server.json`, `mcp.json`, `smithery.yaml`, `glama.json`), Python SDK (`3.2.0`), Admin Console, and server metadata to `3.2.0`.
+### Security
+- Added failed `/admin` authentication throttling, removed inline scripts/styles from Admin Console CSP, encrypted stored webhook secrets at rest (`enc:v1:...`), and enforced HMAC-SHA256 verification on audit pruning checkpoints.
 
 ## [3.1.2] - 2026-11-27
 
+### Added
+- **PostgreSQL Repository Implementation**: Added `pg.Pool`-backed `PostgresConnectionPool`, `PostgresCircuitBreakerRepository`, `PostgresBaselineRepository`, and `PostgresCausalTraceRepository` (validated locally via unit/mock-pool tests; CI `postgres:16` job configured in `.github/workflows/ci.yml`).
+- **MCP Transports & Primitives**: Added `--stdio`, legacy SSE (`/sse` + `/messages`), MCP Resources (`agentguard://status`, `agentguard://circuits`), MCP Prompts (`pre_flight_check`, `root_cause_debug`), Prometheus `GET /admin/metrics`, `POST /admin/maintenance`, and latency percentile reporting.
+- **Python SDK & Webhook Verification**: Added all 12 MCP tool wrappers, retry handling, and `AsyncAgentGuardClient`.
+
 ### Fixed
-- **PostgreSQL Backend**: Replaced in-memory stub with a real `pg.Pool`-backed PostgreSQL repository (`PostgresConnectionPool`, `PostgresCircuitBreakerRepository`, `PostgresBaselineRepository`, `PostgresCausalTraceRepository`) with parameterized SQL, recursive CTE lineage, schema initialization, and health probes.
-- **Async Store Consistency**: Added async repository wrappers (`getCircuitAsync`, `upsertCircuitAsync`, `getBaselineAsync`, `querySessionHistoryAsync`, `getLineageForFailuresAsync`) so all MCP tools work seamlessly with both SQLite and PostgreSQL.
-- **Loop Detection**: Implemented real-time trajectory loop detection (`exact_repeat`, `parameter_repetition`, `oscillation`) in `log_checkpoint` via `src/utils/loopDetector.ts`.
-- **Prompt Injection Detection**: Implemented recursive prompt injection & delimiter spoofing detection in `validate_tool_response` via `src/utils/injectionDetector.ts`.
-- **Circuit Breaker Configuration**: Wired `CIRCUIT_FAILURE_THRESHOLD`, `CIRCUIT_COOLDOWN_SECONDS`, `CIRCUIT_SUCCESS_THRESHOLD`, and `CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS` env vars, added `HALF_OPEN` probe timeout recovery, and persisted `last_error` & `last_response_time_ms`.
-- **Auth Hardening**: Prevented tenant DB API keys from authenticating `/admin/*` endpoints in `verifyAdminKey()`, and blocked invalid Bearer headers even when `AGENTGUARD_API_KEY` is unset.
-- **Admin Console XSS & CSP**: Added `escapeHtml()` sanitization and delegated event handlers in `public/admin.html`, and scoped Helmet CSP per-route so API routes keep strict CSP.
-- **Webhook Security & Reliability**: Added SSRF validation and `executeSSRFRequest()` IP-pinned delivery, event validation, parallel dispatch, exponential backoff retries, and `webhook_deliveries` audit logging.
-- **Docker Volume Mount**: Fixed `docker-compose.yml` to mount `/app/data` directory (`DB_PATH=/app/data/agentguard.db`) instead of mounting a directory over a file path.
-- **Python SDK**: Fixed `health_check(url=...)` and `analyze_causality(session_id, failed_checkpoint_ids)` parameter mismatches, added all 12 tool wrappers, added retry logic, and added `AsyncAgentGuardClient`.
-- **MCP Transports & Primitives**: Added `--stdio` (`StdioServerTransport`), `/sse` + `/messages` (`SSEServerTransport`), MCP Resources (`agentguard://status`, `agentguard://circuits`), and MCP Prompts (`pre_flight_check`, `root_cause_debug`).
-- **Maintenance & Observability**: Scheduled periodic database maintenance (including `call_logs`, `admin_audit_logs`, `webhook_deliveries`, and `rate_limit_buckets` pruning), added `POST /admin/maintenance`, `GET /admin/metrics` (Prometheus), and P50/P95/P99 latency percentiles.
+- Implemented real-time trajectory loop detection (`exact_repeat`, `parameter_repetition`, `oscillation`) in `log_checkpoint` and recursive prompt-injection / delimiter-spoofing detection in `validate_tool_response`.
+- Wired circuit breaker threshold env vars (`CIRCUIT_FAILURE_THRESHOLD`, `CIRCUIT_COOLDOWN_SECONDS`, `CIRCUIT_SUCCESS_THRESHOLD`, `CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS`) and persisted `last_error` / `last_response_time_ms`.
+- Fixed Admin Console XSS (`escapeHtml()`, delegated handlers), blocked invalid Bearer headers, fixed `docker-compose.yml` `/app/data` volume mount, and aligned Python SDK parameter signatures (`health_check`, `analyze_causality`).
