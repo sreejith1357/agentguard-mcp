@@ -45,4 +45,16 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.equal(pkg.allowScripts?.["better-sqlite3@13.0.3"], true);
         assert.equal(pkg.allowScripts?.["esbuild@0.28.2"], false, "Disallowed install script for esbuild should be explicit false");
     });
+
+    it("AG-030: configures CI with CodeQL, dependency-review, npm audit, gitleaks, Trivy, CycloneDX SBOM, Postgres, and fix/** triggers", () => {
+        const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ci, /"fix\/\*\*"/);
+        assert.match(ci, /github\/codeql-action\/analyze@v3/);
+        assert.match(ci, /actions\/dependency-review-action@v4/);
+        assert.match(ci, /npm audit --audit-level=high/);
+        assert.match(ci, /@cyclonedx\/cyclonedx-npm/);
+        assert.match(ci, /gitleaks\/gitleaks-action@v2/);
+        assert.match(ci, /aquasecurity\/trivy-action/);
+        assert.match(ci, /test-postgres:/);
+    });
 });

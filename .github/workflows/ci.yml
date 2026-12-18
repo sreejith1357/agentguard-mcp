@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "audit/**"]
+    branches: [main, master, "audit/**", "fix/**"]
   pull_request:
     branches: [main, master]
 
@@ -26,7 +26,7 @@ jobs:
 
       - name: TypeScript strict check and build
         run: |
-          npx --no-install tsc --noEmit
+          npm run lint
           npm run build
 
       - name: Strict unused-symbols check (advisory)
