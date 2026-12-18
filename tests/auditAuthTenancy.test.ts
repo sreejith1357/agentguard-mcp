@@ -664,4 +664,24 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         const badJsonBody = JSON.parse(badJsonText);
         assert.ok(typeof badJsonBody.error === "string" && badJsonBody.error.length > 0);
     });
+
+    it("AG-037: defaults CORS_ORIGIN to false across all environments when unset", async () => {
+        const prevCors = process.env.CORS_ORIGIN;
+        const prevNodeEnv = process.env.NODE_ENV;
+        delete process.env.CORS_ORIGIN;
+        process.env.NODE_ENV = "development";
+        try {
+            const res = await fetch(`${baseUrl}/health`, {
+                headers: { Origin: "https://evil.example" },
+            });
+            assert.equal(res.status, 200);
+            const allowOrigin = res.headers.get("access-control-allow-origin");
+            assert.equal(allowOrigin, null, `Expected no Access-Control-Allow-Origin header when CORS_ORIGIN is unset, got: ${allowOrigin}`);
+        } finally {
+            if (prevCors === undefined) delete process.env.CORS_ORIGIN;
+            else process.env.CORS_ORIGIN = prevCors;
+            if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = prevNodeEnv;
+        }
+    });
 });

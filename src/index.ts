@@ -459,8 +459,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     next();
 });
 
-// Dynamic CORS: never emit Access-Control-Allow-Origin: * in dev mode without keys,
-// and require explicit CORS_ORIGIN in production instead of defaulting to wildcard *.
+// Dynamic CORS: never emit Access-Control-Allow-Origin: * by default; require explicit CORS_ORIGIN across all environments.
 app.use((req: Request, res: Response, next: NextFunction) => {
     if (isDevModeWithoutKeys()) {
         cors({
@@ -481,9 +480,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
             : configuredOrigin.includes(",")
               ? configuredOrigin.split(",").map((s) => s.trim()).filter(Boolean)
               : configuredOrigin
-        : process.env.NODE_ENV === "production"
-          ? false
-          : "*";
+        : false;
     cors({ origin: resolvedOrigin })(req, res, next);
 });
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
