@@ -661,6 +661,12 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(upgrading, /rollback/i);
         assert.match(upgrading, /AGENTGUARD_WEBHOOK_KEK/);
         assert.match(upgrading, /AGENTGUARD_AUDIT_KEY/);
+        assert.match(upgrading, /SESSION_TTL_DAYS.*30.*7|30.*7.*SESSION_TTL_DAYS/i);
+        assert.match(upgrading, /MAX_CHECKPOINTS_PER_TENANT/);
+        assert.match(upgrading, /MAX_CHECKPOINTS_PER_SESSION/);
+        assert.match(upgrading, /CALL_LOG_MODE=sampled/);
+        assert.match(upgrading, /call_log_hourly_rollup/);
+        assert.match(upgrading, /3\.2\.5.*3\.3\.0|3\.3\.0_per_tenant_caps_indexes/s);
 
         const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
         assert.match(changelog, /Keep a Changelog/i);
@@ -670,6 +676,12 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(changelog, /AGENTGUARD_AUDIT_KEY/);
         assert.match(changelog, /tenant_monthly_quotas/);
         assert.match(changelog, /analyze_causality/);
+        assert.match(changelog, /SESSION_TTL_DAYS.*30.*7|30.*7.*SESSION_TTL_DAYS/i);
+        assert.match(changelog, /MAX_CHECKPOINTS_PER_TENANT/);
+        assert.match(changelog, /MAX_CHECKPOINTS_PER_SESSION/);
+        assert.match(changelog, /CALL_LOG_MODE=.*sampled/i);
+        assert.match(changelog, /call_log_hourly_rollup/);
+        assert.match(changelog, /3\.3\.0_per_tenant_caps_indexes/);
 
         // Release version 4.0.0 + release workflow tag mismatch enforcement
         const pkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
