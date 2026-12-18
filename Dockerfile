@@ -1,5 +1,5 @@
 # AgentGuard MCP v3.2.0 Multi-stage Production Dockerfile
-FROM node:22-slim AS builder
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS builder
 
 WORKDIR /app
 
@@ -16,17 +16,17 @@ COPY src/ ./src/
 RUN npm run build
 
 # Prune devDependencies to keep runtime image lightweight
-RUN npm prune --production
+RUN npm prune --omit=dev
 
 # Production runtime stage
-FROM node:22-slim AS runner
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 
-# Install runtime utilities (curl for healthcheck)
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+# Install CA certificates only; HEALTHCHECK uses built-in Node fetch
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Copy package manifests
 COPY package*.json ./
@@ -46,6 +46,6 @@ USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD sh -c "curl -f http://localhost:${PORT:-3000}/health || exit 1"
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
 
 CMD ["node", "dist/index.js"]

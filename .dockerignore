@@ -1,5 +1,9 @@
+.git
+.github/
+.gitignore
 node_modules
 dist
+coverage/
 data
 data/*.jsonl
 .env
@@ -9,3 +13,12 @@ data/*.jsonl
 *.db-wal
 *.db-shm
 scratch/
+tests/
+load-test/
+docs/
+sdk/
+*.md
+!README.md
+!LICENSE
+!NOTICE
+*.tgz
