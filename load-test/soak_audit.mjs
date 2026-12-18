@@ -26,6 +26,7 @@ const DURATION_SECONDS = Number.parseInt(process.env.DURATION_SECONDS || "1800",
 const NUM_WINDOWS = Number.parseInt(process.env.WINDOWS || "6", 10);
 const CONNECTIONS = Number.parseInt(process.env.CONNECTIONS || "16", 10);
 const TENANT_COUNT = Number.parseInt(process.env.TENANT_COUNT || "20", 10);
+const PREFILL_CAPS = (process.env.PREFILL_CAPS || "true").trim().toLowerCase() !== "false";
 
 function getFreePort() {
     return new Promise((resolve, reject) => {
@@ -176,6 +177,62 @@ async function callMcpTool(baseUrl, apiKey, toolName, args) {
         throw new Error(`Tool ${toolName} error: ${JSON.stringify(payload)}`);
     }
     return payload;
+}
+
+function prefillTenantsToCaps(dbPath, tenants) {
+    const checkpointCap = Number.parseInt(process.env.MAX_CHECKPOINTS_PER_TENANT || "3000", 10);
+    const obsCap = Number.parseInt(process.env.MAX_OBSERVATIONS_PER_METRIC || "1000", 10);
+    const callLogCap = Number.parseInt(process.env.MAX_CALL_LOGS_PER_TENANT || "5000", 10);
+    const db = new Database(dbPath);
+    try {
+        const insCp = db.prepare(`
+            INSERT INTO session_checkpoints (
+                checkpoint_id, tenant_id, project_id, session_id, parent_checkpoint_id,
+                checkpoint_type, tool_name, status, content, metadata_json, tags_json, payload_json, created_at
+            ) VALUES (?, ?, 'default-project', ?, NULL, 'tool_call', NULL, NULL, ?, ?, NULL, NULL, ?)
+        `);
+        const insObs = db.prepare(`
+            INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
+            VALUES (?, 'default-project', 'soak_latency_ms', ?, ?)
+        `);
+        const insCall = db.prepare(`
+            INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key)
+            VALUES (?, 'default-project', 'prod', 'health_check', 1, 5, NULL, ?, ?)
+        `);
+        const baseTs = Date.now() - 3600_000;
+        const monthKey = new Date().toISOString().slice(0, 7);
+
+        const tx = db.transaction(() => {
+            for (const t of tenants) {
+                const curCp = db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = ?").get(t.tenant_id).cnt;
+                for (let i = curCp; i < checkpointCap; i++) {
+                    const sid = `soak_s${String(i % 20).padStart(2, "0")}`;
+                    insCp.run(
+                        crypto.randomUUID(),
+                        t.tenant_id,
+                        sid,
+                        `Prefill ${i}: verified upstream health and metrics`,
+                        JSON.stringify({ seq: i }),
+                        new Date(baseTs + i * 100).toISOString()
+                    );
+                }
+
+                const curObs = db.prepare("SELECT COUNT(*) AS cnt FROM metric_observations WHERE tenant_id = ?").get(t.tenant_id).cnt;
+                for (let i = curObs; i < obsCap; i++) {
+                    insObs.run(t.tenant_id, 98 + (i % 7), new Date(baseTs + i * 100).toISOString());
+                }
+
+                const curCalls = db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ?").get(t.tenant_id).cnt;
+                for (let i = curCalls; i < callLogCap; i++) {
+                    insCall.run(t.tenant_id, new Date(baseTs + i * 100).toISOString(), monthKey);
+                }
+            }
+        });
+        tx();
+        db.pragma("wal_checkpoint(TRUNCATE)");
+    } finally {
+        db.close();
+    }
 }
 
 async function provisionTenantsAndWarmup(baseUrl, adminKey, count) {
@@ -422,6 +479,9 @@ async function run() {
             ];
         } else {
             const tenants = await provisionTenantsAndWarmup(baseUrl, adminKey, TENANT_COUNT);
+            if (PREFILL_CAPS) {
+                prefillTenantsToCaps(tmpDb, tenants);
+            }
             requests = buildMixedRequests(tenants);
         }
 
@@ -433,13 +493,15 @@ async function run() {
         const t0WalMb = getFileSizeMb(tmpDb + "-wal");
 
         console.log(
-            `Starting ${WORKLOAD} soak: ${NUM_WINDOWS} x ${windowSec}s (${NUM_WINDOWS * windowSec}s total), ${CONNECTIONS} conns, ${TENANT_COUNT} tenants`
+            `Starting ${WORKLOAD} soak (prefill=${PREFILL_CAPS}): ${NUM_WINDOWS} x ${windowSec}s (${NUM_WINDOWS * windowSec}s total), ${CONNECTIONS} conns, ${TENANT_COUNT} tenants`
         );
         console.log(
             `Baseline t=0: RSS=${t0RssMb} MB, heapUsed(GC)=${t0Gc.heap_used_mb} MB, db=${t0DbMb} MB, wal=${t0WalMb} MB, call_logs=${t0Rows.call_logs}, metric_obs=${t0Rows.metric_observations}`
         );
 
         const windows = [];
+        let prevDbMb = t0DbMb;
+        const windowHours = windowSec / 3600;
         for (let w = 1; w <= NUM_WINDOWS; w++) {
             const res = await autocannon({
                 url: baseUrl,
@@ -450,6 +512,9 @@ async function run() {
             });
             const gc = await triggerGcProbe(gcPort);
             const rows = queryRowCounts(tmpDb);
+            const curDbMb = getFileSizeMb(tmpDb);
+            const winGrowthMbHr = windowHours > 0 ? +((curDbMb - prevDbMb) / windowHours).toFixed(2) : 0;
+            prevDbMb = curDbMb;
             const row = {
                 window: w,
                 elapsed_s: w * windowSec,
@@ -460,15 +525,16 @@ async function run() {
                 errors: res.errors + res.timeouts + res.non2xx,
                 rss_mb: getProcessRssMb(serverProc.pid),
                 gc_heap_mb: gc.heap_used_mb,
-                db_mb: getFileSizeMb(tmpDb),
+                db_mb: curDbMb,
                 wal_mb: getFileSizeMb(tmpDb + "-wal"),
+                window_db_growth_mb_per_hour: winGrowthMbHr,
                 call_logs: rows.call_logs,
                 rollup_calls: rows.rollup_calls,
                 metric_observations: rows.metric_observations,
             };
             windows.push(row);
             console.log(
-                `W${w} (${row.elapsed_s}s): RPS=${row.rps} | p50=${row.p50_ms}ms p97.5=${row.p97_5_ms}ms p99=${row.p99_ms}ms | err=${row.errors} | RSS=${row.rss_mb}MB GC_heap=${row.gc_heap_mb}MB | DB=${row.db_mb}MB WAL=${row.wal_mb}MB | call_logs=${row.call_logs} rollup=${row.rollup_calls} metric_obs=${row.metric_observations}`
+                `W${w} (${row.elapsed_s}s): RPS=${row.rps} | p50=${row.p50_ms}ms p97.5=${row.p97_5_ms}ms p99=${row.p99_ms}ms | err=${row.errors} | RSS=${row.rss_mb}MB GC_heap=${row.gc_heap_mb}MB | DB=${row.db_mb}MB WAL=${row.wal_mb}MB Growth=${row.window_db_growth_mb_per_hour}MB/hr | call_logs=${row.call_logs} rollup=${row.rollup_calls} metric_obs=${row.metric_observations}`
             );
         }
 
@@ -497,11 +563,11 @@ async function run() {
             windows,
         };
 
-        console.log("\n| Elapsed | RPS | p50 (ms) | p97.5 (ms) | p99 (ms) | Errors | RSS (MB) | GC Heap (MB) | DB (MB) | WAL (MB) | call_logs | rollup_calls | metric_observations |");
-        console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        console.log("\n| Elapsed | RPS | p50 (ms) | p97.5 (ms) | p99 (ms) | Errors | RSS (MB) | GC Heap (MB) | DB (MB) | WAL (MB) | Growth (MB/hr) | call_logs | rollup_calls | metric_observations |");
+        console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         for (const w of windows) {
             console.log(
-                `| ${Math.round(w.elapsed_s / 60 * 10) / 10}m (${w.elapsed_s}s) | ${w.rps} | ${w.p50_ms} | ${w.p97_5_ms} | ${w.p99_ms} | ${w.errors} | ${w.rss_mb} | ${w.gc_heap_mb} | ${w.db_mb} | ${w.wal_mb} | ${w.call_logs} | ${w.rollup_calls} | ${w.metric_observations} |`
+                `| ${Math.round(w.elapsed_s / 60 * 10) / 10}m (${w.elapsed_s}s) | ${w.rps} | ${w.p50_ms} | ${w.p97_5_ms} | ${w.p99_ms} | ${w.errors} | ${w.rss_mb} | ${w.gc_heap_mb} | ${w.db_mb} | ${w.wal_mb} | ${w.window_db_growth_mb_per_hour} | ${w.call_logs} | ${w.rollup_calls} | ${w.metric_observations} |`
             );
         }
 
