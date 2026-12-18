@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import rateLimit from "express-rate-limit";
+import rateLimit, { MemoryStore } from "express-rate-limit";
 import helmet from "helmet";
 import cors from "cors";
 import morgan from "morgan";
@@ -853,7 +853,28 @@ const adminRateLimiter = rateLimit({
     message: { error: "TOO_MANY_REQUESTS", message: "Admin rate limit exceeded. Please wait 1 minute." },
 });
 
+const adminAuthFailStore = new MemoryStore();
+
+export async function resetAdminAuthFailLimiter(): Promise<void> {
+    await adminAuthFailStore.resetAll();
+}
+
+const adminFailedAuthLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: () => parseEnvInt("ADMIN_AUTH_FAIL_MAX", 10, 1, 1000),
+    standardHeaders: true,
+    legacyHeaders: false,
+    skipSuccessfulRequests: true,
+    store: adminAuthFailStore,
+    skip: (req: Request) => req.method === "OPTIONS" || verifyAdminKey(req.headers.authorization, req),
+    message: {
+        error: "TOO_MANY_AUTH_FAILURES",
+        message: "Too many failed admin authentication attempts. Please wait 1 minute.",
+    },
+});
+
 app.use("/admin", adminRateLimiter);
+app.use("/admin", adminFailedAuthLimiter);
 
 // Serve standalone Admin Console HTML/CSS/JS with strict CSP (no 'unsafe-inline')
 app.get("/admin/app.css", (req: Request, res: Response) => {

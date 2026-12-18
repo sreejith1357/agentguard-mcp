@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneTenantRecord, ControlPlaneApiKeyRow, ControlPlaneVerifiedKey } from "../repositories/interfaces.js";
+import { parseEnvInt } from "./validation.js";
 
 export type TenantRecord = ControlPlaneTenantRecord;
 
@@ -41,9 +42,11 @@ export const PLAN_QUOTAS: Record<string, number> = {
     team: 5000000,
 };
 
-// Simple in-memory cache for ultra-fast verification hot paths
+// Simple in-memory cache for ultra-fast verification hot paths (default 5s revocation window)
 const keyCache = new Map<string, { data: ValidatedKeyContext | null; expiresAt: number }>();
-const CACHE_TTL_MS = 30000; // 30 seconds
+function getKeyCacheTtlMs(): number {
+    return parseEnvInt("API_KEY_CACHE_TTL_MS", 5000, 0, 60000);
+}
 let tenantQuotaCacheEpoch = 0;
 
 export function getTenantQuotaCacheEpoch(): number {
@@ -74,13 +77,14 @@ function parseScopes(raw: string | null | undefined): string[] | null {
 }
 
 function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: string, now: number): ValidatedKeyContext | null {
+    const ttlMs = getKeyCacheTtlMs();
     if (!row) {
-        keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
+        keyCache.set(keyHash, { data: null, expiresAt: now + ttlMs });
         return null;
     }
 
     if (row.expires_at && new Date(row.expires_at).getTime() <= now) {
-        keyCache.set(keyHash, { data: null, expiresAt: now + CACHE_TTL_MS });
+        keyCache.set(keyHash, { data: null, expiresAt: now + ttlMs });
         return null;
     }
 
@@ -97,7 +101,7 @@ function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: str
         scopes: parseScopes(row.scopes_json),
     };
 
-    keyCache.set(keyHash, { data: context, expiresAt: now + CACHE_TTL_MS });
+    keyCache.set(keyHash, { data: context, expiresAt: now + ttlMs });
     return context;
 }
 

@@ -13,7 +13,7 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import crypto from "node:crypto";
-import { app } from "../src/index.js";
+import { app, resetAdminAuthFailLimiter } from "../src/index.js";
 import * as authMod from "../src/utils/auth.js";
 import { enforceHttpMcpGovernance } from "../src/middleware/requestLogger.js";
 import { createTenant, createApiKey, revokeApiKeyAsync, hashApiKey } from "../src/utils/apiKeyStore.js";
@@ -272,18 +272,26 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             ["GET", "/admin/audit-logs"],
             ["POST", "/admin/maintenance"],
         ];
-        for (const [method, endpoint] of adminRoutes) {
-            for (const nonAdminBearer of [keyA, keyB, API_KEY]) {
-                const r = await fetch(`${baseUrl}${endpoint}`, {
-                    method,
-                    headers: {
-                        "Authorization": `Bearer ${nonAdminBearer}`,
-                        ...(method !== "GET" ? { "Content-Type": "application/json" } : {}),
-                    },
-                    ...(method !== "GET" ? { body: "{}" } : {}),
-                });
-                assert.equal(r.status, 401, `Expected 401 for ${method} ${endpoint} with non-admin key, got ${r.status}`);
+        const prevFailMax = process.env.ADMIN_AUTH_FAIL_MAX;
+        process.env.ADMIN_AUTH_FAIL_MAX = "200";
+        try {
+            for (const [method, endpoint] of adminRoutes) {
+                for (const nonAdminBearer of [keyA, keyB, API_KEY]) {
+                    const r = await fetch(`${baseUrl}${endpoint}`, {
+                        method,
+                        headers: {
+                            "Authorization": `Bearer ${nonAdminBearer}`,
+                            ...(method !== "GET" ? { "Content-Type": "application/json" } : {}),
+                        },
+                        ...(method !== "GET" ? { body: "{}" } : {}),
+                    });
+                    assert.equal(r.status, 401, `Expected 401 for ${method} ${endpoint} with non-admin key, got ${r.status}`);
+                }
             }
+        } finally {
+            if (prevFailMax === undefined) delete process.env.ADMIN_AUTH_FAIL_MAX;
+            else process.env.ADMIN_AUTH_FAIL_MAX = prevFailMax;
+            await resetAdminAuthFailLimiter();
         }
 
         // Concurrent AsyncLocalStorage tenant context isolation across interleaved requests
@@ -683,5 +691,26 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
             else process.env.NODE_ENV = prevNodeEnv;
         }
+    });
+
+    it("AG-017: enforces failed-auth rate limiter on /admin without locking out valid admin requests", async () => {
+        await resetAdminAuthFailLimiter();
+        // Send 15 rapid invalid-auth requests -> must hit HTTP 429 before 15
+        const statuses: number[] = [];
+        for (let i = 0; i < 15; i++) {
+            const r = await fetch(`${baseUrl}/admin/tenants`, {
+                headers: { Authorization: `Bearer wrong-admin-key-${i}` },
+            });
+            statuses.push(r.status);
+        }
+        assert.ok(statuses.includes(401), `Expected initial 401 responses, got: ${statuses.join(",")}`);
+        assert.ok(statuses.includes(429), `Expected HTTP 429 lockout on repeated /admin auth failures, got: ${statuses.join(",")}`);
+
+        // Valid admin key must still succeed
+        const okRes = await fetch(`${baseUrl}/admin/tenants`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(okRes.status, 200);
+        await resetAdminAuthFailLimiter();
     });
 });
