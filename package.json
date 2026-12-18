@@ -45,6 +45,7 @@
     "dev": "npx tsx src/index.ts",
     "dev:stdio": "npx tsx src/index.ts --stdio",
     "build": "tsc",
+    "lint": "tsc --noEmit",
     "start": "node dist/index.js",
     "start:stdio": "node dist/index.js --stdio",
     "benchmark": "node load-test/benchmark.mjs",
@@ -76,6 +77,8 @@
     "typescript": "^7.0.2"
   },
   "allowScripts": {
-    "better-sqlite3@13.0.3": true
+    "better-sqlite3@13.0.3": true,
+    "esbuild@0.28.2": false,
+    "fsevents@2.3.3": false
   }
 }

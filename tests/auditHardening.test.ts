@@ -32,4 +32,17 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             );
         }
     });
+
+    it("AG-029: pins Python SDK runtime dependencies, sets allowScripts policy, and defines npm lint script", () => {
+        const pyproject = fs.readFileSync("sdk/python/pyproject.toml", "utf8");
+        const depsSection = pyproject.split("dependencies = [")[1] || "";
+        assert.equal(depsSection.includes(">="), false, "sdk/python/pyproject.toml dependencies must not use unbounded >= ranges");
+        assert.match(pyproject, /"httpx==\d+\.\d+\.\d+"/);
+        assert.match(pyproject, /"pydantic==\d+\.\d+\.\d+"/);
+
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        assert.equal(typeof pkg.scripts?.lint, "string", "package.json must define a lint script");
+        assert.equal(pkg.allowScripts?.["better-sqlite3@13.0.3"], true);
+        assert.equal(pkg.allowScripts?.["esbuild@0.28.2"], false, "Disallowed install script for esbuild should be explicit false");
+    });
 });
