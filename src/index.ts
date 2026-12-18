@@ -31,7 +31,7 @@ import { getStorageStats } from "./utils/storage.js";
 import {
     getAllCircuitsAsync,
     getAllCircuitsAcrossTenantsAsync,
-    upsertCircuitAsync,
+    resetCircuitAtomicAsync,
 } from "./utils/circuitStore.js";
 import { getBaselineStatsAsync } from "./utils/metricStore.js";
 import {
@@ -1170,19 +1170,7 @@ app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {
     const project_id = String(req.body?.project_id || req.query.project_id || "default-project");
     try {
         const decodedName = decodeURIComponent(circuitName);
-        await upsertCircuitAsync(
-            decodedName,
-            {
-                state: "CLOSED",
-                failure_count: 0,
-                half_open_success_count: 0,
-                opened_at: null,
-                half_opened_at: null,
-                last_error: null,
-            },
-            tenant_id,
-            project_id
-        );
+        await resetCircuitAtomicAsync(decodedName, false, tenant_id, project_id);
         await logAdminActionAsync({
             action: "RESET_CIRCUIT",
             tenant_id,

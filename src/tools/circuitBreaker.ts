@@ -15,10 +15,10 @@ import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
 import {
     getCircuitAsync,
-    upsertCircuitAsync,
     recordCircuitResultAtomicAsync,
     tryTransitionOpenToHalfOpenAsync,
     tryRecoverStaleHalfOpenAsync,
+    resetCircuitAtomicAsync,
 } from "../utils/circuitStore.js";
 import { parseEnvInt } from "../utils/validation.js";
 import type { CircuitState } from "../types/index.js";
@@ -274,9 +274,9 @@ export function circuitBreakerTools(server: McpServer): void {
         async ({ tool_name, reason, reset_counters }) => {
             try {
                 const now = new Date().toISOString();
-                const circuit = await getCircuitAsync(tool_name);
+                const res = await resetCircuitAtomicAsync(tool_name, reset_counters);
 
-                if (!circuit) {
+                if (!res.found || !res.row) {
                     return buildResponse({
                         tool_name,
                         reset: false,
@@ -285,26 +285,14 @@ export function circuitBreakerTools(server: McpServer): void {
                     });
                 }
 
-                const previousState = circuit.state;
-
-                await upsertCircuitAsync(tool_name, {
-                    state: "CLOSED",
-                    failure_count: 0,
-                    half_open_success_count: 0,
-                    ...(reset_counters ? { success_count: 0 } : {}),
-                    opened_at: null,
-                    half_opened_at: null,
-                    last_error: null,
-                });
-
                 return buildResponse({
                     tool_name,
                     reset: true,
-                    previous_state: previousState,
+                    previous_state: res.previousState,
                     current_state: "CLOSED" as CircuitState,
-                    success_count_preserved: reset_counters ? 0 : circuit.success_count,
+                    success_count_preserved: reset_counters ? 0 : res.row.success_count,
                     ...(reason !== undefined && { reason }),
-                    reset_at: now,
+                    reset_at: res.row.updated_at || now,
                 });
             } catch (error) {
                 return buildErrorResponse("reset_circuit", error);

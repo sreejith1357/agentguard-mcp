@@ -64,6 +64,12 @@ export interface AtomicCircuitTransitionResult {
     row?: CircuitRow;
 }
 
+export interface AtomicCircuitResetResult {
+    found: boolean;
+    previousState?: CircuitRow["state"];
+    row?: CircuitRow;
+}
+
 export interface ICircuitBreakerRepository {
     get(name: string, tenantId?: string, projectId?: string): Promise<CircuitRow | undefined> | CircuitRow | undefined;
     upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): Promise<void> | void;
@@ -80,6 +86,12 @@ export interface ICircuitBreakerRepository {
         tenantId?: string,
         projectId?: string
     ): Promise<AtomicCircuitTransitionResult> | AtomicCircuitTransitionResult;
+    resetCircuit(
+        name: string,
+        resetCounters?: boolean,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<AtomicCircuitResetResult> | AtomicCircuitResetResult;
     getAll(tenantId?: string, projectId?: string): Promise<CircuitRow[]> | CircuitRow[];
     getAllAcrossTenants?(tenantId?: string, projectId?: string): Promise<CircuitRow[]> | CircuitRow[];
     getStateCounts?(): Promise<{ state: string; cnt: number }[]> | { state: string; cnt: number }[];

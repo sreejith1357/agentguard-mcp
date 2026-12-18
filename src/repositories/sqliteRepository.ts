@@ -28,6 +28,7 @@ import type {
     AtomicCircuitRecordParams,
     AtomicCircuitRecordResult,
     AtomicCircuitTransitionResult,
+    AtomicCircuitResetResult,
     AtomicBaselineUpdateParams,
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
@@ -266,6 +267,45 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
             this.stmtUpsert.run(updated);
             this.setCached(key, updated);
             return { transitioned: true, row: updated };
+        });
+
+        return tx();
+    }
+
+    resetCircuit(
+        name: string,
+        resetCounters: boolean = false,
+        tenantId?: string,
+        projectId?: string
+    ): AtomicCircuitResetResult {
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
+        const key = this.getCacheKey(tid, pid, name);
+
+        const tx = db.transaction(() => {
+            const existing = this.stmtGet.get(tid, pid, name);
+            if (!existing) {
+                this.cache.delete(key);
+                return { found: false };
+            }
+            const now = new Date().toISOString();
+            const updated: CircuitRow = {
+                ...existing,
+                state: "CLOSED",
+                failure_count: 0,
+                half_open_success_count: 0,
+                ...(resetCounters ? { success_count: 0 } : {}),
+                opened_at: null,
+                half_opened_at: null,
+                last_error: null,
+                updated_at: now,
+            };
+            this.stmtUpsert.run(updated);
+            this.setCached(key, updated);
+            return {
+                found: true,
+                previousState: existing.state,
+                row: updated,
+            };
         });
 
         return tx();

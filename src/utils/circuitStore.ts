@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { CircuitRow, CircuitState } from "../types/index.js";
-import type { AtomicCircuitRecordParams, AtomicCircuitRecordResult, AtomicCircuitTransitionResult } from "../repositories/interfaces.js";
+import type {
+    AtomicCircuitRecordParams,
+    AtomicCircuitRecordResult,
+    AtomicCircuitTransitionResult,
+    AtomicCircuitResetResult,
+} from "../repositories/interfaces.js";
 import { getCircuitBreakerRepository } from "../repositories/factory.js";
 
 /**
@@ -141,6 +146,21 @@ export async function tryRecoverStaleHalfOpenAsync(
         );
     }
     return await repo.tryRecoverStaleHalfOpen(name, halfOpenTimeoutSeconds, tenantId, projectId);
+}
+
+export async function resetCircuitAtomicAsync(
+    name: string,
+    resetCounters: boolean = false,
+    tenantId?: string,
+    projectId?: string
+): Promise<AtomicCircuitResetResult> {
+    const repo = getCircuitBreakerRepository();
+    if (typeof repo.resetCircuit !== "function") {
+        throw new Error(
+            "Circuit breaker repository must implement atomic transactional method resetCircuit()."
+        );
+    }
+    return await repo.resetCircuit(name, resetCounters, tenantId, projectId);
 }
 
 /**

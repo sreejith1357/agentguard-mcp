@@ -515,7 +515,7 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
             assert.match(leased[0].data.recommendation, /call once/i);
             assert.match(waiting[0].data.recommendation, /already in flight/i);
 
-            // reset_circuit read-then-upsert interleaving overwrites concurrent report_tool_result trip to OPEN
+            // AG-042: atomic reset_circuit does not lose a concurrent failure report across an async read/upsert gap
             await upsertCircuitAsync("reset_race_svc", {
                 state: "CLOSED",
                 failure_count: 4,
@@ -526,7 +526,10 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
             ]);
             const afterRace = await getCircuitAsync("reset_race_svc");
             assert.equal(afterRace?.state, "CLOSED");
-            assert.equal(afterRace?.failure_count, 0);
+            assert.equal(afterRace?.failure_count, 1, "Atomic reset_circuit must not lose concurrent failure count after reset");
+
+            const cbMod: any = await import("../src/utils/circuitStore.js");
+            assert.equal(typeof cbMod.resetCircuitAtomicAsync, "function", "Expected resetCircuitAtomicAsync export");
         });
     });
 

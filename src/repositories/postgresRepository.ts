@@ -31,6 +31,7 @@ import type {
     AtomicCircuitRecordParams,
     AtomicCircuitRecordResult,
     AtomicCircuitTransitionResult,
+    AtomicCircuitResetResult,
     AtomicBaselineUpdateParams,
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
@@ -867,6 +868,67 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         this.cache.delete(key);
         const current = await this.get(name, tid, pid);
         return { transitioned: false, row: current };
+    }
+
+    async resetCircuit(
+        name: string,
+        resetCounters: boolean = false,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<AtomicCircuitResetResult> {
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
+        const key = this.getCacheKey(tid, pid, name);
+        const now = new Date().toISOString();
+
+        const result = await this.pool.runInTransaction(async (exec) => {
+            const forUpdate = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<CircuitRow>(
+                `SELECT * FROM circuit_breakers
+                 WHERE tenant_id = $1 AND project_id = $2 AND name = $3${forUpdate}`,
+                [tid, pid, name]
+            );
+            const existing = existingRes.rows[0];
+            if (!existing) {
+                return { found: false } as AtomicCircuitResetResult;
+            }
+            const updatedRes = await exec.query<CircuitRow>(
+                `UPDATE circuit_breakers
+                 SET state = 'CLOSED',
+                     failure_count = 0,
+                     half_open_success_count = 0,
+                     success_count = ${resetCounters ? "0" : "success_count"},
+                     opened_at = NULL,
+                     half_opened_at = NULL,
+                     last_error = NULL,
+                     updated_at = $4
+                 WHERE tenant_id = $1 AND project_id = $2 AND name = $3
+                 RETURNING *`,
+                [tid, pid, name, now]
+            );
+            const row = updatedRes.rows[0] ?? {
+                ...existing,
+                state: "CLOSED" as const,
+                failure_count: 0,
+                half_open_success_count: 0,
+                ...(resetCounters ? { success_count: 0 } : {}),
+                opened_at: null,
+                half_opened_at: null,
+                last_error: null,
+                updated_at: now,
+            };
+            return {
+                found: true,
+                previousState: existing.state,
+                row,
+            };
+        });
+
+        if (result.found && result.row) {
+            this.setCached(key, result.row);
+        } else {
+            this.cache.delete(key);
+        }
+        return result;
     }
 
     async getAll(tenantId?: string, projectId?: string): Promise<CircuitRow[]> {
