@@ -237,6 +237,8 @@ export interface ControlPlaneAuditLog {
     details: string | null;
     ip_address: string | null;
     created_at: string;
+    prev_hash?: string;
+    entry_hash?: string;
 }
 
 export interface ControlPlaneMaintenanceResult {

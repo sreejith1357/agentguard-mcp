@@ -187,7 +187,7 @@ Shows all registered webhooks, their tenant assignment, subscribed event badges,
 
 ### Tab 6: 🛡️ Security Audit Trail
 
-**Purpose**: A TTL-retained security log (`AUDIT_LOG_TTL_DAYS`) recording administrative actions performed in the system.
+**Purpose**: A tamper-evident (SHA-256 hash-chained), TTL-retained security log (`AUDIT_LOG_TTL_DAYS`) recording administrative actions performed in the system.
 
 #### Audit Trail Table Columns:
 

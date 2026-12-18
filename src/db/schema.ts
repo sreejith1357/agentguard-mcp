@@ -16,6 +16,7 @@ import path from "path";
 import fs from "fs";
 import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
 import { hasWebhookEncryptionKey, migrateWebhookSecretsSqlite } from "../utils/webhookCrypto.js";
+import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
 
 // ---------------------------------------------------------------------------
 // Database path resolution — resolves to AGENTGUARD_DB_PATH, DB_PATH, or <project-root>/agentguard.db
@@ -462,7 +463,9 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     tenant_id   TEXT,
                     details     TEXT,
                     ip_address  TEXT,
-                    created_at  TEXT NOT NULL
+                    created_at  TEXT NOT NULL,
+                    prev_hash   TEXT NOT NULL DEFAULT '',
+                    entry_hash  TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC);
             `);
@@ -682,6 +685,45 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             );
             if (!cols.includes("outlier_window")) {
                 database.exec("ALTER TABLE metric_baselines ADD COLUMN outlier_window TEXT NOT NULL DEFAULT ''");
+            }
+        },
+    },
+    {
+        version: "3.2.4_audit_log_hash_chain",
+        description: "Add SHA-256 prev_hash/entry_hash chaining columns to admin_audit_logs and backfill existing entries",
+        up(database) {
+            const cols = (database.prepare("PRAGMA table_info(admin_audit_logs)").all() as { name: string }[]).map(
+                (c) => c.name
+            );
+            if (!cols.includes("prev_hash")) {
+                database.exec("ALTER TABLE admin_audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''");
+            }
+            if (!cols.includes("entry_hash")) {
+                database.exec("ALTER TABLE admin_audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''");
+            }
+            const unchained = database
+                .prepare("SELECT rowid, id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs ORDER BY rowid ASC")
+                .all() as Array<{
+                rowid: number;
+                id: string;
+                action: string;
+                tenant_id: string | null;
+                details: string | null;
+                ip_address: string | null;
+                created_at: string;
+                prev_hash: string;
+                entry_hash: string;
+            }>;
+            const upd = database.prepare("UPDATE admin_audit_logs SET prev_hash = ?, entry_hash = ? WHERE rowid = ?");
+            let prevHash = AUDIT_CHAIN_GENESIS;
+            for (const row of unchained) {
+                if (row.entry_hash && row.prev_hash) {
+                    prevHash = row.entry_hash;
+                    continue;
+                }
+                const entryHash = computeAuditEntryHash(prevHash, row);
+                upd.run(prevHash, entryHash, row.rowid);
+                prevHash = entryHash;
             }
         },
     },

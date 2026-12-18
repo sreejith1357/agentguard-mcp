@@ -120,4 +120,43 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.equal(rx.test(src), false, `Expected dead/internal export ${rx} removed from ${file}`);
         }
     });
+
+    it("AG-031: maintains a SHA-256 hash-chained tamper-evident audit log and accurate advisory/claims wording", async () => {
+        const auditMod: any = await import("../src/utils/auditLogger.js");
+        const { default: db } = await import("../src/db/schema.js");
+
+        assert.equal(typeof auditMod.verifyAuditLogChain, "function", "Expected verifyAuditLogChain export");
+
+        const tag = `ag031_${Date.now()}`;
+        const r1 = await auditMod.logAdminActionAsync({ action: "TEST_1", tenant_id: tag, details: "first", ip_address: "127.0.0.1" });
+        const r2 = await auditMod.logAdminActionAsync({ action: "TEST_2", tenant_id: tag, details: "second", ip_address: "127.0.0.1" });
+
+        assert.ok(r1.entry_hash && /^[0-9a-f]{64}$/.test(r1.entry_hash), "Expected 64-hex SHA-256 entry_hash on audit log 1");
+        assert.ok(r2.entry_hash && /^[0-9a-f]{64}$/.test(r2.entry_hash), "Expected 64-hex SHA-256 entry_hash on audit log 2");
+        assert.equal(r2.prev_hash, r1.entry_hash, "Second audit log entry must chain prev_hash from previous entry_hash");
+
+        const rowsAsc = db
+            .prepare("SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE tenant_id = ? ORDER BY rowid ASC")
+            .all(tag) as any[];
+        assert.equal(rowsAsc.length, 2);
+        assert.equal(auditMod.verifyAuditLogChain(rowsAsc).valid, true);
+
+        // Tampering with details must break chain verification
+        const tampered = rowsAsc.map((r, i) => (i === 0 ? { ...r, details: "evil-edit" } : r));
+        const tamperedCheck = auditMod.verifyAuditLogChain(tampered);
+        assert.equal(tamperedCheck.valid, false);
+        assert.equal(tamperedCheck.brokenAtId, r1.id);
+
+        db.prepare("DELETE FROM admin_audit_logs WHERE tenant_id = ?").run(tag);
+
+        const readme = fs.readFileSync("README.md", "utf8");
+        const adminGuide = fs.readFileSync("docs/admin_console_guide.md", "utf8");
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+
+        assert.match(readme, /tamper-evident/i);
+        assert.match(adminGuide, /tamper-evident/i);
+        assert.match(readme, /advisory unless (used|enforced) behind a proxy/i);
+        assert.equal(/v3\.2\.0 Enterprise|Enterprise SaaS/i.test(readme), false);
+        assert.equal(/Production-grade/i.test(pkg.description), false);
+    });
 });

@@ -34,6 +34,7 @@ import type {
 } from "./interfaces.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { parseEnvInt } from "../utils/validation.js";
@@ -1305,10 +1306,29 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     insertAdminAuditLog(record: ControlPlaneAuditLog): void {
         try {
-            db.prepare(`
-                INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(record.id, record.action, record.tenant_id, record.details, record.ip_address, record.created_at);
+            const tx = db.transaction(() => {
+                const lastRow = db
+                    .prepare("SELECT entry_hash FROM admin_audit_logs WHERE entry_hash != '' ORDER BY rowid DESC LIMIT 1")
+                    .get() as { entry_hash: string } | undefined;
+                const prevHash = lastRow?.entry_hash || AUDIT_CHAIN_GENESIS;
+                const entryHash = computeAuditEntryHash(prevHash, record);
+                record.prev_hash = prevHash;
+                record.entry_hash = entryHash;
+                db.prepare(`
+                    INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    record.id,
+                    record.action,
+                    record.tenant_id,
+                    record.details,
+                    record.ip_address,
+                    record.created_at,
+                    prevHash,
+                    entryHash
+                );
+            });
+            withSqliteBusyRetry(() => tx());
         } catch (err) {
             console.error("[AuditLogger] Failed to write audit log:", err);
         }
@@ -1316,7 +1336,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): ControlPlaneAuditLog[] {
         try {
-            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at FROM admin_audit_logs WHERE 1=1`;
+            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE 1=1`;
             const params: unknown[] = [];
             if (opts.action) {
                 sql += ` AND action = ?`;
@@ -1331,7 +1351,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 params.push(opts.since);
             }
             const safeLimit = Math.min(Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1), 1000);
-            sql += ` ORDER BY created_at DESC LIMIT ?`;
+            sql += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`;
             params.push(safeLimit);
             return db.prepare(sql).all(...params) as ControlPlaneAuditLog[];
         } catch {

@@ -9,8 +9,10 @@
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneAuditLog } from "../repositories/interfaces.js";
+import { computeAuditEntryHash, verifyAuditLogChain } from "./auditHash.js";
 
 export type AuditLogRecord = ControlPlaneAuditLog;
+export { computeAuditEntryHash, verifyAuditLogChain };
 
 function buildAuditRecord(params: {
     action: string;

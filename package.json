@@ -1,7 +1,7 @@
 {
   "name": "agentguard-mcp-server",
   "version": "3.2.0",
-  "description": "Production-grade reliability and security control plane for AI agents.",
+  "description": "Self-hosted advisory MCP governance, circuit-breaker, anomaly-detection, and multi-tenant control plane for AI agents.",
   "author": "Sreejith <sjith310@gmail.com>",
   "license": "Apache-2.0",
   "repository": {

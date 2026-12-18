@@ -2,9 +2,9 @@
 
 <div align="center">
 
-# 🛡️ AgentGuard MCP (v3.2.0 Enterprise)
+# 🛡️ AgentGuard MCP (v3.2.0)
 
-**Active Control Plane & Governance Infrastructure for AI Agents built on the Model Context Protocol (MCP)**
+**Advisory Governance & Observability Control Plane for AI Agents built on the Model Context Protocol (MCP)**
 
 [![npm version](https://img.shields.io/npm/v/agentguard-mcp-server.svg?color=cb3837&style=flat-square)](https://www.npmjs.com/package/agentguard-mcp-server)
 [![PyPI version](https://img.shields.io/pypi/v/agentguard-mcp-sdk.svg?color=3775a9&style=flat-square)](https://pypi.org/project/agentguard-mcp-sdk/)
@@ -22,7 +22,10 @@
 
 Most AI agent observability platforms operate purely **after the fact**—logging telemetry 10 minutes after an autonomous agent loops endlessly, burns API tokens, or processes corrupted tool outputs.
 
-**AgentGuard MCP** provides an **active control plane** for Model Context Protocol (MCP) agents. Through standard MCP tool protocol primitives and lightweight SDK client wrappers, agents and execution orchestrators pre-flight external tool health, validate response data schemas, track reasoning trajectories, and isolate cascading API failures in real time.
+**AgentGuard MCP** provides an **observability and governance control plane** for Model Context Protocol (MCP) agents. Through standard MCP tool protocol primitives and lightweight SDK client wrappers, agents and execution orchestrators pre-flight external tool health, validate response data schemas, track reasoning trajectories, and isolate cascading API failures.
+
+> [!NOTE]
+> **Enforcement Model**: AgentGuard's MCP tools (`health_check`, `validate_tool_response`, `log_checkpoint`, `detect_anomaly`, `get_circuit_state`, etc.) are **advisory unless used behind a proxy** or gateway that enforces their verdicts in the request path. When paired with an intercepting proxy/orchestrator, decisions are enforced before downstream calls execute.
 
 ```
                   ┌────────────────────────────────────────────────────────┐
@@ -57,7 +60,7 @@ Most AI agent observability platforms operate purely **after the fact**—loggin
 ### 🏢 Multi-Tenant Security & Storage Tier
 * **Hashed Token Authentication**: Supports tenant-scoped Bearer tokens with SHA-256 key hashing in database storage (`apiKeyStore.ts`).
 * **Dual Database Architecture**: Zero-config SQLite (WAL mode, 5s busy timeout, incremental auto-vacuum, relational FK enforcement) + production PostgreSQL repository abstraction (`sqliteRepository.ts`, `postgresRepository.ts`).
-* **Security Audit Trail**: TTL-retained administrative audit logger (`AUDIT_LOG_TTL_DAYS`) capturing administrative events, tenant updates, and IP addresses (`auditLogger.ts`).
+* **Security Audit Trail**: Tamper-evident, SHA-256 hash-chained administrative audit log (`prev_hash` → `entry_hash`, TTL-pruned per `AUDIT_LOG_TTL_DAYS`) capturing administrative events, tenant updates, and IP addresses (`auditLogger.ts`).
 
 ### 🖥️ Admin Console & Webhook Dispatcher
 * **Live Administration Web UI**: Standalone browser application available at `/admin` for real-time tenant subscription management, key generation, circuit resets, and audit log inspection.
@@ -197,7 +200,7 @@ Access the built-in management UI at `http://localhost:3000/admin`:
 | :--- | :--- | :--- |
 | **v1.0.0** | Core MCP Safety Tools | `health_check`, `validate_tool_response`, `log_checkpoint`, `detect_anomaly`, `get_session_history`. |
 | **v2.0.0 / v2.1.0** | Dynamic Reliability Engine | SQLite persistence, Circuit Breakers (`report_tool_result`, `get_circuit_state`), Causal BFS Analysis, and EMA Adaptive Baselines. |
-| **v3.0.0 / v3.2.0** | Enterprise SaaS Control Plane | SQLite WAL + PostgreSQL dual repository architecture, Standalone Admin Console (`/admin`), SHA-256 API Key hashing, fail-closed auth defaults with strict key separation, per-tool transport governance, Webhook Dispatcher, and Security Audit Logger. |
+| **v3.0.0 / v3.2.0** | Multi-Tenant SaaS Control Plane | SQLite WAL + PostgreSQL dual repository architecture, Standalone Admin Console (`/admin`), SHA-256 API Key hashing, fail-closed auth defaults with strict key separation, per-tool transport governance, Webhook Dispatcher, and tamper-evident Audit Logger. |
 
 ---
 

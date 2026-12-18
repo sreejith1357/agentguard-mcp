@@ -10,6 +10,7 @@
 import crypto from "node:crypto";
 import { Pool, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
 import { hasWebhookEncryptionKey, migrateWebhookSecretsPostgres } from "../utils/webhookCrypto.js";
+import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
 import type {
     ICircuitBreakerRepository,
@@ -240,7 +241,9 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     tenant_id   TEXT,
     details     TEXT,
     ip_address  TEXT,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    prev_hash   TEXT NOT NULL DEFAULT '',
+    entry_hash  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
@@ -422,6 +425,14 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         description: "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
         async up(exec) {
             await exec.query(`ALTER TABLE metric_baselines ADD COLUMN IF NOT EXISTS outlier_window TEXT NOT NULL DEFAULT ''`);
+        },
+    },
+    {
+        version: "3.2.4_audit_log_hash_chain",
+        description: "Add SHA-256 prev_hash/entry_hash chaining columns to admin_audit_logs",
+        async up(exec) {
+            await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`);
+            await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`);
         },
     },
 ];
@@ -2045,11 +2056,29 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
 
     async insertAdminAuditLog(record: ControlPlaneAuditLog): Promise<void> {
         try {
-            await this.pool.query(
-                `INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [record.id, record.action, record.tenant_id, record.details, record.ip_address, record.created_at]
-            );
+            await this.pool.runInTransaction(async (exec) => {
+                const lastRes = await exec.query<{ entry_hash: string }>(
+                    `SELECT entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`
+                );
+                const prevHash = lastRes.rows[0]?.entry_hash || AUDIT_CHAIN_GENESIS;
+                const entryHash = computeAuditEntryHash(prevHash, record);
+                record.prev_hash = prevHash;
+                record.entry_hash = entryHash;
+                await exec.query(
+                    `INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                    [
+                        record.id,
+                        record.action,
+                        record.tenant_id,
+                        record.details,
+                        record.ip_address,
+                        record.created_at,
+                        prevHash,
+                        entryHash,
+                    ]
+                );
+            });
         } catch (err) {
             console.error("[AuditLogger] Failed to write Postgres audit log:", err);
         }
@@ -2057,7 +2086,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
 
     async listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): Promise<ControlPlaneAuditLog[]> {
         try {
-            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at FROM admin_audit_logs WHERE 1=1`;
+            let sql = `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE 1=1`;
             const params: unknown[] = [];
             let idx = 1;
             if (opts.action) {
