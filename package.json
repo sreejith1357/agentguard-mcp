@@ -55,7 +55,7 @@
     "audit:rotate": "node dist/utils/rotateAuditKey.js",
     "check:versions": "node scripts/check-versions.mjs",
     "check:packaging": "node scripts/check-packaging.mjs --require-python",
-    "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts"
+    "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node scripts/run-tests-with-min.mjs --min 150 \"tests/**/*.test.ts\""
   },
   "type": "commonjs",
   "dependencies": {

@@ -15,6 +15,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const strictNpmInstall = process.argv.includes("--strict-npm-install");
+const tarballArgIdx = process.argv.indexOf("--tarball");
+const providedTarballPath = tarballArgIdx !== -1 && process.argv[tarballArgIdx + 1]
+    ? path.resolve(process.argv[tarballArgIdx + 1])
+    : null;
 const repoRoot = process.cwd();
 
 async function getFreePort() {
@@ -171,17 +175,23 @@ export async function runRealClientE2e() {
     fs.mkdirSync(packCache, { recursive: true });
 
     try {
-        const packedName = execFileSync("npm", ["pack", "--pack-destination", tmpDir], {
-            cwd: repoRoot,
-            env: { ...process.env, npm_config_cache: packCache },
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-        })
-            .trim()
-            .split(/\r?\n/)
-            .pop();
-        assert.ok(packedName && packedName.endsWith(".tgz"), `Unexpected npm pack output: ${packedName}`);
-        const tarballPath = path.join(tmpDir, packedName);
+        let tarballPath;
+        if (providedTarballPath) {
+            assert.equal(fs.existsSync(providedTarballPath), true, `Provided tarball not found: ${providedTarballPath}`);
+            tarballPath = providedTarballPath;
+        } else {
+            const packedName = execFileSync("npm", ["pack", "--pack-destination", tmpDir], {
+                cwd: repoRoot,
+                env: { ...process.env, npm_config_cache: packCache },
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+            })
+                .trim()
+                .split(/\r?\n/)
+                .pop();
+            assert.ok(packedName && packedName.endsWith(".tgz"), `Unexpected npm pack output: ${packedName}`);
+            tarballPath = path.join(tmpDir, packedName);
+        }
 
         const installMode = installTarballInCleanDir(tmpDir, tarballPath);
         const installedEntry = path.join(tmpDir, "node_modules", "agentguard-mcp-server", "dist", "index.js");

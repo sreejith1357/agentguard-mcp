@@ -49,11 +49,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
     it("AG-030: configures CI with CodeQL, dependency-review, npm audit, gitleaks, Trivy, CycloneDX SBOM, Postgres, and fix/** triggers", () => {
         const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
         assert.match(ci, /"fix\/\*\*"/);
-        assert.match(ci, /github\/codeql-action\/analyze@v3/);
-        assert.match(ci, /actions\/dependency-review-action@v4/);
+        assert.match(ci, /github\/codeql-action\/analyze@[0-9a-f]{40}/);
+        assert.match(ci, /actions\/dependency-review-action@[0-9a-f]{40}/);
         assert.match(ci, /npm audit --audit-level=high/);
         assert.match(ci, /@cyclonedx\/cyclonedx-npm/);
-        assert.match(ci, /gitleaks\/gitleaks-action@v2/);
+        assert.match(ci, /gitleaks\/gitleaks-action@[0-9a-f]{40}/);
         assert.match(ci, /aquasecurity\/trivy-action/);
         assert.match(ci, /test-postgres:/);
     });
@@ -788,5 +788,108 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         } finally {
             fs.rmSync(tmpPkgDir, { recursive: true, force: true });
         }
+    });
+
+    it("pins all CI/release actions to full commit SHAs, quotes test glob with >=150 floor, enforces main+CI gate, and publishes exact tested tarball via OIDC", async () => {
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        assert.match(String(pkg.scripts?.test || ""), /"tests\/\*\*\/\*\.test\.ts"/, "package.json test script must quote tests/**/*.test.ts");
+
+        for (const wfPath of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
+            const content = fs.readFileSync(wfPath, "utf8");
+            const usesMatches = [...content.matchAll(/uses:\s*([^\s#]+)(.*)$/gm)];
+            assert.ok(usesMatches.length > 0, `Expected GitHub Actions uses lines in ${wfPath}`);
+            for (const m of usesMatches) {
+                const actionRef = m[1];
+                const trailingComment = m[2] || "";
+                assert.match(
+                    actionRef,
+                    /@[0-9a-f]{40}$/,
+                    `${wfPath} action ${actionRef} must be pinned to a full 40-char commit SHA`
+                );
+                assert.match(
+                    trailingComment,
+                    /#\s*v?[0-9]+/,
+                    `${wfPath} action ${actionRef} must include a version comment (# vX.Y.Z)`
+                );
+            }
+            assert.match(content, /"tests\/\*\*\/\*\.test\.ts"/, `${wfPath} must quote "tests/**/*.test.ts"`);
+        }
+
+        const ciYml = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ciYml, /run-tests-with-min\.mjs/);
+        assert.match(ciYml, /real-client-e2e:/);
+        assert.match(ciYml, /real-client-e2e\.mjs\s+--strict-npm-install/);
+
+        const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
+        assert.match(releaseYml, /run-tests-with-min\.mjs/);
+        assert.match(releaseYml, /fetch-depth:\s*0/);
+        assert.match(releaseYml, /verify-release-ci\.mjs/);
+        assert.match(releaseYml, /npm pack --pack-destination/);
+        assert.match(releaseYml, /upload-artifact@/);
+        assert.match(releaseYml, /name:\s*npm-dist/);
+        assert.match(releaseYml, /download-artifact@/);
+        assert.match(releaseYml, /npm publish[^\n]*\.tgz[^\n]*--provenance/);
+        assert.doesNotMatch(releaseYml, /NODE_AUTH_TOKEN|NPM_TOKEN/, "npm publish should use OIDC trusted publishing without static NPM_TOKEN");
+
+        assert.equal(fs.existsSync("scripts/verify-release-ci.mjs"), true, "scripts/verify-release-ci.mjs must exist");
+        assert.equal(fs.existsSync("scripts/run-tests-with-min.mjs"), true, "scripts/run-tests-with-min.mjs must exist");
+
+        const { evaluateCiRunStatus, parseTestSummaryCount } = await import("../scripts/verify-release-ci.mjs");
+        assert.equal(parseTestSummaryCount("ℹ tests 160\nℹ pass 160"), 160);
+        assert.throws(
+            () =>
+                evaluateCiRunStatus({
+                    runs: [],
+                    jobsByRunId: new Map(),
+                    requiredJobs: ["Full Suite (PostgreSQL 16)", "CodeQL SAST", "Docker Build & Trivy Scan"],
+                }),
+            /No completed.*CI workflow run/i
+        );
+        assert.throws(
+            () =>
+                evaluateCiRunStatus({
+                    runs: [{ id: 1, conclusion: "success" }],
+                    jobsByRunId: new Map([
+                        [
+                            1,
+                            [
+                                { name: "Lint & Typecheck", conclusion: "success" },
+                                { name: "Full Suite (PostgreSQL 16)", conclusion: "failure" },
+                                { name: "CodeQL SAST (javascript-typescript)", conclusion: "success" },
+                                { name: "Docker Build & Trivy Scan", conclusion: "success" },
+                            ],
+                        ],
+                    ]),
+                    requiredJobs: ["Full Suite (PostgreSQL 16)", "CodeQL SAST", "Docker Build & Trivy Scan"],
+                }),
+            /PostgreSQL/i
+        );
+        assert.doesNotThrow(() =>
+            evaluateCiRunStatus({
+                runs: [{ id: 2, conclusion: "success" }],
+                jobsByRunId: new Map([
+                    [
+                        2,
+                        [
+                            { name: "Lint & Typecheck", conclusion: "success" },
+                            { name: "Test Matrix (Node 22)", conclusion: "success" },
+                            { name: "Full Suite (PostgreSQL 16)", conclusion: "success" },
+                            { name: "Real-Client E2E (Packed Tarball + npx + SDK)", conclusion: "success" },
+                            { name: "CodeQL SAST (javascript-typescript)", conclusion: "success" },
+                            { name: "CodeQL SAST (python)", conclusion: "success" },
+                            { name: "Docker Build & Trivy Scan", conclusion: "success" },
+                        ],
+                    ],
+                ]),
+                requiredJobs: [
+                    "Lint & Typecheck",
+                    "Test Matrix (Node 22)",
+                    "Full Suite (PostgreSQL 16)",
+                    "Real-Client E2E (Packed Tarball + npx + SDK)",
+                    "CodeQL SAST",
+                    "Docker Build & Trivy Scan",
+                ],
+            })
+        );
     });
 });
