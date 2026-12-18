@@ -692,7 +692,16 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.equal(fs.existsSync(".github/workflows/release.yml"), true, ".github/workflows/release.yml must exist");
         const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
         assert.match(releaseYml, /tags:\s*\n?\s*-\s*["']?v\*/m);
+        assert.doesNotMatch(releaseYml, /\bworkflow_dispatch\b/, "release.yml must be tag-triggered only (no workflow_dispatch)");
         assert.match(releaseYml, /check-versions\.mjs\s+--tag/);
+        assert.match(releaseYml, /needs:\s*verify-and-package/);
+        assert.match(releaseYml, /environment:\s*\n?\s*(?:name:\s*)?(?:release|production|npm-production|pypi-production)/m, "Publish job must use a protected environment");
+        assert.match(releaseYml, /id-token:\s*write/, "Publish job must grant id-token: write for npm provenance");
+        assert.match(releaseYml, /npm publish[^\n]*--provenance/, "release.yml must publish with npm --provenance");
+        assert.doesNotMatch(releaseYml, /\becho\b[^\n]*secrets\./i, "release.yml must never echo secrets");
+        const versionCheckPos = releaseYml.indexOf("check-versions.mjs");
+        const publishPos = releaseYml.indexOf("npm publish");
+        assert.ok(versionCheckPos !== -1 && publishPos !== -1 && versionCheckPos < publishPos, "Version check must run before publish");
     });
 
     it("enforces npm and Python packaging allowlists and fails build if forbidden paths are included", async () => {
