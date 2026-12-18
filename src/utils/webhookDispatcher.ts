@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
+import { encryptWebhookSecret, decryptWebhookSecret } from "./webhookCrypto.js";
 import {
     getSSRFBlockCategory,
     getAllowedOutboundPorts,
@@ -106,11 +107,12 @@ export function validateWebhookEvents(events?: string[]): WebhookEvent[] {
 }
 
 function mapWebhookRow(r: ControlPlaneWebhookRow, includeSecrets: boolean): WebhookRecord {
+    const decryptedSecret = decryptWebhookSecret(String(r.secret));
     return {
         id: r.id,
         tenant_id: r.tenant_id,
         url: r.url,
-        secret: includeSecrets ? r.secret : `${String(r.secret).slice(0, 10)}...`,
+        secret: includeSecrets ? decryptedSecret : `${decryptedSecret.slice(0, 10)}...`,
         events: JSON.parse(r.events_json || "[]"),
         is_active: r.is_active,
         created_at: r.created_at,
@@ -123,13 +125,14 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
 
     const id = `wh_${crypto.randomBytes(8).toString("hex")}`;
     const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
+    const storedSecret = encryptWebhookSecret(secret);
     const createdAt = new Date().toISOString();
 
     const res = getControlPlaneRepository().insertWebhook({
         id,
         tenant_id: params.tenant_id,
         url: params.url,
-        secret,
+        secret: storedSecret,
         events_json: JSON.stringify(events),
         created_at: createdAt,
     });
@@ -153,13 +156,14 @@ export async function createWebhookAsync(params: { tenant_id: string; url: strin
 
     const id = `wh_${crypto.randomBytes(8).toString("hex")}`;
     const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
+    const storedSecret = encryptWebhookSecret(secret);
     const createdAt = new Date().toISOString();
 
     await getControlPlaneRepository().insertWebhook({
         id,
         tenant_id: params.tenant_id,
         url: params.url,
-        secret,
+        secret: storedSecret,
         events_json: JSON.stringify(events),
         created_at: createdAt,
     });
@@ -277,6 +281,41 @@ export interface WebhookDispatchOptions {
 }
 
 /**
+ * Verifies an `X-AgentGuard-Signature` header (`t=<unix_sec>,v1=<hex_hmac>`) signed over `${t}.${body}`
+ * within `toleranceSeconds` (default 300s).
+ */
+export function verifyWebhookSignature(
+    body: string,
+    signatureHeader: string,
+    secret: string,
+    toleranceSeconds: number = 300,
+    nowSeconds: number = Math.floor(Date.now() / 1000)
+): boolean {
+    if (!signatureHeader || !secret) return false;
+    const parts: Record<string, string> = {};
+    for (const segment of signatureHeader.split(",")) {
+        const eqIdx = segment.indexOf("=");
+        if (eqIdx <= 0) continue;
+        parts[segment.slice(0, eqIdx).trim()] = segment.slice(eqIdx + 1).trim();
+    }
+    const tStr = parts.t;
+    const sigHex = parts.v1;
+    if (!tStr || !sigHex || !/^\d+$/.test(tStr) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
+        return false;
+    }
+    const tNum = Number(tStr);
+    if (!Number.isFinite(tNum) || Math.abs(nowSeconds - tNum) > toleranceSeconds) {
+        return false;
+    }
+    const plainSecret = decryptWebhookSecret(secret);
+    const expectedHex = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
+    const actualBuf = Buffer.from(sigHex.toLowerCase(), "hex");
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+/**
  * Synchronous-awaitable delivery for a single webhook with SSRF pinning & exponential backoff retries.
  */
 export async function deliverWebhookWithRetry(
@@ -287,14 +326,16 @@ export async function deliverWebhookWithRetry(
 ): Promise<boolean> {
     const maxRetries = options.maxRetries ?? 3;
     const retryDelaysMs = options.retryDelaysMs ?? [1000, 4000, 16000];
-    const timestamp = new Date().toISOString();
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const timestampIso = new Date(timestampSec * 1000).toISOString();
     const body = JSON.stringify({
         event,
         tenant_id: wh.tenant_id,
-        timestamp,
+        timestamp: timestampIso,
         data: payload,
     });
-    const signature = crypto.createHmac("sha256", wh.secret).update(body).digest("hex");
+    const signingSecret = decryptWebhookSecret(wh.secret);
+    const signature = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
@@ -305,7 +346,7 @@ export async function deliverWebhookWithRetry(
                     "User-Agent": "AgentGuard-MCP-Webhook/3.2.0",
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
-                    "X-AgentGuard-Signature": `t=${timestamp},v1=${signature}`,
+                    "X-AgentGuard-Signature": `t=${timestampSec},v1=${signature}`,
                 },
                 body,
                 timeoutMs: 5000,

@@ -328,7 +328,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             );
             assert.equal(delivered, true);
             const parts = Object.fromEntries(receivedSig.split(",").map((s) => s.split("=")));
-            const expectedHmac = crypto.createHmac("sha256", created.secret).update(receivedBody).digest("hex");
+            const expectedHmac = crypto.createHmac("sha256", created.secret).update(`${parts.t}.${receivedBody}`).digest("hex");
             assert.equal(parts.v1, expectedHmac);
         } finally {
             await new Promise<void>((r) => hookSrv.close(() => r()));
@@ -548,6 +548,133 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         } finally {
             if (prevEnv === undefined) delete process.env.ALLOWED_HTTP_PORTS;
             else process.env.ALLOWED_HTTP_PORTS = prevEnv;
+        }
+    });
+
+    it("AG-036: signs webhooks over t.body with timestamp tolerance and encrypts webhooks.secret at rest with migration", async () => {
+        const webhookDisp: any = await import("../src/utils/webhookDispatcher.js");
+        const webhookCrypto: any = await import("../src/utils/webhookCrypto.js");
+        const schemaMod: any = await import("../src/db/schema.js");
+
+        assert.equal(typeof webhookDisp.verifyWebhookSignature, "function", "Expected verifyWebhookSignature export");
+        assert.equal(typeof webhookCrypto.encryptWebhookSecret, "function", "Expected encryptWebhookSecret export");
+        assert.equal(typeof webhookCrypto.decryptWebhookSecret, "function", "Expected decryptWebhookSecret export");
+
+        // 1. Signature over `${t}.${body}` & timestamp tolerance verification
+        const secret = "whsec_ag036_test_signing_key_123456";
+        const body = JSON.stringify({ event: "circuit.tripped", data: { tool: "search" } });
+        const nowSec = 1_700_000_000;
+        const goodSig = crypto.createHmac("sha256", secret).update(`${nowSec}.${body}`).digest("hex");
+
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100), true);
+        // Reject tampered timestamp even with same v1
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec + 1},v1=${goodSig}`, secret, 300, nowSec + 100), false);
+        // Reject stale timestamp past tolerance
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 301), false);
+        // Reject far-future timestamp past tolerance
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec - 301), false);
+        // Reject wrong HMAC
+        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${"0".repeat(64)}`, secret, 300, nowSec), false);
+
+        // 2. AES-256-GCM secret encryption at rest + plaintext row migration
+        const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+        const prevNodeEnv = process.env.NODE_ENV;
+        const testKek = crypto.randomBytes(32).toString("hex");
+
+        const hookSrv = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+                (hookSrv as any).lastSig = String(req.headers["x-agentguard-signature"] || "");
+                (hookSrv as any).lastBody = Buffer.concat(chunks).toString("utf8");
+                res.writeHead(200);
+                res.end("ok");
+            });
+        });
+        await new Promise<void>((r) => hookSrv.listen(0, "127.0.0.1", r));
+        const hookPort = (hookSrv.address() as any).port;
+
+        try {
+            delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            delete process.env.AGENTGUARD_WEBHOOK_SECRET_KEY;
+            process.env.NODE_ENV = "production";
+            assert.throws(() => webhookCrypto.encryptWebhookSecret("whsec_prod_requires_kek"), /KEK|key/i);
+
+            process.env.NODE_ENV = prevNodeEnv || "test";
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+
+            const tid = `wh-enc-${Date.now()}`;
+            createTenant({ tenant_id: tid, name: "Encrypted WH", plan: "pro" });
+            const created = await createWebhookAsync({ tenant_id: tid, url: "https://93.184.216.34/hook" });
+            assert.ok(created.secret.startsWith("whsec_"), "Returned secret on creation should be plaintext");
+
+            const db = schemaMod.default;
+            const rawRow = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(created.id) as { secret: string };
+            assert.ok(rawRow.secret.startsWith("enc:v1:"), `Expected encrypted secret in DB, got: ${rawRow.secret}`);
+            assert.notEqual(rawRow.secret, created.secret);
+            assert.equal(webhookCrypto.decryptWebhookSecret(rawRow.secret), created.secret);
+
+            // Listing without secrets masks decrypted secret; listing with secrets decrypts it
+            const masked = listWebhooks(tid, false).find((w) => w.id === created.id)!;
+            assert.equal(masked.secret.startsWith("whsec_"), true);
+            assert.ok(masked.secret.endsWith("..."));
+            const unmasked = listWebhooks(tid, true).find((w) => w.id === created.id)!;
+            assert.equal(unmasked.secret, created.secret);
+
+            // Delivery uses decrypted secret to sign `${t}.${body}`
+            const delivered = await deliverWebhookWithRetry(
+                { ...unmasked, url: `http://127.0.0.1:${hookPort}/enc` },
+                "circuit.tripped",
+                { ok: true },
+                { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
+            );
+            assert.equal(delivered, true);
+            assert.equal(
+                webhookDisp.verifyWebhookSignature((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret, 300),
+                true
+            );
+
+            // Legacy plaintext row migration (idempotent)
+            const legacyId = `wh_legacy_${Date.now()}`;
+            const legacySecret = "whsec_legacy_plaintext_secret_987654";
+            db.prepare(
+                "INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
+            ).run(legacyId, tid, "https://93.184.216.34/legacy", legacySecret, '["circuit.tripped"]', new Date().toISOString());
+
+            const migratedCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
+            assert.ok(migratedCount >= 1);
+            const secondCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
+            assert.equal(secondCount, 0, "Migration must be idempotent");
+
+            const migratedRaw = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string };
+            assert.ok(migratedRaw.secret.startsWith("enc:v1:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(migratedRaw.secret), legacySecret);
+
+            // Postgres plaintext migration helper check
+            const pgUpdates: Array<[string, string]> = [];
+            const mockPgExec = {
+                async query(text: string, values?: unknown[]) {
+                    if (text.includes("SELECT id, secret FROM webhooks")) {
+                        return { rows: [{ id: "wh_pg_1", secret: "whsec_pg_plain_123" }], rowCount: 1 };
+                    }
+                    if (text.includes("UPDATE webhooks SET secret")) {
+                        pgUpdates.push([String(values?.[0]), String(values?.[1])]);
+                        return { rows: [], rowCount: 1 };
+                    }
+                    return { rows: [], rowCount: 0 };
+                },
+            };
+            const pgMigrated = await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec);
+            assert.equal(pgMigrated, 1);
+            assert.equal(pgUpdates.length, 1);
+            assert.ok(pgUpdates[0][0].startsWith("enc:v1:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(pgUpdates[0][0]), "whsec_pg_plain_123");
+        } finally {
+            if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = prevNodeEnv;
+            await new Promise<void>((r) => hookSrv.close(() => r()));
         }
     });
 });

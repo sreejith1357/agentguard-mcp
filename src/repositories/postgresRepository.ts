@@ -9,6 +9,7 @@
 
 import crypto from "node:crypto";
 import { Pool, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
+import { hasWebhookEncryptionKey, migrateWebhookSecretsPostgres } from "../utils/webhookCrypto.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
 import type {
     ICircuitBreakerRepository,
@@ -407,6 +408,13 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             }
         },
     },
+    {
+        version: "3.2.2_encrypt_webhook_secrets",
+        description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
+        async up(exec) {
+            await migrateWebhookSecretsPostgres(exec);
+        },
+    },
 ];
 
 export class PostgresConnectionPool {
@@ -515,6 +523,9 @@ export class PostgresConnectionPool {
             if (!this.schemaReady) {
                 await runPostgresMigrations(this, POSTGRES_MIGRATIONS);
                 this.schemaReady = true;
+            }
+            if (hasWebhookEncryptionKey()) {
+                await migrateWebhookSecretsPostgres(this.pool);
             }
             this.connected = true;
             this.lastError = undefined;

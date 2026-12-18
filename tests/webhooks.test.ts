@@ -104,9 +104,9 @@ describe("Webhook Security, Signing & Retries", () => {
         assert.equal(delivered, true);
         assert.equal(attempts, 2);
 
-        // Verify HMAC signature matches body
+        // Verify HMAC signature matches `${t}.${body}`
         const parts = Object.fromEntries(lastSignature.split(",").map((p) => p.split("=")));
-        const expectedSig = crypto.createHmac("sha256", wh.secret).update(lastBody).digest("hex");
+        const expectedSig = crypto.createHmac("sha256", wh.secret).update(`${parts.t}.${lastBody}`).digest("hex");
         assert.equal(parts.v1, expectedSig);
 
         const deliveries = listWebhookDeliveries("default-tenant", 10).filter((d) => d.webhook_id === wh.id);

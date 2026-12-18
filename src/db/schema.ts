@@ -15,6 +15,7 @@ import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
 import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
+import { hasWebhookEncryptionKey, migrateWebhookSecretsSqlite } from "../utils/webhookCrypto.js";
 
 // ---------------------------------------------------------------------------
 // Database path resolution — resolves to AGENTGUARD_DB_PATH, DB_PATH, or <project-root>/agentguard.db
@@ -662,12 +663,22 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             }
         },
     },
+    {
+        version: "3.2.2_encrypt_webhook_secrets",
+        description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
+        up(database) {
+            migrateWebhookSecretsSqlite(database);
+        },
+    },
 ];
 
 export function initializeDatabase(force: boolean = false): void {
     const rawDb = ensureRawSqliteOpened();
     if (schemaInitialized && !force) return;
     runSqliteMigrations(rawDb, SQLITE_MIGRATIONS);
+    if (hasWebhookEncryptionKey()) {
+        migrateWebhookSecretsSqlite(rawDb);
+    }
     schemaInitialized = true;
 }
 
