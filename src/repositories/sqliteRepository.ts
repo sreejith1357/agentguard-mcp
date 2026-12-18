@@ -33,7 +33,7 @@ import type {
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
-import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { CheckpointLimitError, MAX_CHECKPOINTS, getMaxCheckpointsPerSession, recordSessionEviction } from "../utils/storage.js";
 import {
     AUDIT_CHAIN_GENESIS,
     buildAuditChainCheckpoint,
@@ -627,6 +627,16 @@ interface CheckpointRow {
     created_at: string;
 }
 
+function parseParentEvicted(payloadJson: string | null | undefined): boolean {
+    if (!payloadJson) return false;
+    try {
+        const parsed = JSON.parse(payloadJson);
+        return Boolean(parsed && typeof parsed === "object" && parsed.parent_evicted === true);
+    } catch {
+        return false;
+    }
+}
+
 function mapRowToEntry(row: CheckpointRow): CheckpointEntry {
     let metadata: Record<string, unknown> | undefined;
     let tags: string[] | undefined;
@@ -637,6 +647,7 @@ function mapRowToEntry(row: CheckpointRow): CheckpointEntry {
     if (row.tags_json) {
         try { tags = JSON.parse(row.tags_json); } catch { /* ignore */ }
     }
+    const parentEvicted = parseParentEvicted(row.payload_json);
 
     return {
         id: row.checkpoint_id,
@@ -648,6 +659,7 @@ function mapRowToEntry(row: CheckpointRow): CheckpointEntry {
         metadata,
         tags,
         parent_checkpoint_id: row.parent_checkpoint_id,
+        ...(parentEvicted ? { parent_evicted: true } : {}),
         created_at: row.created_at,
     };
 }
@@ -669,14 +681,62 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     private stmtStats = db.prepare(
         `SELECT COUNT(DISTINCT session_id) AS total_sessions, COUNT(*) AS total_checkpoints FROM session_checkpoints WHERE tenant_id = ? AND project_id = ?`
     );
-    private stmtTrimCheckpointsTenant = db.prepare<[string, number]>(
-        `DELETE FROM session_checkpoints WHERE rowid IN (SELECT rowid FROM session_checkpoints WHERE tenant_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)`
+    private stmtSelectEvictedSession = db.prepare<[string, string, string, number], { checkpoint_id: string }>(
+        `SELECT checkpoint_id FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`
     );
+    private stmtCountTenantCheckpoints = db.prepare<[string], { count: number }>(
+        `SELECT COUNT(*) AS count FROM session_checkpoints WHERE tenant_id = ?`
+    );
+    private stmtListTenantSessionsOldest = db.prepare<
+        [string, string, string],
+        { project_id: string; session_id: string; last_at: string; cnt: number }
+    >(`
+        SELECT project_id, session_id, MAX(created_at) AS last_at, COUNT(*) AS cnt
+        FROM session_checkpoints
+        WHERE tenant_id = ?
+        GROUP BY project_id, session_id
+        ORDER BY (CASE WHEN project_id = ? AND session_id = ? THEN 1 ELSE 0 END) ASC, last_at ASC
+    `);
+    private stmtDeleteWholeSession = db.prepare<[string, string, string]>(
+        `DELETE FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ?`
+    );
+
+    private evictOldestFromSession(tid: string, pid: string, sessionId: string, keepCount: number): number {
+        const evictedRows = this.stmtSelectEvictedSession.all(tid, pid, sessionId, keepCount);
+        if (evictedRows.length === 0) return 0;
+
+        for (let i = 0; i < evictedRows.length; i += 500) {
+            const chunk = evictedRows.slice(i, i + 500).map((r) => r.checkpoint_id);
+            const ph = chunk.map(() => "?").join(",");
+            const children = db.prepare(
+                `SELECT checkpoint_id, payload_json FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND parent_checkpoint_id IN (${ph})`
+            ).all(tid, pid, ...chunk) as Array<{ checkpoint_id: string; payload_json: string | null }>;
+            for (const child of children) {
+                let payloadObj: Record<string, unknown> = {};
+                if (child.payload_json) {
+                    try {
+                        const parsed = JSON.parse(child.payload_json);
+                        if (parsed && typeof parsed === "object") payloadObj = parsed;
+                    } catch { /* ignore */ }
+                }
+                payloadObj.parent_evicted = true;
+                db.prepare(`UPDATE session_checkpoints SET payload_json = ? WHERE checkpoint_id = ?`).run(
+                    JSON.stringify(payloadObj),
+                    child.checkpoint_id
+                );
+            }
+            db.prepare(`DELETE FROM session_checkpoints WHERE checkpoint_id IN (${ph})`).run(...chunk);
+        }
+
+        recordSessionEviction(tid, pid, sessionId);
+        return evictedRows.length;
+    }
 
     async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
+        const sessionCap = getMaxCheckpointsPerSession();
         const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
 
         const insertTx = db.transaction(() => {
@@ -698,7 +758,26 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
                 entry.created_at ?? new Date().toISOString()
             );
 
-            this.stmtTrimCheckpointsTenant.run(tid, tenantCap);
+            if (countRow.count + 1 > sessionCap) {
+                this.evictOldestFromSession(tid, pid, sessionId, sessionCap);
+            }
+
+            let remaining = this.stmtCountTenantCheckpoints.get(tid)?.count ?? 0;
+            if (remaining > tenantCap) {
+                const sessions = this.stmtListTenantSessionsOldest.all(tid, pid, sessionId);
+                for (const sess of sessions) {
+                    if (remaining <= tenantCap) break;
+                    if (sess.project_id === pid && sess.session_id === sessionId) {
+                        this.evictOldestFromSession(tid, pid, sessionId, tenantCap);
+                        break;
+                    }
+                    const delRes = this.stmtDeleteWholeSession.run(tid, sess.project_id, sess.session_id);
+                    if (delRes.changes > 0) {
+                        recordSessionEviction(tid, sess.project_id, sess.session_id);
+                        remaining -= Number(sess.cnt);
+                    }
+                }
+            }
         });
 
         withSqliteBusyRetry(() => insertTx());

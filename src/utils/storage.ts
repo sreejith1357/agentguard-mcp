@@ -9,9 +9,40 @@
 import type { CheckpointEntry } from "../types/index.js";
 import type { QueryHistoryOptions, QueryHistoryResult } from "../repositories/interfaces.js";
 import { getCausalTraceRepository, getControlPlaneRepository } from "../repositories/factory.js";
+import { resolveTenantScope } from "./auth.js";
+import { parseEnvInt } from "./validation.js";
 
 const _parsed = parseInt(process.env.MAX_CHECKPOINTS ?? "", 10);
 export const MAX_CHECKPOINTS: number = Number.isFinite(_parsed) && _parsed > 0 ? _parsed : 10_000;
+
+export function getMaxCheckpointsPerSession(): number {
+    return parseEnvInt("MAX_CHECKPOINTS_PER_SESSION", 500, 1);
+}
+
+const EVICTED_SESSION_CACHE_MAX = 10_000;
+const evictedSessionKeys = new Set<string>();
+
+function sessionEvictionKey(tenantId: string, projectId: string, sessionId: string): string {
+    return `${tenantId}\0${projectId}\0${sessionId}`;
+}
+
+/** Record that one or more checkpoints were evicted for a scoped session. */
+export function recordSessionEviction(tenantId: string, projectId: string, sessionId: string): void {
+    const key = sessionEvictionKey(tenantId, projectId, sessionId);
+    if (evictedSessionKeys.has(key)) {
+        evictedSessionKeys.delete(key);
+    } else if (evictedSessionKeys.size >= EVICTED_SESSION_CACHE_MAX) {
+        const oldest = evictedSessionKeys.values().next().value;
+        if (oldest !== undefined) evictedSessionKeys.delete(oldest);
+    }
+    evictedSessionKeys.add(key);
+}
+
+/** Return true if checkpoints in this scoped session were evicted by cap enforcement. */
+export function wasSessionEvicted(sessionId: string, tenantId?: string, projectId?: string): boolean {
+    const { tenant_id, project_id } = resolveTenantScope(tenantId, projectId);
+    return evictedSessionKeys.has(sessionEvictionKey(tenant_id, project_id, sessionId));
+}
 
 export class CheckpointLimitError extends Error {
     readonly sessionId: string;

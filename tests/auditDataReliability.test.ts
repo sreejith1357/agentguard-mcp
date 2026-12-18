@@ -1306,7 +1306,8 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 }, "cap-a", "default-project");
             }
             await trace.append("sess_b", { id: "cp_b_0", checkpoint_type: "reasoning", content: "b", created_at: now }, "cap-b", "default-project");
-            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = 'cap-a'").get().cnt, 10);
+            const capACount = db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = 'cap-a'").get().cnt;
+            assert.equal(capACount <= 10 && capACount >= 6, true, "Expected whole-session eviction to keep cap-a <= 10, got " + capACount);
             assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE tenant_id = 'cap-b'").get().cnt, 1);
 
             // 2. metric_observations per-tenant cap across multiple metrics + default per-metric cap=1000
@@ -1344,11 +1345,12 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE checkpoint_id = 'old_8'").get().cnt, 0);
             assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM session_checkpoints WHERE checkpoint_id = 'keep_5'").get().cnt, 1);
 
-            // 5. EXPLAIN QUERY PLAN for all three trim queries must not SCAN or TEMP B-TREE
-            const eqpCp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM session_checkpoints WHERE checkpoint_id IN (SELECT checkpoint_id FROM session_checkpoints WHERE tenant_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)").all("cap-a", 3000).map((r) => String(r.detail || "")).join(" | ");
+            // 5. EXPLAIN QUERY PLAN for session/tenant trim & eviction queries must not SCAN or TEMP B-TREE
+            const eqpCp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM session_checkpoints WHERE rowid IN (SELECT rowid FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)").all("cap-a", "default-project", "sess_0", 500).map((r) => String(r.detail || "")).join(" | ");
+            const eqpWholeSess = db.prepare("EXPLAIN QUERY PLAN DELETE FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ?").all("cap-a", "default-project", "sess_0").map((r) => String(r.detail || "")).join(" | ");
             const eqpObs = db.prepare("EXPLAIN QUERY PLAN DELETE FROM metric_observations WHERE id IN (SELECT id FROM metric_observations WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)").all("cap-a", 5000).map((r) => String(r.detail || "")).join(" | ");
             const eqpCall = db.prepare("EXPLAIN QUERY PLAN DELETE FROM call_logs WHERE id IN (SELECT id FROM call_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)").all("cap-a", 5000).map((r) => String(r.detail || "")).join(" | ");
-            for (const plan of [eqpCp, eqpObs, eqpCall]) {
+            for (const plan of [eqpCp, eqpWholeSess, eqpObs, eqpCall]) {
                 assert.equal(/TEMP B-TREE/i.test(plan), false, "Unexpected TEMP B-TREE: " + plan);
                 assert.equal(/\\bSCAN\\b/i.test(plan), false, "Unexpected SCAN: " + plan);
             }

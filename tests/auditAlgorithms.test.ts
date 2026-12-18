@@ -34,6 +34,7 @@ import { adaptiveBaselineTools } from "../src/tools/adaptiveBaseline.js";
 import { detectAnomalyTool } from "../src/tools/detectAnomaly.js";
 import { circuitBreakerTools } from "../src/tools/circuitBreaker.js";
 import { causalChainTools } from "../src/tools/causalChain.js";
+import { logCheckpointTool } from "../src/tools/logCheckpoint.js";
 import { getCausalTraceRepository } from "../src/repositories/factory.js";
 
 function createToolHarness() {
@@ -51,6 +52,7 @@ function createToolHarness() {
     detectAnomalyTool(mockServer);
     circuitBreakerTools(mockServer);
     causalChainTools(mockServer);
+    logCheckpointTool(mockServer);
 
     return {
         async call(name: string, args: Record<string, any>) {
@@ -674,24 +676,197 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
             assert.equal(analysis.root_cause_candidate.is_root_node, false);
 
             // Large graph (> 2000 nodes) with include_graph: true
-            for (let i = 0; i < 2050; i++) {
-                await repo.append("sess-2050", {
-                    id: `${TENANT_NS}-g2050-${i}`,
-                    checkpoint_type: i === 2049 ? "error" : "reasoning",
-                    status: i === 2049 ? "failure" : "success",
-                    content: `n${i}`,
-                    created_at: new Date(1700001000000 + i * 1000).toISOString(),
-                });
+            const prevSessCap = process.env.MAX_CHECKPOINTS_PER_SESSION;
+            process.env.MAX_CHECKPOINTS_PER_SESSION = "2500";
+            try {
+                for (let i = 0; i < 2050; i++) {
+                    await repo.append("sess-2050", {
+                        id: `${TENANT_NS}-g2050-${i}`,
+                        checkpoint_type: i === 2049 ? "error" : "reasoning",
+                        status: i === 2049 ? "failure" : "success",
+                        content: `n${i}`,
+                        created_at: new Date(1700001000000 + i * 1000).toISOString(),
+                    });
+                }
+                const largeRes = (await tools.call("analyze_causality", {
+                    session_id: "sess-2050",
+                    failed_checkpoint_ids: [`${TENANT_NS}-g2050-2049`],
+                    include_graph: true,
+                    include_downstream: true,
+                })).data;
+                assert.equal(largeRes.graph_truncated, true);
+                assert.equal(largeRes.max_graph_nodes, 2000);
+                assert.equal(Object.keys(largeRes.graph).length, 2000);
+            } finally {
+                if (prevSessCap === undefined) delete process.env.MAX_CHECKPOINTS_PER_SESSION;
+                else process.env.MAX_CHECKPOINTS_PER_SESSION = prevSessCap;
             }
-            const largeRes = (await tools.call("analyze_causality", {
-                session_id: "sess-2050",
-                failed_checkpoint_ids: [`${TENANT_NS}-g2050-2049`],
-                include_graph: true,
-                include_downstream: true,
-            })).data;
-            assert.equal(largeRes.graph_truncated, true);
-            assert.equal(largeRes.max_graph_nodes, 2000);
-            assert.equal(Object.keys(largeRes.graph).length, 2000);
         });
+    });
+
+    it("evicts oldest whole sessions first, enforces MAX_CHECKPOINTS_PER_SESSION=500, sets lineage_truncated without error, and preserves loop detection", async () => {
+        const repo = getCausalTraceRepository();
+        const tools = createToolHarness();
+        const tid = `${TENANT_NS}-eviction`;
+        const prevSessCap = process.env.MAX_CHECKPOINTS_PER_SESSION;
+        const prevTenantCap = process.env.MAX_CHECKPOINTS_PER_TENANT;
+
+        try {
+            await withTenant(tid, "p1", async () => {
+                // 1. Default MAX_CHECKPOINTS_PER_SESSION = 500
+                delete process.env.MAX_CHECKPOINTS_PER_SESSION;
+                delete process.env.MAX_CHECKPOINTS_PER_TENANT;
+                for (let i = 0; i < 505; i++) {
+                    await repo.append("sess-default-500", {
+                        id: crypto.randomUUID(),
+                        checkpoint_type: "reasoning",
+                        content: `default step ${i}`,
+                        created_at: new Date(1700100000000 + i * 1000).toISOString(),
+                    });
+                }
+                assert.equal(await repo.countRecords("sess-default-500"), 500);
+
+                // Reset by using a fresh tenant scope for tight deterministic eviction tests
+            });
+
+            const tid2 = `${TENANT_NS}-eviction-tight`;
+            await withTenant(tid2, "p1", async () => {
+                // 2. Per-session cap = 10 -> analyze_causality with evicted root AND evicted failure id sets lineage_truncated and never errors
+                process.env.MAX_CHECKPOINTS_PER_SESSION = "10";
+                process.env.MAX_CHECKPOINTS_PER_TENANT = "100";
+                const chainIds: string[] = [];
+                for (let i = 0; i < 15; i++) {
+                    const id = crypto.randomUUID();
+                    chainIds.push(id);
+                    await repo.append("sess-chain-evict", {
+                        id,
+                        checkpoint_type: i === 14 ? "error" : "reasoning",
+                        status: i === 14 ? "failure" : "success",
+                        content: `chain step ${i}`,
+                        parent_checkpoint_id: i === 0 ? undefined : chainIds[i - 1],
+                        created_at: new Date(1700200000000 + i * 1000).toISOString(),
+                    });
+                }
+                assert.equal(await repo.countRecords("sess-chain-evict"), 10);
+
+                const leafRes = (await tools.call("analyze_causality", {
+                    session_id: "sess-chain-evict",
+                    failed_checkpoint_ids: [chainIds[14]],
+                })).data;
+                assert.equal(leafRes.error, undefined);
+                assert.equal(leafRes.lineage_truncated, true);
+                assert.equal(leafRes.root_cause_candidate.checkpoint_id, chainIds[5]);
+                assert.equal(leafRes.root_cause_candidate.is_root_node, false);
+
+                // Queried failure itself was evicted while newer checkpoints remain in the session
+                const evictedFailRes = (await tools.call("analyze_causality", {
+                    session_id: "sess-chain-evict",
+                    failed_checkpoint_ids: [chainIds[0]],
+                })).data;
+                assert.equal(evictedFailRes.error, undefined);
+                assert.equal(evictedFailRes.lineage_truncated, true);
+                assert.equal(evictedFailRes.failed_checkpoints_found, 0);
+
+                // 3. Whole-session eviction on MAX_CHECKPOINTS_PER_TENANT drops oldest whole sessions first
+                const tid3 = `${TENANT_NS}-whole-sess`;
+                await withTenant(tid3, "p1", async () => {
+                    process.env.MAX_CHECKPOINTS_PER_SESSION = "50";
+                    process.env.MAX_CHECKPOINTS_PER_TENANT = "12";
+                    const oldIds: string[] = [];
+                    for (let i = 0; i < 5; i++) {
+                        const id = crypto.randomUUID();
+                        oldIds.push(id);
+                        await repo.append("sess-oldest", {
+                            id,
+                            checkpoint_type: "reasoning",
+                            content: `old ${i}`,
+                            created_at: new Date(1700300000000 + i * 1000).toISOString(),
+                        });
+                    }
+                    for (let i = 0; i < 5; i++) {
+                        await repo.append("sess-mid", {
+                            id: crypto.randomUUID(),
+                            checkpoint_type: "reasoning",
+                            content: `mid ${i}`,
+                            created_at: new Date(1700300100000 + i * 1000).toISOString(),
+                        });
+                    }
+                    // Adding 5 more pushes tenant total to 15 > 12 -> must drop ALL 5 rows of sess-oldest intact!
+                    for (let i = 0; i < 5; i++) {
+                        await repo.append("sess-newest", {
+                            id: crypto.randomUUID(),
+                            checkpoint_type: "reasoning",
+                            content: `new ${i}`,
+                            created_at: new Date(1700300200000 + i * 1000).toISOString(),
+                        });
+                    }
+                    assert.equal(await repo.countRecords("sess-oldest"), 0, "Oldest whole session must be dropped intact");
+                    assert.equal(await repo.countRecords("sess-mid"), 5, "Newer session sess-mid must stay intact");
+                    assert.equal(await repo.countRecords("sess-newest"), 5, "Active session sess-newest must stay intact");
+
+                    const evictedWholeRes = (await tools.call("analyze_causality", {
+                        session_id: "sess-oldest",
+                        failed_checkpoint_ids: [oldIds[4]],
+                    })).data;
+                    assert.equal(evictedWholeRes.error, undefined);
+                    assert.equal(evictedWholeRes.lineage_truncated, true);
+                });
+
+                // 4. Loop detection after oldest checkpoints are evicted
+                process.env.MAX_CHECKPOINTS_PER_SESSION = "10";
+                process.env.MAX_CHECKPOINTS_PER_TENANT = "100";
+                for (let i = 0; i < 2; i++) {
+                    await tools.call("log_checkpoint", {
+                        session_id: "sess-loop-evict",
+                        checkpoint_type: "tool_call",
+                        content: "early repeated payload",
+                        tool_name: "fetch_user",
+                        tool_input: { id: 1 },
+                    });
+                }
+                // Fill 10 unique entries to evict both early steps
+                for (let i = 0; i < 10; i++) {
+                    await tools.call("log_checkpoint", {
+                        session_id: "sess-loop-evict",
+                        checkpoint_type: "reasoning",
+                        content: `distinct step ${i}`,
+                    });
+                }
+                // 3rd occurrence of "early repeated payload" must NOT false-trigger loop because the first 2 were evicted
+                const afterEvictNonLoop = (await tools.call("log_checkpoint", {
+                    session_id: "sess-loop-evict",
+                    checkpoint_type: "tool_call",
+                    content: "early repeated payload",
+                    tool_name: "fetch_user",
+                    tool_input: { id: 1 },
+                })).data;
+                assert.equal(afterEvictNonLoop.logged, true);
+                assert.equal(afterEvictNonLoop.loop_detected, false);
+
+                // Repeating 2 more times within retained window DOES detect loop cleanly
+                await tools.call("log_checkpoint", {
+                    session_id: "sess-loop-evict",
+                    checkpoint_type: "tool_call",
+                    content: "early repeated payload",
+                    tool_name: "fetch_user",
+                    tool_input: { id: 1 },
+                });
+                const loopHit = (await tools.call("log_checkpoint", {
+                    session_id: "sess-loop-evict",
+                    checkpoint_type: "tool_call",
+                    content: "early repeated payload",
+                    tool_name: "fetch_user",
+                    tool_input: { id: 1 },
+                })).data;
+                assert.equal(loopHit.logged, true);
+                assert.equal(loopHit.loop_detected, true);
+                assert.equal(loopHit.loop_type, "exact_repeat");
+            });
+        } finally {
+            if (prevSessCap === undefined) delete process.env.MAX_CHECKPOINTS_PER_SESSION;
+            else process.env.MAX_CHECKPOINTS_PER_SESSION = prevSessCap;
+            if (prevTenantCap === undefined) delete process.env.MAX_CHECKPOINTS_PER_TENANT;
+            else process.env.MAX_CHECKPOINTS_PER_TENANT = prevTenantCap;
+        }
     });
 });

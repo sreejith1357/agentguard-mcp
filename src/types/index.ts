@@ -89,6 +89,8 @@ export interface CheckpointEntry {
     tags?: string[];
     /** UUID of the parent checkpoint this one causally depends on. null = root node. */
     parent_checkpoint_id: string | null;
+    /** True when the original parent checkpoint was evicted (FK ON DELETE SET NULL). */
+    parent_evicted?: boolean;
     created_at: string;
 }
 

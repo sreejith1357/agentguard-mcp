@@ -10,7 +10,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import { readAll, countRecords, getLineageForFailuresAsync } from "../utils/storage.js";
+import { readAll, countRecords, getLineageForFailuresAsync, wasSessionEvicted, getMaxCheckpointsPerSession } from "../utils/storage.js";
 import type { CheckpointEntry } from "../types/index.js";
 
 interface GraphNode {
@@ -31,7 +31,7 @@ function buildGraph(checkpoints: CheckpointEntry[]): {
 
     for (const cp of checkpoints) {
         graph.set(cp.id, { checkpoint: cp, children: [] });
-        if (!cp.parent_checkpoint_id) {
+        if (!cp.parent_checkpoint_id && !cp.parent_evicted) {
             rootIds.add(cp.id);
         }
     }
@@ -67,6 +67,10 @@ function ancestorChain(
         }
         visited.add(current);
         chain.push(current);
+        if (node.checkpoint.parent_checkpoint_id === null && node.checkpoint.parent_evicted) {
+            truncated = true;
+            break;
+        }
         current = node.checkpoint.parent_checkpoint_id ?? null;
     }
 
@@ -135,8 +139,25 @@ export function causalChainTools(server: McpServer): void {
         async ({ session_id, failed_checkpoint_ids, include_graph, include_downstream }) => {
             try {
                 const totalCheckpointsInSession = await countRecords(session_id);
+                const evicted = wasSessionEvicted(session_id);
 
                 if (totalCheckpointsInSession === 0) {
+                    if (evicted) {
+                        return buildResponse({
+                            session_id,
+                            root_cause_candidate: null,
+                            confidence_score: 0,
+                            failure_chain: [],
+                            total_checkpoints_analyzed: 0,
+                            failed_checkpoints_found: 0,
+                            unknown_checkpoint_ids: failed_checkpoint_ids,
+                            lineage_truncated: true,
+                            analysis_summary: `⚠️ Session "${session_id}" checkpoints were evicted by checkpoint retention caps.`,
+                            dependency_note:
+                                "This analysis traces declared parent_checkpoint_id relationships. Earlier checkpoints were evicted before analysis.",
+                            timestamp: new Date().toISOString(),
+                        });
+                    }
                     return buildResponse({
                         error: "SESSION_NOT_FOUND",
                         session_id,
@@ -220,8 +241,9 @@ export function causalChainTools(server: McpServer): void {
                 let rootCauseDepth = -1;
 
                 for (const [id, freq] of ancestorFrequency) {
+                    const cpNode = graph.get(id)?.checkpoint;
                     const isPreferred =
-                        rootIds.has(id) || graph.get(id)?.checkpoint.parent_checkpoint_id === null;
+                        rootIds.has(id) || (cpNode?.parent_checkpoint_id === null && !cpNode?.parent_evicted);
                     const depth = ancestorMaxDepth.get(id) ?? 0;
 
                     const beatsCurrent =
@@ -240,6 +262,23 @@ export function causalChainTools(server: McpServer): void {
                 }
 
                 if (rootCauseId === null || knownFailIds.length === 0) {
+                    if (evicted || totalCheckpointsInSession >= getMaxCheckpointsPerSession()) {
+                        return buildResponse({
+                            session_id,
+                            root_cause_candidate: null,
+                            confidence_score: 0,
+                            failure_chain: [],
+                            total_checkpoints_analyzed: totalCheckpointsInSession,
+                            failed_checkpoints_found: 0,
+                            unknown_checkpoint_ids: unknownIds,
+                            lineage_truncated: true,
+                            analysis_summary:
+                                "⚠️ Queried failed_checkpoint_ids were evicted by checkpoint retention caps; no matching failure checkpoints remain in this session.",
+                            dependency_note:
+                                "This analysis traces declared parent_checkpoint_id relationships. Earlier checkpoints were evicted before analysis.",
+                            timestamp: new Date().toISOString(),
+                        });
+                    }
                     return buildResponse({
                         error: "NO_KNOWN_FAILURES",
                         session_id,
@@ -248,6 +287,9 @@ export function causalChainTools(server: McpServer): void {
                         total_checkpoints_analyzed: totalCheckpointsInSession,
                         timestamp: new Date().toISOString(),
                     });
+                }
+                if (unknownIds.length > 0 && (evicted || totalCheckpointsInSession >= getMaxCheckpointsPerSession())) {
+                    lineageTruncated = true;
                 }
 
                 const rootCauseCheckpoint = checkpointById.get(rootCauseId)!;
@@ -275,7 +317,7 @@ export function causalChainTools(server: McpServer): void {
 
                 const isRootNode =
                     rootIds.has(rootCauseId) ||
-                    !rootCauseCheckpoint.parent_checkpoint_id;
+                    (!rootCauseCheckpoint.parent_checkpoint_id && !rootCauseCheckpoint.parent_evicted);
 
                 const summaryParts: string[] = [
                     `Root-cause candidate identified: checkpoint "${rootCauseId.slice(0, 8)}…" ` +

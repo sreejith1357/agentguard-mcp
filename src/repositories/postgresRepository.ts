@@ -46,7 +46,7 @@ import { parseEnvInt } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
-import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { CheckpointLimitError, MAX_CHECKPOINTS, getMaxCheckpointsPerSession, recordSessionEviction } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { runPostgresMigrations, type PostgresMigration } from "../db/migrations.js";
@@ -1518,6 +1518,16 @@ interface PgCheckpointRow {
     created_at: string;
 }
 
+function parsePgParentEvicted(payloadJson: string | null | undefined): boolean {
+    if (!payloadJson) return false;
+    try {
+        const parsed = JSON.parse(payloadJson);
+        return Boolean(parsed && typeof parsed === "object" && parsed.parent_evicted === true);
+    } catch {
+        return false;
+    }
+}
+
 function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
     let metadata: Record<string, unknown> | undefined;
     let tags: string[] | undefined;
@@ -1528,6 +1538,7 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
     if (row.tags_json) {
         try { tags = JSON.parse(row.tags_json); } catch { /* ignore */ }
     }
+    const parentEvicted = parsePgParentEvicted(row.payload_json);
 
     return {
         id: row.checkpoint_id,
@@ -1539,6 +1550,7 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
         metadata,
         tags,
         parent_checkpoint_id: row.parent_checkpoint_id,
+        ...(parentEvicted ? { parent_evicted: true } : {}),
         created_at: row.created_at,
     };
 }
@@ -1556,6 +1568,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             throw new CheckpointLimitError(sessionId, MAX_CHECKPOINTS);
         }
 
+        const sessionCap = getMaxCheckpointsPerSession();
         const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
         await this.pool.runInTransaction(async (exec) => {
             await exec.query(
@@ -1580,15 +1593,76 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
                     entry.created_at ?? new Date().toISOString(),
                 ]
             );
-            await exec.query(
-                `DELETE FROM session_checkpoints
-                 WHERE checkpoint_id IN (
-                    SELECT checkpoint_id FROM session_checkpoints
-                    WHERE tenant_id = $1
-                    ORDER BY created_at DESC OFFSET $2
-                 )`,
-                [tid, tenantCap]
+            const evictOldestFromPgSession = async (keepCount: number): Promise<void> => {
+                const evictRes = await exec.query<{ checkpoint_id: string }>(
+                    `SELECT checkpoint_id FROM session_checkpoints
+                     WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3
+                     ORDER BY created_at DESC, checkpoint_id DESC OFFSET $4`,
+                    [tid, pid, sessionId, keepCount]
+                );
+                const evictedIds = evictRes.rows.map((r) => r.checkpoint_id);
+                if (evictedIds.length === 0) return;
+
+                const childrenRes = await exec.query<{ checkpoint_id: string; payload_json: string | null }>(
+                    `SELECT checkpoint_id, payload_json FROM session_checkpoints
+                     WHERE tenant_id = $1 AND project_id = $2 AND parent_checkpoint_id = ANY($3::text[])`,
+                    [tid, pid, evictedIds]
+                );
+                for (const child of childrenRes.rows) {
+                    let payloadObj: Record<string, unknown> = {};
+                    if (child.payload_json) {
+                        try {
+                            const parsed = JSON.parse(child.payload_json);
+                            if (parsed && typeof parsed === "object") payloadObj = parsed;
+                        } catch { /* ignore */ }
+                    }
+                    payloadObj.parent_evicted = true;
+                    await exec.query(
+                        `UPDATE session_checkpoints SET payload_json = $1 WHERE checkpoint_id = $2`,
+                        [JSON.stringify(payloadObj), child.checkpoint_id]
+                    );
+                }
+
+                await exec.query(
+                    `DELETE FROM session_checkpoints WHERE checkpoint_id = ANY($1::text[])`,
+                    [evictedIds]
+                );
+                recordSessionEviction(tid, pid, sessionId);
+            };
+
+            if (count + 1 > sessionCap) {
+                await evictOldestFromPgSession(sessionCap);
+            }
+            const tenantCountRes = await exec.query<{ count: string | number }>(
+                `SELECT COUNT(*)::int AS count FROM session_checkpoints WHERE tenant_id = $1`,
+                [tid]
             );
+            let remaining = Number(tenantCountRes.rows[0]?.count ?? 0);
+            if (remaining > tenantCap) {
+                const sessRes = await exec.query<{ project_id: string; session_id: string; cnt: string | number }>(
+                    `SELECT project_id, session_id, COUNT(*)::int AS cnt
+                     FROM session_checkpoints
+                     WHERE tenant_id = $1
+                     GROUP BY project_id, session_id
+                     ORDER BY (CASE WHEN project_id = $2 AND session_id = $3 THEN 1 ELSE 0 END) ASC, MAX(created_at) ASC`,
+                    [tid, pid, sessionId]
+                );
+                for (const sess of sessRes.rows) {
+                    if (remaining <= tenantCap) break;
+                    if (sess.project_id === pid && sess.session_id === sessionId) {
+                        await evictOldestFromPgSession(tenantCap);
+                        break;
+                    }
+                    const delRes = await exec.query(
+                        `DELETE FROM session_checkpoints WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3`,
+                        [tid, sess.project_id, sess.session_id]
+                    );
+                    if ((delRes.rowCount ?? 0) > 0) {
+                        recordSessionEviction(tid, sess.project_id, sess.session_id);
+                        remaining -= Number(sess.cnt);
+                    }
+                }
+            }
         });
     }
 
