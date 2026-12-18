@@ -23,6 +23,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import {
     getSSRFBlockCategory,
+    isPrivateOrReservedIP,
     resolveAndValidateTarget,
     executeSSRFRequest,
     SSRFBlockError,
@@ -480,5 +481,35 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         } finally {
             await new Promise<void>((r) => srv.close(() => r()));
         }
+    });
+
+    it("AG-034: canonicalizes integer, octal, hex, and shorthand IPv4 inputs directly inside SSRF helpers", async () => {
+        const directIpBypassInputs: Array<[string, string]> = [
+            ["2130706433", "ipv4_loopback"],       // 127.0.0.1 decimal
+            ["0177.0.0.1", "ipv4_loopback"],       // 127.0.0.1 octal
+            ["0x7f000001", "ipv4_loopback"],       // 127.0.0.1 hex
+            ["0x7f.0.0.1.", "ipv4_loopback"],      // hex + trailing dot
+            ["127.1", "ipv4_loopback"],            // shorthand IPv4
+            ["0", "ipv4_loopback"],                // 0.0.0.0
+            ["2852039166", "ipv4_link_local"],     // 169.254.169.254 decimal
+            ["0251.0376.0251.0376", "ipv4_link_local"], // 169.254.169.254 octal
+            ["0xa9fea9fe", "ipv4_link_local"],     // 169.254.169.254 hex
+            ["167772161", "ipv4_private"],         // 10.0.0.1 decimal
+            ["user:pass@127.0.0.1", "ipv4_loopback"],
+        ];
+
+        for (const [host, category] of directIpBypassInputs) {
+            assert.equal(getSSRFBlockCategory(host), category, `Expected getSSRFBlockCategory("${host}") -> ${category}`);
+            assert.equal(isPrivateOrReservedIP(host), true, `Expected isPrivateOrReservedIP("${host}") -> true`);
+        }
+
+        await assert.rejects(
+            () => resolveAndValidateTarget("2130706433"),
+            (err: any) => err instanceof SSRFBlockError && err.category === "ipv4_loopback"
+        );
+        await assert.rejects(
+            () => resolveAndValidateTarget("0x7f000001"),
+            (err: any) => err instanceof SSRFBlockError && err.category === "ipv4_loopback"
+        );
     });
 });

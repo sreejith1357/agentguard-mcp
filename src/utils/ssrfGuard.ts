@@ -157,15 +157,44 @@ export function extractEmbeddedIPv4(words: number[]): string | null {
 // CIDR Range Validation Engine
 // ---------------------------------------------------------------------------
 
+function stripUserinfoAndTrailingDot(hostname: string): string {
+    let clean = hostname.trim();
+    const atIdx = clean.lastIndexOf("@");
+    if (atIdx !== -1) {
+        clean = clean.slice(atIdx + 1);
+    }
+    clean = clean.replace(/\.+$/, "");
+    if (clean.startsWith("[") && clean.endsWith("]")) {
+        clean = clean.slice(1, -1).replace(/\.+$/, "");
+    }
+    return clean;
+}
+
+/**
+ * Canonicalizes decimal/octal/hex/shorthand IPv4 representations (e.g. `2130706433`,
+ * `0177.0.0.1`, `0x7f000001`, `127.1`) into standard dotted-quad IPv4 strings, or null.
+ */
+export function canonicalizeIPv4Literal(hostname: string): string | null {
+    const clean = stripUserinfoAndTrailingDot(hostname);
+    if (!clean || clean.includes(":")) return null;
+    if (net.isIPv4(clean)) return clean;
+    try {
+        const parsed = new URL(`http://${clean}`);
+        if (net.isIPv4(parsed.hostname)) {
+            return parsed.hostname;
+        }
+    } catch {
+        // Not a valid WHATWG IPv4 literal
+    }
+    return null;
+}
+
 /**
  * Returns the specific BlockedCategory if hostname or IP address is private/reserved,
  * or null if safe.
  */
 export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
-    let cleanHost = hostname.trim().replace(/\.+$/, "");
-    if (cleanHost.startsWith("[") && cleanHost.endsWith("]")) {
-        cleanHost = cleanHost.slice(1, -1).replace(/\.+$/, "");
-    }
+    const cleanHost = stripUserinfoAndTrailingDot(hostname);
     const lowerHost = cleanHost.toLowerCase();
 
     // 1. Reserved hostname check
@@ -179,9 +208,10 @@ export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
         return "hostname_reserved";
     }
 
-    // 2. Direct IPv4 address check
-    if (net.isIPv4(cleanHost)) {
-        return checkIPv4Octets(cleanHost.split(".").map(Number));
+    // 2. Direct & canonicalized IPv4 address check (handles decimal/octal/hex/shorthand literals)
+    const canonicalIpv4 = canonicalizeIPv4Literal(cleanHost);
+    if (canonicalIpv4) {
+        return checkIPv4Octets(canonicalIpv4.split(".").map(Number));
     }
 
     // 3. IPv6 Address check
@@ -289,7 +319,7 @@ export async function resolveAndValidateTarget(
     hostname: string,
     options: { allowLoopback?: boolean } = {}
 ): Promise<string[]> {
-    const normalizedHost = hostname.trim().replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");
+    const normalizedHost = stripUserinfoAndTrailingDot(hostname);
     const staticCategory = getSSRFBlockCategory(normalizedHost);
     if (
         staticCategory &&
@@ -305,7 +335,11 @@ export async function resolveAndValidateTarget(
         );
     }
 
-    // If target is already a valid IP string (IPv4 or IPv6), static check was sufficient
+    // If target is already a valid or canonicalized IP string (IPv4 or IPv6), static check was sufficient
+    const canonicalIpv4 = canonicalizeIPv4Literal(normalizedHost);
+    if (canonicalIpv4) {
+        return [canonicalIpv4];
+    }
     if (net.isIP(normalizedHost)) {
         return [normalizedHost];
     }

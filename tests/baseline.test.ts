@@ -8,7 +8,7 @@
  *  4. Administrative reset_baseline tool (soft reset & hard deletion).
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import {
     recordObservation,
@@ -27,6 +27,12 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
         env: "test",
         rate_limit: 100,
     };
+
+    before(() => {
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+        ).run(mockIdentity.tenant_id, mockIdentity.tenant_id, new Date().toISOString());
+    });
 
     // -----------------------------------------------------------------------
     // 1. Winsorization Outlier Dampening

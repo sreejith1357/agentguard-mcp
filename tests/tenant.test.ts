@@ -9,15 +9,24 @@
  *  5. Multi-tenant Session Checkpoint storage isolation.
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import { authenticateRequest, tenantContextStorage, getTenantContext } from "../src/utils/auth.js";
 import { getCircuit, upsertCircuit, getAllCircuits } from "../src/utils/circuitStore.js";
 import { recordObservation, getBaseline, upsertBaseline, getBaselineStats } from "../src/utils/metricStore.js";
 import { append, readAll, countRecords, getStorageStats } from "../src/utils/storage.js";
+import db from "../src/db/schema.js";
 import type { Request } from "express";
 
 describe("Multi-Tenant Token Scoping & Data Isolation", () => {
+    before(() => {
+        const now = new Date().toISOString();
+        for (const tid of ["tenant-a", "tenant-b", "tenant-alpha", "tenant-beta"]) {
+            db.prepare(
+                "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+            ).run(tid, tid, now);
+        }
+    });
     // -----------------------------------------------------------------------
     // 1. Bearer Token Parsing & Identity Derivation
     // -----------------------------------------------------------------------

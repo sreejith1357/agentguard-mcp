@@ -8,11 +8,12 @@
  *  4. LRU cache eviction and cache clearing utilities.
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import { getCircuit, upsertCircuit, deleteCircuit, clearCircuitCache } from "../src/utils/circuitStore.js";
 import { getBaseline, upsertBaseline, resetBaseline, clearMetricCache } from "../src/utils/metricStore.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
+import db from "../src/db/schema.js";
 
 describe("In-Memory L1 Cache & Hot Path Optimization", () => {
     const mockTenant = {
@@ -21,6 +22,12 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
         env: "prod",
         rate_limit: 100,
     };
+
+    before(() => {
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+        ).run(mockTenant.tenant_id, mockTenant.tenant_id, new Date().toISOString());
+    });
 
     // -----------------------------------------------------------------------
     // 1. Circuit Breaker L1 Cache Tests
