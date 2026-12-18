@@ -8,11 +8,9 @@ import crypto from "node:crypto";
 const ENCRYPTED_PREFIX = "enc:v1:";
 
 /**
- * Resolves the 32-byte encryption key from `AGENTGUARD_WEBHOOK_KEK` or `AGENTGUARD_WEBHOOK_SECRET_KEY`.
+ * Derives a 32-byte AES-256-GCM key from a hex, 32-byte base64, or passphrase string.
  */
-function resolveWebhookKek(): Buffer | null {
-    const raw = process.env.AGENTGUARD_WEBHOOK_KEK || process.env.AGENTGUARD_WEBHOOK_SECRET_KEY;
-    if (!raw || !raw.trim()) return null;
+function deriveWebhookKek(raw: string): Buffer {
     const trimmed = raw.trim();
     if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
         return Buffer.from(trimmed, "hex");
@@ -26,6 +24,44 @@ function resolveWebhookKek(): Buffer | null {
         /* fall through to SHA-256 derivation */
     }
     return crypto.createHash("sha256").update(trimmed, "utf8").digest();
+}
+
+/**
+ * Resolves the 32-byte encryption key from `AGENTGUARD_WEBHOOK_KEK` or `AGENTGUARD_WEBHOOK_SECRET_KEY`.
+ */
+function resolveWebhookKek(): Buffer | null {
+    const raw = process.env.AGENTGUARD_WEBHOOK_KEK || process.env.AGENTGUARD_WEBHOOK_SECRET_KEY;
+    if (!raw || !raw.trim()) return null;
+    return deriveWebhookKek(raw);
+}
+
+function resolvePreviousWebhookKek(): Buffer | null {
+    const raw = process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK;
+    if (!raw || !raw.trim()) return null;
+    return deriveWebhookKek(raw);
+}
+
+function encryptWithKeyBuffer(plaintext: string, key: Buffer): string {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${ENCRYPTED_PREFIX}${iv.toString("base64url")}:${tag.toString("base64url")}:${ciphertext.toString("base64url")}`;
+}
+
+function decryptWithKeyBuffer(stored: string, key: Buffer): string {
+    const rest = stored.slice(ENCRYPTED_PREFIX.length);
+    const parts = rest.split(":");
+    if (parts.length !== 3) {
+        throw new Error("Malformed encrypted webhook secret format");
+    }
+    const [ivB64, tagB64, ctB64] = parts;
+    const iv = Buffer.from(ivB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    const ct = Buffer.from(ctB64, "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
 }
 
 export function hasWebhookEncryptionKey(): boolean {
@@ -53,15 +89,12 @@ export function encryptWebhookSecret(plaintext: string): string {
         }
         return plaintext;
     }
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return `${ENCRYPTED_PREFIX}${iv.toString("base64url")}:${tag.toString("base64url")}:${ciphertext.toString("base64url")}`;
+    return encryptWithKeyBuffer(plaintext, key);
 }
 
 /**
- * Decrypts an `enc:v1:...` webhook secret, or returns legacy plaintext secrets unchanged.
+ * Decrypts an `enc:v1:...` webhook secret (checking `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` during rolling rotation),
+ * or returns legacy plaintext secrets unchanged. Fails closed if no KEK is configured or decryption fails.
  */
 export function decryptWebhookSecret(stored: string): string {
     if (!stored || !isEncryptedWebhookSecret(stored)) {
@@ -73,28 +106,53 @@ export function decryptWebhookSecret(stored: string): string {
             "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) is required to decrypt stored webhook secrets"
         );
     }
-    const rest = stored.slice(ENCRYPTED_PREFIX.length);
-    const parts = rest.split(":");
-    if (parts.length !== 3) {
-        throw new Error("Malformed encrypted webhook secret format");
+    try {
+        return decryptWithKeyBuffer(stored, key);
+    } catch (primaryErr) {
+        const prevKey = resolvePreviousWebhookKek();
+        if (prevKey) {
+            return decryptWithKeyBuffer(stored, prevKey);
+        }
+        throw primaryErr;
     }
-    const [ivB64, tagB64, ctB64] = parts;
-    const iv = Buffer.from(ivB64, "base64url");
-    const tag = Buffer.from(tagB64, "base64url");
-    const ct = Buffer.from(ctB64, "base64url");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+}
+
+/**
+ * Re-encrypts a single webhook secret from `oldKekRaw` (if encrypted) to `newKekRaw`.
+ */
+export function rotateWebhookSecret(stored: string, newKekRaw: string, oldKekRaw?: string): string {
+    if (!newKekRaw || !newKekRaw.trim()) {
+        throw new Error("New KEK is required for webhook secret key rotation");
+    }
+    const newKey = deriveWebhookKek(newKekRaw);
+    if (!stored) return stored;
+
+    let plaintext: string;
+    if (isEncryptedWebhookSecret(stored)) {
+        const oldRaw = oldKekRaw?.trim() || process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK?.trim() || process.env.AGENTGUARD_WEBHOOK_KEK?.trim() || process.env.AGENTGUARD_WEBHOOK_SECRET_KEY?.trim();
+        if (!oldRaw) {
+            throw new Error("Previous KEK (oldKekRaw or AGENTGUARD_WEBHOOK_KEK) is required to rotate encrypted webhook secrets");
+        }
+        plaintext = decryptWithKeyBuffer(stored, deriveWebhookKek(oldRaw));
+    } else {
+        plaintext = stored;
+    }
+    return encryptWithKeyBuffer(plaintext, newKey);
 }
 
 /**
  * Encrypts all unencrypted `webhooks.secret` rows in SQLite inside a transaction.
+ * Fails closed if no KEK env var is configured.
  */
 export function migrateWebhookSecretsSqlite(db: {
     prepare: (sql: string) => any;
     transaction?: <T>(fn: () => T) => () => T;
 }): number {
-    if (!hasWebhookEncryptionKey()) return 0;
+    if (!hasWebhookEncryptionKey()) {
+        throw new Error(
+            "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) is required to migrate webhook secrets"
+        );
+    }
     const tableExists = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webhooks'")
         .get() as { name: string } | undefined;
@@ -121,11 +179,16 @@ export function migrateWebhookSecretsSqlite(db: {
 
 /**
  * Encrypts all unencrypted `webhooks.secret` rows in PostgreSQL.
+ * Fails closed if no KEK env var is configured.
  */
 export async function migrateWebhookSecretsPostgres(exec: {
     query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
 }): Promise<number> {
-    if (!hasWebhookEncryptionKey()) return 0;
+    if (!hasWebhookEncryptionKey()) {
+        throw new Error(
+            "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) is required to migrate webhook secrets"
+        );
+    }
     const res = await exec.query(
         "SELECT id, secret FROM webhooks WHERE secret NOT LIKE 'enc:v1:%'"
     );
@@ -140,4 +203,68 @@ export async function migrateWebhookSecretsPostgres(exec: {
         }
     }
     return updated;
+}
+
+/**
+ * Atomically rotates all `webhooks.secret` rows in SQLite from `oldKekRaw` to `newKekRaw`.
+ */
+export function rotateWebhookSecretsSqlite(
+    db: { prepare: (sql: string) => any; transaction?: <T>(fn: () => T) => () => T },
+    newKekRaw: string,
+    oldKekRaw?: string
+): number {
+    if (!newKekRaw || !newKekRaw.trim()) {
+        throw new Error("New KEK is required for webhook secret key rotation");
+    }
+    const tableExists = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webhooks'")
+        .get() as { name: string } | undefined;
+    if (!tableExists) return 0;
+
+    const rows = db.prepare("SELECT id, secret FROM webhooks").all() as Array<{ id: string; secret: string }>;
+    if (rows.length === 0) return 0;
+
+    // Prepare all re-encrypted values before writing any row (fail closed on bad old KEK)
+    const updates = rows.map((r) => ({
+        id: r.id,
+        nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
+    }));
+
+    const updStmt = db.prepare("UPDATE webhooks SET secret = ? WHERE id = ?");
+    const apply = () => {
+        for (const u of updates) {
+            updStmt.run(u.nextSecret, u.id);
+        }
+    };
+    if (typeof db.transaction === "function") {
+        db.transaction(apply)();
+    } else {
+        apply();
+    }
+    return updates.length;
+}
+
+/**
+ * Rotates all `webhooks.secret` rows in PostgreSQL from `oldKekRaw` to `newKekRaw`.
+ */
+export async function rotateWebhookSecretsPostgres(
+    exec: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> },
+    newKekRaw: string,
+    oldKekRaw?: string
+): Promise<number> {
+    if (!newKekRaw || !newKekRaw.trim()) {
+        throw new Error("New KEK is required for webhook secret key rotation");
+    }
+    const res = await exec.query("SELECT id, secret FROM webhooks");
+    const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
+    if (rows.length === 0) return 0;
+
+    const updates = rows.map((r) => ({
+        id: r.id,
+        nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
+    }));
+    for (const u of updates) {
+        await exec.query("UPDATE webhooks SET secret = $1 WHERE id = $2", [u.nextSecret, u.id]);
+    }
+    return updates.length;
 }

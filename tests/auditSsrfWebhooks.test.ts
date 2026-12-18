@@ -654,7 +654,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 true
             );
 
-            // Legacy plaintext row migration (idempotent)
+            // Legacy plaintext row migration (idempotent — no double encryption)
             const legacyId = `wh_legacy_${Date.now()}`;
             const legacySecret = "whsec_legacy_plaintext_secret_987654";
             db.prepare(
@@ -663,33 +663,112 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             const migratedCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
             assert.ok(migratedCount >= 1);
+            const firstCiphertext = (db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string }).secret;
             const secondCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
             assert.equal(secondCount, 0, "Migration must be idempotent");
 
             const migratedRaw = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string };
+            assert.equal(migratedRaw.secret, firstCiphertext, "Second migration must not double-encrypt or rewrite ciphertext");
             assert.ok(migratedRaw.secret.startsWith("enc:v1:"));
             assert.equal(webhookCrypto.decryptWebhookSecret(migratedRaw.secret), legacySecret);
 
-            // Postgres plaintext migration helper check
-            const pgUpdates: Array<[string, string]> = [];
+            // Fail closed on missing KEK for decryptWebhookSecret, migrateWebhookSecrets*, and rotation
+            delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            delete process.env.AGENTGUARD_WEBHOOK_SECRET_KEY;
+            assert.throws(
+                () => webhookCrypto.decryptWebhookSecret(migratedRaw.secret),
+                /AGENTGUARD_WEBHOOK_KEK.*required to decrypt/i
+            );
+            assert.throws(
+                () => webhookCrypto.migrateWebhookSecretsSqlite(db),
+                /AGENTGUARD_WEBHOOK_KEK.*required to migrate/i
+            );
+            await assert.rejects(
+                () => webhookCrypto.migrateWebhookSecretsPostgres({ async query() { return { rows: [], rowCount: 0 }; } }),
+                /AGENTGUARD_WEBHOOK_KEK.*required to migrate/i
+            );
+            assert.throws(
+                () => webhookCrypto.rotateWebhookSecretsSqlite(db, "", testKek),
+                /New KEK is required/i
+            );
+
+            // Key rotation in isolated SQLite DB (clean single-KEK domain):
+            const DatabaseMod = (await import("better-sqlite3")).default;
+            const rotDb = new DatabaseMod(":memory:");
+            rotDb.exec("CREATE TABLE webhooks (id TEXT PRIMARY KEY, secret TEXT NOT NULL)");
+            const plainA = "whsec_rotate_a_123456";
+            const plainB = "whsec_rotate_b_legacy_plain";
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+            const encA = webhookCrypto.encryptWebhookSecret(plainA);
+            rotDb.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_rot_1", encA);
+            rotDb.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_rot_2", plainB);
+
+            const testKek2 = crypto.randomBytes(32).toString("hex");
+            // Wrong old KEK fails atomically without altering rows
+            assert.throws(
+                () => webhookCrypto.rotateWebhookSecretsSqlite(rotDb, testKek2, crypto.randomBytes(32).toString("hex"))
+            );
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+            assert.equal(
+                webhookCrypto.decryptWebhookSecret((rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret),
+                plainA
+            );
+
+            // Key rotation: valid KEK_1 -> KEK_2 + zero-downtime AGENTGUARD_WEBHOOK_PREVIOUS_KEK fallback
+            const rotatedCount = webhookCrypto.rotateWebhookSecretsSqlite(rotDb, testKek2, testKek);
+            assert.equal(rotatedCount, 2);
+            const rotatedRaw = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret;
+            const rotatedPlainB = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_2'").get() as { secret: string }).secret;
+            assert.notEqual(rotatedRaw, encA);
+            assert.ok(rotatedPlainB.startsWith("enc:v1:"));
+
+            // Old KEK alone cannot decrypt rotated secret
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+            assert.throws(() => webhookCrypto.decryptWebhookSecret(rotatedRaw));
+
+            // Primary KEK_2 decrypts both rotated rows directly, and PREVIOUS_KEK fallback decrypts KEK_1 snapshots
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
+            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedRaw), plainA);
+            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedPlainB), plainB);
+            process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK = testKek;
+            assert.equal(webhookCrypto.decryptWebhookSecret(encA), plainA);
+            delete process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK;
+            rotDb.close();
+            db.prepare("DELETE FROM webhooks WHERE id IN (?, ?)").run(created.id, legacyId);
+
+            // Postgres plaintext migration idempotency + key rotation helper checks
+            let pgSecret = "whsec_pg_plain_123";
             const mockPgExec = {
                 async query(text: string, values?: unknown[]) {
+                    if (text.includes("WHERE secret NOT LIKE 'enc:v1:%'")) {
+                        return pgSecret.startsWith("enc:v1:")
+                            ? { rows: [], rowCount: 0 }
+                            : { rows: [{ id: "wh_pg_1", secret: pgSecret }], rowCount: 1 };
+                    }
                     if (text.includes("SELECT id, secret FROM webhooks")) {
-                        return { rows: [{ id: "wh_pg_1", secret: "whsec_pg_plain_123" }], rowCount: 1 };
+                        return { rows: [{ id: "wh_pg_1", secret: pgSecret }], rowCount: 1 };
                     }
                     if (text.includes("UPDATE webhooks SET secret")) {
-                        pgUpdates.push([String(values?.[0]), String(values?.[1])]);
+                        pgSecret = String(values?.[0]);
                         return { rows: [], rowCount: 1 };
                     }
                     return { rows: [], rowCount: 0 };
                 },
             };
-            const pgMigrated = await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec);
-            assert.equal(pgMigrated, 1);
-            assert.equal(pgUpdates.length, 1);
-            assert.ok(pgUpdates[0][0].startsWith("enc:v1:"));
-            assert.equal(webhookCrypto.decryptWebhookSecret(pgUpdates[0][0]), "whsec_pg_plain_123");
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+            assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 1);
+            assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 0, "Postgres migration must be idempotent");
+            assert.ok(pgSecret.startsWith("enc:v1:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret), "whsec_pg_plain_123");
+
+            assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(mockPgExec, testKek2, testKek), 1);
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
+            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret), "whsec_pg_plain_123");
+
+            const runbook = fs.readFileSync("docs/RUNBOOK_BACKUP_RESTORE.md", "utf8");
+            assert.match(runbook, /Backup Before Webhook Secret Encryption/i);
         } finally {
+            delete process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK;
             if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
             else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
             if (prevNodeEnv === undefined) delete process.env.NODE_ENV;

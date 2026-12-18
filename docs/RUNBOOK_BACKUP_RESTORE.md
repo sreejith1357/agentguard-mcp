@@ -80,3 +80,22 @@ pg_restore --list /backups/agentguard-pg-20261218T000000Z.dump > /dev/null
    SELECT COUNT(*) FROM webhooks;
    ```
 5. Point `DATABASE_URL` to the restored database (preserving `AGENTGUARD_WEBHOOK_KEK` if encrypted webhook rows exist), start AgentGuard (`dist/index.js` runs idempotent `runPostgresMigrations` before listening), and verify `GET /readyz` + `GET /admin/health`.
+
+---
+
+## 3. Backup Before Webhook Secret Encryption & Key Rotation
+
+Always create and verify a full database backup **before** enabling `AGENTGUARD_WEBHOOK_KEK` on an existing plaintext installation or rotating to a new Key Encryption Key (`KEK`). If key material is lost or corrupted, existing `enc:v1:` webhook secrets fail closed and cannot be decrypted.
+
+1. **Take & Verify Pre-Migration Backup**:
+   - **SQLite**: `AGENTGUARD_DB_PATH=/app/data/agentguard.db npm run backup -- /backups/pre-kek-$(date -u +%Y%m%dT%H%M%SZ).db` (confirm `"verified": true`).
+   - **PostgreSQL**: Run `pg_dump --format=custom ...` above and confirm `pg_restore --list` succeeds.
+2. **Initial Plaintext Encryption Migration**:
+   - Generate a 256-bit key (`openssl rand -hex 32`) and set `AGENTGUARD_WEBHOOK_KEK=<new_key>`.
+   - On startup (with `AGENTGUARD_WEBHOOK_KEK` set), AgentGuard executes `migrateWebhookSecretsSqlite` / `migrateWebhookSecretsPostgres` once for every non-`enc:v1:` row (idempotent; re-running skips already-encrypted rows without double-encrypting).
+   - If `AGENTGUARD_WEBHOOK_KEK` is missing when encrypted rows exist (or in `NODE_ENV=production` during webhook creation/migration), AgentGuard fails closed with an explicit key error.
+3. **Zero-Downtime Key Rotation (`KEK_1 -> KEK_2`)**:
+   - Backup the database first.
+   - Set `AGENTGUARD_WEBHOOK_KEK=<KEK_2>` and `AGENTGUARD_WEBHOOK_PREVIOUS_KEK=<KEK_1>` during rollout so `decryptWebhookSecret` seamlessly decrypts rows still encrypted under `KEK_1`.
+   - Execute `rotateWebhookSecretsSqlite(db, KEK_2, KEK_1)` or `rotateWebhookSecretsPostgres(pool, KEK_2, KEK_1)` atomically.
+   - Remove `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` once all rows are re-encrypted under `KEK_2` and verified.

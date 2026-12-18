@@ -417,7 +417,9 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         version: "3.2.2_encrypt_webhook_secrets",
         description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         async up(exec) {
-            await migrateWebhookSecretsPostgres(exec);
+            if (hasWebhookEncryptionKey()) {
+                await migrateWebhookSecretsPostgres(exec);
+            }
         },
     },
     {

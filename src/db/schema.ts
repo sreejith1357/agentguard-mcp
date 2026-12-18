@@ -655,8 +655,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                             c === "tenant_id"
                                 ? `COALESCE(NULLIF(tenant_id, ''), 'default-tenant')`
                                 : c === "project_id"
-                                ? `COALESCE(NULLIF(project_id, ''), 'default-project')`
-                                : c
+                                    ? `COALESCE(NULLIF(project_id, ''), 'default-project')`
+                                    : c
                         );
                         database.exec(`INSERT INTO ${spec.name}_v2 (${copyCols.join(", ")}) SELECT ${selectExprs.join(", ")} FROM ${spec.name}`);
                         database.exec(`DROP TABLE ${spec.name}`);
@@ -673,7 +673,9 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         version: "3.2.2_encrypt_webhook_secrets",
         description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         up(database) {
-            migrateWebhookSecretsSqlite(database);
+            if (hasWebhookEncryptionKey()) {
+                migrateWebhookSecretsSqlite(database);
+            }
         },
     },
     {
@@ -704,16 +706,16 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             const unchained = database
                 .prepare("SELECT rowid, id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs ORDER BY rowid ASC")
                 .all() as Array<{
-                rowid: number;
-                id: string;
-                action: string;
-                tenant_id: string | null;
-                details: string | null;
-                ip_address: string | null;
-                created_at: string;
-                prev_hash: string;
-                entry_hash: string;
-            }>;
+                    rowid: number;
+                    id: string;
+                    action: string;
+                    tenant_id: string | null;
+                    details: string | null;
+                    ip_address: string | null;
+                    created_at: string;
+                    prev_hash: string;
+                    entry_hash: string;
+                }>;
             const upd = database.prepare("UPDATE admin_audit_logs SET prev_hash = ?, entry_hash = ? WHERE rowid = ?");
             let prevHash = AUDIT_CHAIN_GENESIS;
             for (const row of unchained) {

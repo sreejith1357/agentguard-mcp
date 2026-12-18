@@ -15,6 +15,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `AGENTGUARD_DEV_MODE` | `"false"` | `"true"` \| `"false"` | Enables unauthenticated local dev access **only** when keys are unset and bound strictly to loopback (`127.0.0.1` / `localhost` / `::1`) with local `Host`/`Origin` validation. |
 | `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` | `"true"` | `"true"` \| `"false"` | Controls whether callers using `AGENTGUARD_API_KEY` may scope requests with `X-Tenant-ID` / `X-Project-ID`. Set `"false"` to pin master key to `default-tenant`. |
 | `AGENTGUARD_WEBHOOK_KEK` | *(unset)* | Non-empty secret string | AES-256-GCM Key Encryption Key for encrypting `webhooks.secret` at rest. |
+| `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` | *(unset)* | Non-empty secret string | Optional previous KEK consulted as read fallback during rolling webhook key rotation (`KEK_1 -> KEK_2`). |
 | `AGENTGUARD_WEBHOOK_SECRET_KEY` | *(unset)* | Non-empty secret string | Legacy fallback alias for `AGENTGUARD_WEBHOOK_KEK` if `AGENTGUARD_WEBHOOK_KEK` is unset. |
 | `CORS_ORIGIN` | `false` *(disabled)* | Comma-separated origins or `"false"` | Configures Express CORS `origin`. Disabled (`false`) by default in all environments, including dev mode. |
 | `TRUST_PROXY` | `false` *(HTTPS/HTTP default)* | `"true"`, `"false"`, or integer `[0, 10]` | Express `trust proxy` hops setting (`parseEnvInt` range `0..10` when numeric; defaults to `false`). |
