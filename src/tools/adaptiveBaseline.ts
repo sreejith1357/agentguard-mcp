@@ -169,6 +169,7 @@ export function adaptiveBaselineTools(server: McpServer): void {
                 const degradation = evaluateBaselineDegradation({
                     observation_count: effectiveCount,
                     winsorized_count: baseline.winsorized_count ?? 0,
+                    outlier_window: baseline.outlier_window,
                     last_observed_at: baseline.last_observed_at,
                     staleDays: STALE_DAYS,
                 });

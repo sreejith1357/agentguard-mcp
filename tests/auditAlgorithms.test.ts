@@ -133,12 +133,12 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
         );
     });
 
-    it("documents regime-shift self-degradation after zero-variance warmup and fractional [0,1] floor masking", async () => {
+    it("AG-040: uses sliding-window outlier ratio so regime shifts recover and late outlier bursts still trigger degraded", async () => {
         const tools = createToolHarness();
         const tid = `${TENANT_NS}-baseline`;
 
         await withTenant(tid, "p1", async () => {
-            // 1. Constant baseline -> step change triggers Winsorization degradation (>30%)
+            // 1. Constant baseline -> transient regime shift temporarily degrades, then recovers once sliding window fills with normal points
             for (let i = 0; i < 5; i++) {
                 await tools.call("record_observation", { metric_name: "flat_shift", value: 100, window_size: 20 });
             }
@@ -149,10 +149,32 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
             assert.equal(base.status, "degraded");
             assert.ok(base.winsorized_count >= 4);
 
-            const detDegraded = (await tools.call("detect_anomaly", { metric_name: "flat_shift", value: 200 })).data;
-            assert.equal(detDegraded.error, "BASELINE_DEGRADED");
+            // Sustained post-shift observations dilute the sliding outlier window below 30%, restoring healthy status
+            for (let i = 0; i < 10; i++) {
+                await tools.call("record_observation", { metric_name: "flat_shift", value: 200, window_size: 20 });
+            }
+            const recovered = (await tools.call("get_learned_baseline", { metric_name: "flat_shift" })).data;
+            assert.equal(recovered.status, "learning", "Baseline should recover from degraded once shifted values fill sliding window");
+            for (let i = 0; i < 35; i++) {
+                await tools.call("record_observation", { metric_name: "flat_shift", value: 200, window_size: 20 });
+            }
+            const detAfter = (await tools.call("detect_anomaly", { metric_name: "flat_shift", value: 200 })).data;
+            assert.equal(detAfter.error, undefined);
+            assert.equal(detAfter.anomaly_detected, false);
 
-            // 2. Fractional [0,1] error rate uses epsilon floor (1e-6) instead of 1.0, detecting spike accurately
+            // 2. Late outlier burst after 50 clean samples must degrade via sliding window even though cumulative ratio is < 30%
+            for (let i = 0; i < 50; i++) {
+                await tools.call("record_observation", { metric_name: "late_poison", value: 100 + (i % 3), window_size: 20 });
+            }
+            for (let i = 0; i < 8; i++) {
+                await tools.call("record_observation", { metric_name: "late_poison", value: 10000, window_size: 20 });
+            }
+            const poisoned = (await tools.call("get_learned_baseline", { metric_name: "late_poison" })).data;
+            assert.equal(poisoned.status, "degraded");
+            const detPoisoned = (await tools.call("detect_anomaly", { metric_name: "late_poison", value: 100 })).data;
+            assert.equal(detPoisoned.error, "BASELINE_DEGRADED");
+
+            // 3. Fractional [0,1] error rate uses epsilon floor (1e-6) instead of 1.0, detecting spike accurately
             for (let i = 0; i < 55; i++) {
                 await tools.call("record_observation", {
                     metric_name: "err_rate_01",
@@ -300,6 +322,7 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                     assert.ok(Number.isFinite(row.ema_mean));
                     assert.ok(row.ema_variance >= 0);
                     assert.equal(row.observation_count, values.length);
+                    assert.ok((row.outlier_window ?? "").length <= Math.min(Math.max(windowSize, 10), 100));
                     if (row.winsorized_count === 0) {
                         assert.ok(Math.abs(row.ema_mean - ref.mean) < 1e-9);
                         assert.ok(Math.abs(row.ema_variance - ref.variance) < 1e-9);
@@ -307,6 +330,59 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                 }
             ),
             { numRuns: 100 }
+        );
+
+        // AG-040 property: sliding outlier window evicts stale outliers after windowSize consecutive steady points
+        fc.assert(
+            fc.property(
+                fc.integer({ min: 10, max: 30 }),
+                fc.double({ min: 10, max: 500, noNaN: true, noDefaultInfinity: true }),
+                (windowSize, steadyVal) => {
+                    let row: any = undefined;
+                    for (let i = 0; i < 5; i++) {
+                        row = computeNextBaselineRow(row, {
+                            tenant_id: "prop",
+                            project_id: "prop",
+                            metricName: "prop_sw",
+                            value: steadyVal,
+                            requestedWindowSize: windowSize,
+                            defaultWindowSize: windowSize,
+                            outlierSigmaFactor: 4.0,
+                            minActiveSamples: 50,
+                            staleDays: 7,
+                        }).row;
+                    }
+                    // Inject shock far larger than 4*0.05*|steadyVal|, then follow with windowSize*2 steady observations
+                    for (let i = 0; i < 6; i++) {
+                        row = computeNextBaselineRow(row, {
+                            tenant_id: "prop",
+                            project_id: "prop",
+                            metricName: "prop_sw",
+                            value: steadyVal * 3 + 100,
+                            requestedWindowSize: windowSize,
+                            defaultWindowSize: windowSize,
+                            outlierSigmaFactor: 4.0,
+                            minActiveSamples: 50,
+                            staleDays: 7,
+                        }).row;
+                    }
+                    for (let i = 0; i < windowSize * 2; i++) {
+                        row = computeNextBaselineRow(row, {
+                            tenant_id: "prop",
+                            project_id: "prop",
+                            metricName: "prop_sw",
+                            value: steadyVal * 3 + 100,
+                            requestedWindowSize: windowSize,
+                            defaultWindowSize: windowSize,
+                            outlierSigmaFactor: 4.0,
+                            minActiveSamples: 50,
+                            staleDays: 7,
+                        }).row;
+                    }
+                    assert.notEqual(row.status, "degraded");
+                }
+            ),
+            { numRuns: 50 }
         );
     });
 });

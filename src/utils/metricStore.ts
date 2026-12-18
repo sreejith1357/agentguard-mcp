@@ -10,16 +10,36 @@ import type { BaselineRow, BaselineStatus, ObservationRow } from "../types/index
 import type { AtomicBaselineUpdateParams, AtomicBaselineUpdateResult } from "../repositories/interfaces.js";
 import { getBaselineRepository } from "../repositories/factory.js";
 
+function countWindowOutliers(windowStr: string): number {
+    let outliers = 0;
+    for (let i = 0; i < windowStr.length; i++) {
+        if (windowStr[i] === "1") outliers++;
+    }
+    return outliers;
+}
+
 /**
- * Check whether an adaptive baseline has become degraded due to outlier poisoning or staleness.
+ * Check whether an adaptive baseline has become degraded due to sliding-window outlier poisoning or staleness.
  */
 export function evaluateBaselineDegradation(params: {
     observation_count: number;
     winsorized_count: number;
+    outlier_window?: string;
     last_observed_at: string;
     staleDays: number;
 }): { degraded: boolean; reason?: string } {
-    if (params.observation_count >= 10) {
+    const win = params.outlier_window;
+    if (win !== undefined && win.length > 0) {
+        if (win.length >= 10) {
+            const poisonRatio = countWindowOutliers(win) / win.length;
+            if (poisonRatio > 0.3) {
+                return {
+                    degraded: true,
+                    reason: `High sliding-window outlier rate (${(poisonRatio * 100).toFixed(1)}% over last ${win.length} observations) — baseline may be drifting or poisoned.`,
+                };
+            }
+        }
+    } else if (params.observation_count >= 10) {
         const poisonRatio = params.winsorized_count / params.observation_count;
         if (poisonRatio > 0.3) {
             return {
@@ -90,9 +110,14 @@ export function computeNextBaselineRow(
         first_observed_at = existing.first_observed_at;
     }
 
+    const windowCap = Math.min(Math.max(window_size, 10), 100);
+    const prevOutlierWindow = existing?.outlier_window ?? "";
+    const outlier_window = (prevOutlierWindow + (is_winsorized ? "1" : "0")).slice(-windowCap);
+
     const degradation = evaluateBaselineDegradation({
         observation_count,
         winsorized_count,
+        outlier_window,
         last_observed_at: now,
         staleDays: params.staleDays,
     });
@@ -112,6 +137,7 @@ export function computeNextBaselineRow(
         observation_count,
         status,
         winsorized_count,
+        outlier_window,
         first_observed_at,
         last_observed_at: now,
         window_size,

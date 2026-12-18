@@ -351,6 +351,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     status            TEXT NOT NULL DEFAULT 'learning'
                                       CHECK (status IN ('learning', 'active', 'degraded')),
                     winsorized_count  INTEGER NOT NULL DEFAULT 0,
+                    outlier_window    TEXT NOT NULL DEFAULT '',
                     first_observed_at TEXT NOT NULL,
                     last_observed_at  TEXT NOT NULL,
                     window_size       INTEGER NOT NULL DEFAULT 20,
@@ -365,6 +366,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 { name: "project_id", type: "TEXT", defaultVal: "default-project", notNull: true },
                 { name: "status", type: "TEXT", defaultVal: "learning", notNull: true },
                 { name: "winsorized_count", type: "INTEGER", defaultVal: "0", notNull: true },
+                { name: "outlier_window", type: "TEXT", defaultVal: "", notNull: true },
             ]);
 
             database.exec(`
@@ -560,6 +562,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                             observation_count INTEGER NOT NULL DEFAULT 0,
                             status            TEXT NOT NULL DEFAULT 'learning' CHECK (status IN ('learning', 'active', 'degraded')),
                             winsorized_count  INTEGER NOT NULL DEFAULT 0,
+                            outlier_window    TEXT NOT NULL DEFAULT '',
                             first_observed_at TEXT NOT NULL,
                             last_observed_at  TEXT NOT NULL,
                             window_size       INTEGER NOT NULL DEFAULT 20,
@@ -668,6 +671,18 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         up(database) {
             migrateWebhookSecretsSqlite(database);
+        },
+    },
+    {
+        version: "3.2.3_sliding_outlier_window",
+        description: "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
+        up(database) {
+            const cols = (database.prepare("PRAGMA table_info(metric_baselines)").all() as { name: string }[]).map(
+                (c) => c.name
+            );
+            if (!cols.includes("outlier_window")) {
+                database.exec("ALTER TABLE metric_baselines ADD COLUMN outlier_window TEXT NOT NULL DEFAULT ''");
+            }
         },
     },
 ];

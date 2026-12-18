@@ -397,16 +397,17 @@ export class SqliteBaselineRepository implements IBaselineRepository {
     private stmtUpsertBaseline = db.prepare<BaselineRow>(`
         INSERT INTO metric_baselines
             (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
-             status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
+             status, winsorized_count, outlier_window, first_observed_at, last_observed_at, window_size, updated_at)
         VALUES
             (@tenant_id, @project_id, @metric_name, @ema_mean, @ema_variance, @observation_count,
-             @status, @winsorized_count, @first_observed_at, @last_observed_at, @window_size, @updated_at)
+             @status, @winsorized_count, @outlier_window, @first_observed_at, @last_observed_at, @window_size, @updated_at)
         ON CONFLICT(tenant_id, project_id, metric_name) DO UPDATE SET
             ema_mean          = excluded.ema_mean,
             ema_variance      = excluded.ema_variance,
             observation_count = excluded.observation_count,
             status            = excluded.status,
             winsorized_count  = excluded.winsorized_count,
+            outlier_window    = excluded.outlier_window,
             last_observed_at  = excluded.last_observed_at,
             window_size       = excluded.window_size,
             updated_at        = excluded.updated_at
@@ -438,6 +439,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                     observation_count: 0,
                     status: "learning" as const,
                     winsorized_count: 0,
+                    outlier_window: "",
                     first_observed_at: now,
                     last_observed_at: now,
                     window_size: 20,
@@ -448,7 +450,10 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                 { updated_at: now, tenant_id: tid, project_id: pid }
             );
 
-            this.stmtUpsertBaseline.run(merged);
+            this.stmtUpsertBaseline.run({
+                ...merged,
+                outlier_window: merged.outlier_window ?? "",
+            });
             this.setCachedBaseline(key, merged);
         });
         tx();
@@ -503,6 +508,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                     observation_count: 0,
                     status: "learning",
                     winsorized_count: 0,
+                    outlier_window: "",
                     updated_at: now,
                 };
                 this.cache.set(key, resetRow);
@@ -510,7 +516,7 @@ export class SqliteBaselineRepository implements IBaselineRepository {
             const now = new Date().toISOString();
             db.prepare(`
                 UPDATE metric_baselines
-                SET ema_mean = 0, ema_variance = 0, observation_count = 0, status = 'learning', winsorized_count = 0, updated_at = ?
+                SET ema_mean = 0, ema_variance = 0, observation_count = 0, status = 'learning', winsorized_count = 0, outlier_window = '', updated_at = ?
                 WHERE tenant_id = ? AND project_id = ? AND metric_name = ?
             `).run(now, tid, pid, metricName);
         }

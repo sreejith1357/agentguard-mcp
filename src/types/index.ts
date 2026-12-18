@@ -219,6 +219,7 @@ export interface BaselineRow {
     observation_count: number;
     status: BaselineStatus;
     winsorized_count: number;
+    outlier_window?: string;
     first_observed_at: string;
     last_observed_at: string;
     window_size: number;

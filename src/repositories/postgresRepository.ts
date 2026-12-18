@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS metric_baselines (
     observation_count INTEGER NOT NULL DEFAULT 0,
     status            TEXT NOT NULL DEFAULT 'learning' CHECK (status IN ('learning', 'active', 'degraded')),
     winsorized_count  INTEGER NOT NULL DEFAULT 0,
+    outlier_window    TEXT NOT NULL DEFAULT '',
     first_observed_at TEXT NOT NULL,
     last_observed_at  TEXT NOT NULL,
     window_size       INTEGER NOT NULL DEFAULT 20,
@@ -413,6 +414,13 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         async up(exec) {
             await migrateWebhookSecretsPostgres(exec);
+        },
+    },
+    {
+        version: "3.2.3_sliding_outlier_window",
+        description: "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
+        async up(exec) {
+            await exec.query(`ALTER TABLE metric_baselines ADD COLUMN IF NOT EXISTS outlier_window TEXT NOT NULL DEFAULT ''`);
         },
     },
 ];
@@ -1020,6 +1028,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     observation_count: 0,
                     status: "learning" as const,
                     winsorized_count: 0,
+                    outlier_window: "",
                     first_observed_at: now,
                     last_observed_at: now,
                     window_size: 20,
@@ -1033,14 +1042,15 @@ export class PostgresBaselineRepository implements IBaselineRepository {
             await exec.query(
                 `INSERT INTO metric_baselines
                     (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
-                     status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     status, winsorized_count, outlier_window, first_observed_at, last_observed_at, window_size, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                  ON CONFLICT (tenant_id, project_id, metric_name) DO UPDATE SET
                     ema_mean          = EXCLUDED.ema_mean,
                     ema_variance      = EXCLUDED.ema_variance,
                     observation_count = EXCLUDED.observation_count,
                     status            = EXCLUDED.status,
                     winsorized_count  = EXCLUDED.winsorized_count,
+                    outlier_window    = EXCLUDED.outlier_window,
                     last_observed_at  = EXCLUDED.last_observed_at,
                     window_size       = EXCLUDED.window_size,
                     updated_at        = EXCLUDED.updated_at`,
@@ -1053,6 +1063,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     nextRow.observation_count,
                     nextRow.status,
                     nextRow.winsorized_count,
+                    nextRow.outlier_window ?? "",
                     nextRow.first_observed_at,
                     nextRow.last_observed_at,
                     nextRow.window_size,
@@ -1105,14 +1116,15 @@ export class PostgresBaselineRepository implements IBaselineRepository {
             await exec.query(
                 `INSERT INTO metric_baselines
                     (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
-                     status, winsorized_count, first_observed_at, last_observed_at, window_size, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     status, winsorized_count, outlier_window, first_observed_at, last_observed_at, window_size, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                  ON CONFLICT (tenant_id, project_id, metric_name) DO UPDATE SET
                     ema_mean          = EXCLUDED.ema_mean,
                     ema_variance      = EXCLUDED.ema_variance,
                     observation_count = EXCLUDED.observation_count,
                     status            = EXCLUDED.status,
                     winsorized_count  = EXCLUDED.winsorized_count,
+                    outlier_window    = EXCLUDED.outlier_window,
                     last_observed_at  = EXCLUDED.last_observed_at,
                     window_size       = EXCLUDED.window_size,
                     updated_at        = EXCLUDED.updated_at`,
@@ -1125,6 +1137,7 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     r.observation_count,
                     r.status,
                     r.winsorized_count,
+                    r.outlier_window ?? "",
                     r.first_observed_at,
                     r.last_observed_at,
                     r.window_size,
@@ -1164,12 +1177,13 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                     observation_count: 0,
                     status: "learning",
                     winsorized_count: 0,
+                    outlier_window: "",
                     updated_at: now,
                 });
             }
             await this.pool.query(
                 `UPDATE metric_baselines
-                 SET ema_mean = 0, ema_variance = 0, observation_count = 0, status = 'learning', winsorized_count = 0, updated_at = $1
+                 SET ema_mean = 0, ema_variance = 0, observation_count = 0, status = 'learning', winsorized_count = 0, outlier_window = '', updated_at = $1
                  WHERE tenant_id = $2 AND project_id = $3 AND metric_name = $4`,
                 [now, tid, pid, metricName]
             );
