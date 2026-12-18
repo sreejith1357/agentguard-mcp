@@ -337,6 +337,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             database.exec(`
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_time
                     ON metric_observations (tenant_id, project_id, metric_name, recorded_at);
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_id
+                    ON metric_observations (tenant_id, project_id, metric_name, id);
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_recorded
                     ON metric_observations (recorded_at);
             `);
@@ -798,6 +800,16 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 GROUP BY tenant_id, month_key
                 ON CONFLICT(tenant_id, month_key) DO UPDATE SET
                     count = MAX(tenant_monthly_quotas.count, excluded.count);
+            `);
+        },
+    },
+    {
+        version: "3.2.7_metric_obs_trim_index",
+        description: "Add covering (tenant_id, project_id, metric_name, id) index on metric_observations to eliminate temp B-tree sort during cap trimming",
+        up(database) {
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_id
+                    ON metric_observations (tenant_id, project_id, metric_name, id);
             `);
         },
     },

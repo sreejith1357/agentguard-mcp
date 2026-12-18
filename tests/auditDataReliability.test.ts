@@ -461,6 +461,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.2.4_audit_log_hash_chain",
                 "3.2.5_audit_chain_checkpoints",
                 "3.2.6_tenant_monthly_quotas",
+                "3.2.7_metric_obs_trim_index",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -676,7 +677,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
@@ -1111,6 +1112,44 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             delete env.CALL_LOG_TTL_DAYS;
             const out = execFileSync(process.execPath, ["--import", "tsx", "-e", checkScript], { env, encoding: "utf8" });
             assert.match(out, /"ok":true/);
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
+    it("metric_observations trim uses covering idx_metric_obs_tenant_metric_id without TEMP B-TREE sort", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-trim-eqp-${Date.now()}.db`);
+
+        const checkScript = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            schemaMod.initializeDatabase();
+
+            const eqp = db.prepare(\`
+                EXPLAIN QUERY PLAN
+                DELETE FROM metric_observations
+                WHERE id IN (
+                    SELECT id FROM metric_observations
+                    WHERE tenant_id = ? AND project_id = ? AND metric_name = ?
+                    ORDER BY id DESC LIMIT -1 OFFSET ?
+                )
+            \`).all("default-tenant", "default-project", "m1", 5000).map((r) => String(r.detail || "")).join(" | ");
+
+            assert.match(eqp, /idx_metric_obs_tenant_metric_id/);
+            assert.equal(/TEMP B-TREE/i.test(eqp), false, "Unexpected TEMP B-TREE sort in trim EXPLAIN QUERY PLAN: " + eqp);
+            assert.equal(/\\bSCAN\\b/i.test(eqp), false, "Unexpected SCAN in trim EXPLAIN QUERY PLAN: " + eqp);
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", checkScript], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
         } finally {
             for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
         }
