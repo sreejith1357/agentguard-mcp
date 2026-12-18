@@ -393,6 +393,21 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             `);
 
             database.exec(`
+                CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
+                    tenant_id         TEXT NOT NULL,
+                    tool_name         TEXT NOT NULL,
+                    hour              TEXT NOT NULL,
+                    calls             INTEGER NOT NULL DEFAULT 0,
+                    errors            INTEGER NOT NULL DEFAULT 0,
+                    total_response_ms REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, tool_name, hour),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_hour ON call_log_hourly_rollup(hour);
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour);
+            `);
+
+            database.exec(`
                 CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
                     tenant_id TEXT NOT NULL,
                     month_key TEXT NOT NULL,
@@ -779,6 +794,21 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
         description: "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
         up(database) {
             database.exec(`
+                CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
+                    tenant_id         TEXT NOT NULL,
+                    tool_name         TEXT NOT NULL,
+                    hour              TEXT NOT NULL,
+                    calls             INTEGER NOT NULL DEFAULT 0,
+                    errors            INTEGER NOT NULL DEFAULT 0,
+                    total_response_ms REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, tool_name, hour),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_hour ON call_log_hourly_rollup(hour);
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour);
+            `);
+
+            database.exec(`
                 CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
                     tenant_id TEXT NOT NULL,
                     month_key TEXT NOT NULL,
@@ -810,6 +840,49 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             database.exec(`
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_id
                     ON metric_observations (tenant_id, project_id, metric_name, id);
+            `);
+        },
+    },
+    {
+        version: "3.2.8_call_log_hourly_rollup",
+        description: "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
+        up(database) {
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
+                    tenant_id         TEXT NOT NULL,
+                    tool_name         TEXT NOT NULL,
+                    hour              TEXT NOT NULL,
+                    calls             INTEGER NOT NULL DEFAULT 0,
+                    errors            INTEGER NOT NULL DEFAULT 0,
+                    total_response_ms REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, tool_name, hour),
+                    FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_hour ON call_log_hourly_rollup(hour);
+                CREATE INDEX IF NOT EXISTS idx_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour);
+            `);
+            database.exec(`
+                INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                FROM call_logs
+                WHERE tenant_id IS NOT NULL AND tenant_id != '';
+            `);
+            database.exec(`
+                INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
+                SELECT
+                    tenant_id,
+                    tool_name,
+                    substr(called_at, 1, 13) AS hour,
+                    COUNT(*) AS calls,
+                    SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS errors,
+                    COALESCE(SUM(COALESCE(response_time_ms, 0)), 0) AS total_response_ms
+                FROM call_logs
+                WHERE length(called_at) >= 13
+                GROUP BY tenant_id, tool_name, substr(called_at, 1, 13)
+                ON CONFLICT(tenant_id, tool_name, hour) DO UPDATE SET
+                    calls = MAX(call_log_hourly_rollup.calls, excluded.calls),
+                    errors = MAX(call_log_hourly_rollup.errors, excluded.errors),
+                    total_response_ms = MAX(call_log_hourly_rollup.total_response_ms, excluded.total_response_ms);
             `);
         },
     },

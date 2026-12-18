@@ -87,7 +87,9 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |
 | `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Maximum stored checkpoints per session before older checkpoints prune. |
 | `SESSION_TTL_DAYS` | `30` | Integer `>= 1` | Retention window in days for sessions and legacy file storage cleanup. |
+| `CALL_LOG_MODE` | `"sampled"` | `"full"` \| `"sampled"` \| `"failures"` | Call logging detail policy: `"sampled"` stores all failures and 1% of successes in `call_logs` while incrementing `call_log_hourly_rollup` for every call; `"failures"` stores only failures in `call_logs`; `"full"` stores every call in both. |
 | `CALL_LOG_TTL_DAYS` | `14` | Integer `>= 1` | Retention window in days for `call_logs` batched pruning (`5000` rows/batch; monthly quota counters persist independently in `tenant_monthly_quotas`). |
+| `CALL_LOG_ROLLUP_TTL_DAYS` | `400` | Integer `>= 1` | Retention window in days for hourly analytics summaries in `call_log_hourly_rollup`. |
 | `AUDIT_LOG_TTL_DAYS` | `180` | Integer `>= 1` | Retention window in days for `admin_audit_logs` maintenance pruning. |
 
 ---

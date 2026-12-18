@@ -217,6 +217,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         );
         for (const [table, col] of [
             ["call_logs", "called_at"],
+            ["call_log_hourly_rollup", "hour"],
             ["metric_observations", "recorded_at"],
             ["webhook_deliveries", "delivered_at"],
             ["session_checkpoints", "created_at"],
@@ -462,6 +463,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.2.5_audit_chain_checkpoints",
                 "3.2.6_tenant_monthly_quotas",
                 "3.2.7_metric_obs_trim_index",
+                "3.2.8_call_log_hourly_rollup",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -677,7 +679,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
@@ -1147,6 +1149,119 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", checkScript], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
+    it("enforces CALL_LOG_MODE=sampled|failures|full, serves analytics from call_log_hourly_rollup, and prunes rollups at 400 days", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-call-rollup-${Date.now()}.db`);
+        const monthKey = new Date().toISOString().slice(0, 7);
+        const nowIso = new Date().toISOString();
+        const hourKey = nowIso.slice(0, 13);
+
+        const script = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository } = await import("./src/repositories/factory.js");
+            const { runDatabaseMaintenance } = await import("./src/utils/maintenance.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const repo = getControlPlaneRepository();
+
+            const seedTenant = (tid) => {
+                repo.upsertTenant({
+                    tenant_id: tid, name: tid, plan: "team", monthly_quota: 5000000, created_at: ${JSON.stringify(nowIso)},
+                    email: null, notes: null
+                });
+            };
+            seedTenant("t-sampled");
+            seedTenant("t-fail");
+            seedTenant("t-full");
+
+            // 1. Default mode ("sampled"): stores 100% failures and 1% successes in call_logs; 100% in hourly rollup
+            delete process.env.CALL_LOG_MODE;
+            for (let i = 0; i < 1000; i++) {
+                repo.insertCallLog({
+                    tenant_id: "t-sampled", project_id: "p1", env: "prod", tool_name: "health_check",
+                    success: true, response_time_ms: 10, error_code: null, called_at: ${JSON.stringify(nowIso)}, month_key: ${JSON.stringify(monthKey)}
+                });
+            }
+            for (let i = 0; i < 5; i++) {
+                repo.insertCallLog({
+                    tenant_id: "t-sampled", project_id: "p1", env: "prod", tool_name: "health_check",
+                    success: false, response_time_ms: 50, error_code: "TIMEOUT", called_at: ${JSON.stringify(nowIso)}, month_key: ${JSON.stringify(monthKey)}
+                });
+            }
+
+            const sampledRawOk = db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 't-sampled' AND success = 1").get().cnt;
+            const sampledRawErr = db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 't-sampled' AND success = 0").get().cnt;
+            assert.equal(sampledRawOk, 10, "Default sampled mode must persist 1% of successes (10/1000)");
+            assert.equal(sampledRawErr, 5, "Default sampled mode must persist 100% of failures");
+
+            const rollupRow = db.prepare("SELECT * FROM call_log_hourly_rollup WHERE tenant_id = 't-sampled' AND tool_name = 'health_check' AND hour = ?").get(${JSON.stringify(hourKey)});
+            assert.equal(rollupRow?.calls, 1005);
+            assert.equal(rollupRow?.errors, 5);
+            assert.equal(rollupRow?.total_response_ms, 1000 * 10 + 5 * 50);
+
+            // Analytics queries must use the rollup (exact totals even when raw call_logs are absent/sampled)
+            db.prepare("DELETE FROM call_logs WHERE tenant_id = 't-sampled'").run();
+            const stats = repo.getUsageStats("t-sampled", ${JSON.stringify(monthKey)});
+            assert.equal(stats.total_calls, 1005);
+            assert.equal(stats.successful_calls, 1000);
+            assert.equal(stats.failed_calls, 5);
+            assert.equal(stats.calls_by_tool[0].count, 1005);
+            assert.ok(Math.abs(stats.avg_response_time_ms - (10250 / 1005)) < 0.05);
+
+            // 2. CALL_LOG_MODE=failures: 0 successes in call_logs, 100% failures, 100% rollup
+            process.env.CALL_LOG_MODE = "failures";
+            repo.insertCallLog({
+                tenant_id: "t-fail", project_id: "p1", env: "prod", tool_name: "detect_anomaly",
+                success: true, response_time_ms: 4, error_code: null, called_at: ${JSON.stringify(nowIso)}, month_key: ${JSON.stringify(monthKey)}
+            });
+            repo.insertCallLog({
+                tenant_id: "t-fail", project_id: "p1", env: "prod", tool_name: "detect_anomaly",
+                success: false, response_time_ms: 12, error_code: "ERR", called_at: ${JSON.stringify(nowIso)}, month_key: ${JSON.stringify(monthKey)}
+            });
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 't-fail'").get().cnt, 1);
+            assert.equal(repo.getUsageStats("t-fail", ${JSON.stringify(monthKey)}).total_calls, 2);
+
+            // 3. CALL_LOG_MODE=full: stores 100% in call_logs + rollup
+            process.env.CALL_LOG_MODE = "full";
+            for (let i = 0; i < 4; i++) {
+                repo.insertCallLog({
+                    tenant_id: "t-full", project_id: "p1", env: "prod", tool_name: "log_checkpoint",
+                    success: true, response_time_ms: 3, error_code: null, called_at: ${JSON.stringify(nowIso)}, month_key: ${JSON.stringify(monthKey)}
+                });
+            }
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = 't-full'").get().cnt, 4);
+            assert.equal(repo.getMonthlyUsageSummary(${JSON.stringify(monthKey)}).total_calls_this_month, 1011);
+
+            // 4. Rollup retention defaults to 400 days and uses idx_call_log_rollup_hour
+            const hour399 = new Date(Date.now() - 399 * 86400_000).toISOString().slice(0, 13);
+            const hour401 = new Date(Date.now() - 401 * 86400_000).toISOString().slice(0, 13);
+            db.prepare("INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms) VALUES ('t-full', 't', ?, 7, 0, 14)").run(hour399);
+            db.prepare("INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms) VALUES ('t-full', 't', ?, 9, 1, 18)").run(hour401);
+            delete process.env.CALL_LOG_ROLLUP_TTL_DAYS;
+            await runDatabaseMaintenance();
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_log_hourly_rollup WHERE hour = ?").get(hour401).cnt, 0);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM call_log_hourly_rollup WHERE hour = ?").get(hour399).cnt, 1);
+
+            const eqp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM call_log_hourly_rollup WHERE hour < ?").all(hour399).map((r) => String(r.detail || "")).join(" | ");
+            assert.match(eqp, /idx_call_log_rollup_hour/);
+            assert.equal(/\\bSCAN\\b/i.test(eqp), false, "Unexpected SCAN on rollup retention: " + eqp);
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
                 env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });

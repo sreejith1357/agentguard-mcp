@@ -245,6 +245,7 @@ export interface ControlPlaneMaintenanceResult {
     deleted_checkpoints: number;
     deleted_observations: number;
     deleted_call_logs: number;
+    deleted_call_log_rollups?: number;
     deleted_audit_logs: number;
     deleted_webhook_deliveries: number;
     deleted_rate_buckets: number;
@@ -337,5 +338,6 @@ export interface IControlPlaneRepository {
         callLogCutoff: string;
         auditCutoff: string;
         rateBucketCutoffMs: number;
+        rollupCutoffHour?: string;
     }): Promise<ControlPlaneMaintenanceResult> | ControlPlaneMaintenanceResult;
 }

@@ -42,15 +42,14 @@ if (MOCK_HTTP_PORT > 0) {
 
     const origConnect = net.Socket.prototype.connect;
     net.Socket.prototype.connect = function patchedConnect(...args) {
-        if (args[0] && typeof args[0] === "object") {
-            const opts = args[0];
-            if (
-                (opts.host === MOCK_PUBLIC_IP || String(opts.host || "").toLowerCase() === MOCK_HOST) &&
-                Number(opts.port) === 80
-            ) {
-                const redirected = { ...opts, host: "127.0.0.1", port: MOCK_HTTP_PORT };
-                delete redirected.lookup;
-                args[0] = redirected;
+        const target = Array.isArray(args[0]) ? args[0][0] : args[0];
+        if (target && typeof target === "object") {
+            const h = String(target.host || target.hostname || "").toLowerCase();
+            if ((h === MOCK_PUBLIC_IP || h === MOCK_HOST) && Number(target.port) === 80) {
+                target.host = "127.0.0.1";
+                if ("hostname" in target) target.hostname = "127.0.0.1";
+                target.port = MOCK_HTTP_PORT;
+                delete target.lookup;
             }
         }
         return origConnect.apply(this, args);

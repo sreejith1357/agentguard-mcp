@@ -20,12 +20,14 @@ export type MaintenanceResult = ControlPlaneMaintenanceResult;
 export async function runDatabaseMaintenance(
     retentionDays: number = parseEnvInt("SESSION_TTL_DAYS", 30, 1),
     callLogDays: number = parseEnvInt("CALL_LOG_TTL_DAYS", 14, 1),
-    auditLogDays: number = parseEnvInt("AUDIT_LOG_TTL_DAYS", 180, 1)
+    auditLogDays: number = parseEnvInt("AUDIT_LOG_TTL_DAYS", 180, 1),
+    rollupDays: number = parseEnvInt("CALL_LOG_ROLLUP_TTL_DAYS", 400, 1)
 ): Promise<MaintenanceResult> {
     const nowMs = Date.now();
     const sessionCutoff = new Date(nowMs - retentionDays * 24 * 60 * 60 * 1000).toISOString();
     const callLogCutoff = new Date(nowMs - callLogDays * 24 * 60 * 60 * 1000).toISOString();
     const auditCutoff = new Date(nowMs - auditLogDays * 24 * 60 * 60 * 1000).toISOString();
+    const rollupCutoffHour = new Date(nowMs - rollupDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
     const rateBucketCutoffMs = nowMs - 5 * 60 * 1000;
 
     return await getControlPlaneRepository().runMaintenance({
@@ -33,5 +35,6 @@ export async function runDatabaseMaintenance(
         callLogCutoff,
         auditCutoff,
         rateBucketCutoffMs,
+        rollupCutoffHour,
     });
 }

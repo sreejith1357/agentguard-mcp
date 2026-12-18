@@ -130,26 +130,33 @@ describe("Authentication & API Key Hardening", () => {
     it("cascades tenant deletion across call_logs and session_checkpoints", () => {
         const tid = `cascade-tenant-${Date.now()}`;
         createTenant({ tenant_id: tid, name: "Cascade Corp", plan: "free" });
-        logCall({
-            tenant_id: tid,
-            project_id: "default-project",
-            env: "production",
-            tool_name: "health_check",
-            success: true,
-            response_time_ms: 12,
-        });
+        const prevMode = process.env.CALL_LOG_MODE;
+        process.env.CALL_LOG_MODE = "full";
+        try {
+            logCall({
+                tenant_id: tid,
+                project_id: "default-project",
+                env: "production",
+                tool_name: "health_check",
+                success: true,
+                response_time_ms: 12,
+            });
 
-        const beforeCount = (
-            db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
-        ).cnt;
-        assert.equal(beforeCount, 1);
+            const beforeCount = (
+                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
+            ).cnt;
+            assert.equal(beforeCount, 1);
 
-        assert.equal(deleteTenant(tid), true);
+            assert.equal(deleteTenant(tid), true);
 
-        const afterCount = (
-            db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
-        ).cnt;
-        assert.equal(afterCount, 0);
+            const afterCount = (
+                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
+            ).cnt;
+            assert.equal(afterCount, 0);
+        } finally {
+            if (prevMode === undefined) delete process.env.CALL_LOG_MODE;
+            else process.env.CALL_LOG_MODE = prevMode;
+        }
     });
 
     it("rejects non-local Host and Origin headers in dev mode without keys", () => {

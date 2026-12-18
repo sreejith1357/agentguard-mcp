@@ -61,10 +61,11 @@ function queryRowCounts(dbPath) {
     try {
         roDb = new Database(dbPath, { readonly: true, fileMustExist: true });
         const callLogs = roDb.prepare("SELECT COUNT(*) AS cnt FROM call_logs").get().cnt;
+        const rollupCalls = roDb.prepare("SELECT COALESCE(SUM(calls), 0) AS cnt FROM call_log_hourly_rollup").get().cnt;
         const metricObs = roDb.prepare("SELECT COUNT(*) AS cnt FROM metric_observations").get().cnt;
-        return { call_logs: callLogs, metric_observations: metricObs };
+        return { call_logs: callLogs, rollup_calls: rollupCalls, metric_observations: metricObs };
     } catch {
-        return { call_logs: null, metric_observations: null };
+        return { call_logs: null, rollup_calls: null, metric_observations: null };
     } finally {
         if (roDb) roDb.close();
     }
@@ -191,11 +192,15 @@ async function provisionTenantsAndWarmup(baseUrl, adminKey, count) {
             });
         }
         // Preflight verify every tool in the mixed workload
-        await callMcpTool(baseUrl, api_key, "health_check", {
+        const hcRes = await callMcpTool(baseUrl, api_key, "health_check", {
             url: "http://soak-mock.example.com/health",
             expected_status: 200,
             timeout_ms: 3000,
         });
+        const hcBody = JSON.parse(hcRes.result?.content?.[0]?.text || "{}");
+        if (!hcBody.healthy) {
+            throw new Error(`Preflight health_check was not healthy: ${JSON.stringify(hcBody)}`);
+        }
         await callMcpTool(baseUrl, api_key, "detect_anomaly", {
             metric_name: "soak_latency_ms",
             value: 102,
@@ -418,16 +423,21 @@ async function run() {
                 db_mb: getFileSizeMb(tmpDb),
                 wal_mb: getFileSizeMb(tmpDb + "-wal"),
                 call_logs: rows.call_logs,
+                rollup_calls: rows.rollup_calls,
                 metric_observations: rows.metric_observations,
             };
             windows.push(row);
             console.log(
-                `W${w} (${row.elapsed_s}s): RPS=${row.rps} | p50=${row.p50_ms}ms p97.5=${row.p97_5_ms}ms p99=${row.p99_ms}ms | err=${row.errors} | RSS=${row.rss_mb}MB GC_heap=${row.gc_heap_mb}MB | DB=${row.db_mb}MB WAL=${row.wal_mb}MB | call_logs=${row.call_logs} metric_obs=${row.metric_observations}`
+                `W${w} (${row.elapsed_s}s): RPS=${row.rps} | p50=${row.p50_ms}ms p97.5=${row.p97_5_ms}ms p99=${row.p99_ms}ms | err=${row.errors} | RSS=${row.rss_mb}MB GC_heap=${row.gc_heap_mb}MB | DB=${row.db_mb}MB WAL=${row.wal_mb}MB | call_logs=${row.call_logs} rollup=${row.rollup_calls} metric_obs=${row.metric_observations}`
             );
         }
 
         const firstRps = windows[0]?.rps || 1;
         const maxDropPct = Math.min(...windows.map((w) => +(((w.rps - firstRps) / firstRps) * 100).toFixed(2)));
+        const lastWin = windows[windows.length - 1];
+        const totalHours = (NUM_WINDOWS * windowSec) / 3600;
+        const dbGrowthMbPerHour = lastWin && totalHours > 0 ? +((lastWin.db_mb - t0DbMb) / totalHours).toFixed(2) : null;
+        const dbGrowthMbPerMin = lastWin && windowSec > 0 ? +((lastWin.db_mb - t0DbMb) / ((NUM_WINDOWS * windowSec) / 60)).toFixed(2) : null;
         const summary = {
             workload: WORKLOAD,
             tenant_count: TENANT_COUNT,
@@ -435,6 +445,8 @@ async function run() {
             window_seconds: windowSec,
             total_seconds: NUM_WINDOWS * windowSec,
             max_rps_change_vs_w1_pct: maxDropPct,
+            db_growth_mb_per_min: dbGrowthMbPerMin,
+            db_growth_mb_per_hour: dbGrowthMbPerHour,
             baseline_t0: {
                 rss_mb: t0RssMb,
                 gc_heap_mb: t0Gc.heap_used_mb,
@@ -445,11 +457,11 @@ async function run() {
             windows,
         };
 
-        console.log("\n| Elapsed | RPS | p50 (ms) | p97.5 (ms) | p99 (ms) | Errors | RSS (MB) | GC Heap (MB) | DB (MB) | WAL (MB) | call_logs | metric_observations |");
-        console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        console.log("\n| Elapsed | RPS | p50 (ms) | p97.5 (ms) | p99 (ms) | Errors | RSS (MB) | GC Heap (MB) | DB (MB) | WAL (MB) | call_logs | rollup_calls | metric_observations |");
+        console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         for (const w of windows) {
             console.log(
-                `| ${Math.round(w.elapsed_s / 60 * 10) / 10}m (${w.elapsed_s}s) | ${w.rps} | ${w.p50_ms} | ${w.p97_5_ms} | ${w.p99_ms} | ${w.errors} | ${w.rss_mb} | ${w.gc_heap_mb} | ${w.db_mb} | ${w.wal_mb} | ${w.call_logs} | ${w.metric_observations} |`
+                `| ${Math.round(w.elapsed_s / 60 * 10) / 10}m (${w.elapsed_s}s) | ${w.rps} | ${w.p50_ms} | ${w.p97_5_ms} | ${w.p99_ms} | ${w.errors} | ${w.rss_mb} | ${w.gc_heap_mb} | ${w.db_mb} | ${w.wal_mb} | ${w.call_logs} | ${w.rollup_calls} | ${w.metric_observations} |`
             );
         }
         console.log("\nLOAD_AUDIT_RESULT:", JSON.stringify(summary, null, 2));

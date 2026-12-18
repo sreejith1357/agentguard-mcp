@@ -10,6 +10,33 @@ import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneUsageStats } from "../repositories/interfaces.js";
 import { getCircuitStateCountsAsync } from "./circuitStore.js";
 import { incrementMonthlyCountCache } from "./rateLimiter.js";
+import type { CallLogMode } from "./validation.js";
+
+let sampledSuccessCounter = 0;
+
+/**
+ * Resolves `CALL_LOG_MODE` (`full` | `sampled` | `failures`), defaulting to `"sampled"`.
+ */
+export function getCallLogMode(): CallLogMode {
+    const raw = (process.env.CALL_LOG_MODE || "sampled").trim().toLowerCase();
+    if (raw === "full" || raw === "failures" || raw === "sampled") {
+        return raw;
+    }
+    return "sampled";
+}
+
+/**
+ * Determines whether a call event should also be persisted to detailed `call_logs`.
+ * Failures are always persisted; successes follow `CALL_LOG_MODE` (1% sampling in `"sampled"` mode).
+ */
+export function shouldPersistRawCallLog(success: boolean): boolean {
+    const mode = getCallLogMode();
+    if (mode === "full") return true;
+    if (!success) return true;
+    if (mode === "failures") return false;
+    sampledSuccessCounter = (sampledSuccessCounter + 1) % 100;
+    return sampledSuccessCounter === 0;
+}
 
 export interface LogCallParams {
     tenant_id: string;

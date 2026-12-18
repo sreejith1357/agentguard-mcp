@@ -36,11 +36,14 @@ export function parseEnvInt(
     return parsed;
 }
 
+export type CallLogMode = "full" | "sampled" | "failures";
+
 export interface ValidatedStartupEnv {
     STORAGE_BACKEND: "sqlite" | "postgres";
     PORT: number;
     HOST?: string;
     RATE_LIMIT_FAIL_MODE: "closed" | "fallback";
+    CALL_LOG_MODE: CallLogMode;
     DATABASE_URL?: string;
 }
 
@@ -84,6 +87,12 @@ export const StartupEnvSchema = z
             .optional()
             .transform((v) => (v?.trim() ? v.trim().toLowerCase() : "closed"))
             .pipe(z.enum(["closed", "fallback"])),
+        CALL_LOG_MODE: z
+            .string()
+            .optional()
+            .transform((v) => (v?.trim() ? v.trim().toLowerCase() : "sampled"))
+            .pipe(z.enum(["full", "sampled", "failures"])),
+        CALL_LOG_ROLLUP_TTL_DAYS: optionalBoundedInt(1, 36_500),
         DATABASE_URL: z
             .string()
             .optional()
@@ -127,6 +136,7 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
         PORT: parsed.data.PORT,
         HOST: parsed.data.HOST,
         RATE_LIMIT_FAIL_MODE: parsed.data.RATE_LIMIT_FAIL_MODE,
+        CALL_LOG_MODE: parsed.data.CALL_LOG_MODE,
         DATABASE_URL: parsed.data.DATABASE_URL || parsed.data.POSTGRES_URL,
     };
 }

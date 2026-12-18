@@ -43,6 +43,7 @@ import type {
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { parseEnvInt } from "../utils/validation.js";
+import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
@@ -235,6 +236,19 @@ CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant ON call_logs(tenant_id, month
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_month ON call_logs(month_key);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tool ON call_logs(tenant_id, tool_name);
 CREATE INDEX IF NOT EXISTS idx_pg_call_logs_called ON call_logs(called_at);
+
+CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
+    tenant_id         TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    tool_name         TEXT NOT NULL,
+    hour              TEXT NOT NULL,
+    calls             INTEGER NOT NULL DEFAULT 0,
+    errors            INTEGER NOT NULL DEFAULT 0,
+    total_response_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, tool_name, hour)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_hour ON call_log_hourly_rollup(hour);
+CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour);
 
 CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
     tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
@@ -520,6 +534,49 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             await exec.query(`
                 CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_metric_id
                     ON metric_observations (tenant_id, project_id, metric_name, id)
+            `);
+        },
+    },
+    {
+        version: "3.2.8_call_log_hourly_rollup",
+        description: "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
+        async up(exec) {
+            await exec.query(`
+                CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
+                    tenant_id         TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                    tool_name         TEXT NOT NULL,
+                    hour              TEXT NOT NULL,
+                    calls             INTEGER NOT NULL DEFAULT 0,
+                    errors            INTEGER NOT NULL DEFAULT 0,
+                    total_response_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, tool_name, hour)
+                )
+            `);
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_hour ON call_log_hourly_rollup(hour)`);
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour)`);
+            await exec.query(`
+                INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                FROM call_logs
+                WHERE tenant_id IS NOT NULL AND tenant_id <> ''
+                ON CONFLICT (tenant_id) DO NOTHING
+            `);
+            await exec.query(`
+                INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
+                SELECT
+                    tenant_id,
+                    tool_name,
+                    SUBSTRING(called_at FROM 1 FOR 13) AS hour,
+                    COUNT(*)::int AS calls,
+                    SUM(CASE WHEN NOT success THEN 1 ELSE 0 END)::int AS errors,
+                    COALESCE(SUM(COALESCE(response_time_ms, 0)), 0)::double precision AS total_response_ms
+                FROM call_logs
+                WHERE LENGTH(called_at) >= 13
+                GROUP BY tenant_id, tool_name, SUBSTRING(called_at FROM 1 FOR 13)
+                ON CONFLICT (tenant_id, tool_name, hour) DO UPDATE SET
+                    calls = GREATEST(call_log_hourly_rollup.calls, EXCLUDED.calls),
+                    errors = GREATEST(call_log_hourly_rollup.errors, EXCLUDED.errors),
+                    total_response_ms = GREATEST(call_log_hourly_rollup.total_response_ms, EXCLUDED.total_response_ms)
             `);
         },
     },
@@ -1788,6 +1845,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     async deleteTenantCascade(tenant_id: string): Promise<boolean> {
         return this.pool.runInTransaction(async (exec) => {
             await exec.query(`DELETE FROM call_logs WHERE tenant_id = $1`, [tenant_id]);
+            await exec.query(`DELETE FROM call_log_hourly_rollup WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM session_checkpoints WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM circuit_breakers WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM metric_observations WHERE tenant_id = $1`, [tenant_id]);
@@ -1915,22 +1973,40 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     }
 
     async insertCallLog(entry: ControlPlaneCallLogInput): Promise<void> {
-        await this.pool.query(
-            `INSERT INTO call_logs (
-                tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-            [
-                entry.tenant_id,
-                entry.project_id,
-                entry.env,
-                entry.tool_name,
-                entry.success,
-                entry.response_time_ms,
-                entry.error_code,
-                entry.called_at,
-                entry.month_key,
-            ]
-        );
+        const hour = entry.called_at.slice(0, 13);
+        const errorInc = entry.success ? 0 : 1;
+        const responseMs = entry.response_time_ms ?? 0;
+        const rollupSql = `INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
+             VALUES ($1, $2, $3, 1, $4, $5)
+             ON CONFLICT (tenant_id, tool_name, hour) DO UPDATE SET
+                calls = call_log_hourly_rollup.calls + 1,
+                errors = call_log_hourly_rollup.errors + EXCLUDED.errors,
+                total_response_ms = call_log_hourly_rollup.total_response_ms + EXCLUDED.total_response_ms`;
+
+        if (!shouldPersistRawCallLog(entry.success)) {
+            await this.pool.query(rollupSql, [entry.tenant_id, entry.tool_name, hour, errorInc, responseMs]);
+            return;
+        }
+
+        await this.pool.runInTransaction(async (exec) => {
+            await exec.query(rollupSql, [entry.tenant_id, entry.tool_name, hour, errorInc, responseMs]);
+            await exec.query(
+                `INSERT INTO call_logs (
+                    tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+                [
+                    entry.tenant_id,
+                    entry.project_id,
+                    entry.env,
+                    entry.tool_name,
+                    entry.success,
+                    entry.response_time_ms,
+                    entry.error_code,
+                    entry.called_at,
+                    entry.month_key,
+                ]
+            );
+        });
     }
 
     async getMonthlyCallCount(tenant_id: string, month_key: string): Promise<number> {
@@ -1947,60 +2023,79 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
 
     async getUsageStats(tenant_id: string, month_key: string): Promise<ControlPlaneUsageStats> {
         const isAll = tenant_id === "all";
-        const whereClause = isAll ? "WHERE month_key = $1" : "WHERE tenant_id = $1 AND month_key = $2";
-        const params = isAll ? [month_key] : [tenant_id, month_key];
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
+        const rollupWhere = isAll
+            ? "WHERE hour >= $1 AND hour <= $2"
+            : "WHERE tenant_id = $1 AND hour >= $2 AND hour <= $3";
+        const rollupParams = isAll ? [hourStart, hourEnd] : [tenant_id, hourStart, hourEnd];
+        const rawWhere = isAll ? "WHERE month_key = $1" : "WHERE tenant_id = $1 AND month_key = $2";
+        const rawParams = isAll ? [month_key] : [tenant_id, month_key];
 
         try {
-            const summaryRes = await this.pool.query<any>(
+            const rollupSummaryRes = await this.pool.query<any>(
                 `SELECT
-                    COUNT(*)::int AS total_calls,
-                    SUM(CASE WHEN success THEN 1 ELSE 0 END)::int AS successful_calls,
-                    SUM(CASE WHEN NOT success THEN 1 ELSE 0 END)::int AS failed_calls,
-                    AVG(response_time_ms) AS avg_response_time_ms,
-                    MIN(called_at) AS first_call_at,
-                    MAX(called_at) AS last_call_at
-                 FROM call_logs ${whereClause}`,
-                params
+                    COALESCE(SUM(calls), 0)::int AS total_calls,
+                    COALESCE(SUM(errors), 0)::int AS failed_calls,
+                    COALESCE(SUM(total_response_ms), 0)::double precision AS total_response_ms,
+                    MIN(hour) AS first_hour,
+                    MAX(hour) AS last_hour
+                 FROM call_log_hourly_rollup ${rollupWhere}`,
+                rollupParams
             );
-            const summaryRow = summaryRes.rows[0];
+            const rollupRow = rollupSummaryRes.rows[0];
+            const totalCalls = Number(rollupRow?.total_calls || 0);
+            const failedCalls = Number(rollupRow?.failed_calls || 0);
+            const successfulCalls = Math.max(0, totalCalls - failedCalls);
+            const avgResponseTimeMs =
+                totalCalls > 0
+                    ? Number((Number(rollupRow?.total_response_ms || 0) / totalCalls).toFixed(2))
+                    : 0;
 
             const byToolRes = await this.pool.query<{ tool_name: string; count: string | number }>(
-                `SELECT tool_name, COUNT(*)::int AS count FROM call_logs ${whereClause} GROUP BY tool_name ORDER BY count DESC`,
-                params
+                `SELECT tool_name, SUM(calls)::int AS count FROM call_log_hourly_rollup ${rollupWhere} GROUP BY tool_name ORDER BY count DESC`,
+                rollupParams
             );
             const errorRes = await this.pool.query<{ code: string; count: string | number }>(
-                `SELECT error_code AS code, COUNT(*)::int AS count FROM call_logs ${whereClause} AND error_code IS NOT NULL AND error_code != '' GROUP BY error_code ORDER BY count DESC`,
-                params
+                `SELECT error_code AS code, COUNT(*)::int AS count FROM call_logs ${rawWhere} AND error_code IS NOT NULL AND error_code != '' GROUP BY error_code ORDER BY count DESC`,
+                rawParams
             );
             const dailyRes = await this.pool.query<{ date: string; count: string | number }>(
-                `SELECT SUBSTRING(called_at FROM 1 FOR 10) AS date, COUNT(*)::int AS count FROM call_logs ${whereClause} GROUP BY SUBSTRING(called_at FROM 1 FOR 10) ORDER BY date ASC`,
-                params
+                `SELECT SUBSTRING(hour FROM 1 FOR 10) AS date, SUM(calls)::int AS count FROM call_log_hourly_rollup ${rollupWhere} GROUP BY SUBSTRING(hour FROM 1 FOR 10) ORDER BY date ASC`,
+                rollupParams
             );
+            const rawBoundsRes = await this.pool.query<{ first_call_at: string | null; last_call_at: string | null }>(
+                `SELECT MIN(called_at) AS first_call_at, MAX(called_at) AS last_call_at FROM call_logs ${rawWhere}`,
+                rawParams
+            );
+            const rawBounds = rawBoundsRes.rows[0];
             const latencyRes = await this.pool.query<{ response_time_ms: number }>(
                 `SELECT response_time_ms FROM (
-                    SELECT response_time_ms FROM call_logs ${whereClause} AND response_time_ms IS NOT NULL ORDER BY id DESC LIMIT 50000
+                    SELECT response_time_ms FROM call_logs ${rawWhere} AND response_time_ms IS NOT NULL ORDER BY id DESC LIMIT 50000
                  ) sub ORDER BY response_time_ms ASC`,
-                params
+                rawParams
             );
             const latencies = latencyRes.rows.map((r) => Number(r.response_time_ms));
 
             return {
                 tenant_id,
                 month: month_key,
-                total_calls: Number(summaryRow?.total_calls || 0),
-                successful_calls: Number(summaryRow?.successful_calls || 0),
-                failed_calls: Number(summaryRow?.failed_calls || 0),
+                total_calls: totalCalls,
+                successful_calls: successfulCalls,
+                failed_calls: failedCalls,
                 calls_by_tool: byToolRes.rows.map((r) => ({ tool_name: r.tool_name, count: Number(r.count) })),
-                avg_response_time_ms: summaryRow?.avg_response_time_ms
-                    ? Number(Number(summaryRow.avg_response_time_ms).toFixed(2))
-                    : 0,
+                avg_response_time_ms: avgResponseTimeMs,
                 p50_response_time_ms: computePgPercentile(latencies, 50),
                 p95_response_time_ms: computePgPercentile(latencies, 95),
                 p99_response_time_ms: computePgPercentile(latencies, 99),
                 error_codes: errorRes.rows.map((r) => ({ code: r.code, count: Number(r.count) })),
                 daily_breakdown: dailyRes.rows.map((r) => ({ date: r.date, count: Number(r.count) })),
-                first_call_at: summaryRow?.first_call_at || null,
-                last_call_at: summaryRow?.last_call_at || null,
+                first_call_at:
+                    rawBounds?.first_call_at ||
+                    (rollupRow?.first_hour ? `${rollupRow.first_hour}:00:00.000Z` : null),
+                last_call_at:
+                    rawBounds?.last_call_at ||
+                    (rollupRow?.last_hour ? `${rollupRow.last_hour}:59:59.999Z` : null),
             };
         } catch {
             return {
@@ -2023,10 +2118,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     }
 
     async getAllTenantsStats(month_key: string): Promise<{ tenant_id: string; total_calls: number }[]> {
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
         try {
             const res = await this.pool.query<{ tenant_id: string; total_calls: string | number }>(
-                `SELECT tenant_id, COUNT(*)::int AS total_calls FROM call_logs WHERE month_key = $1 GROUP BY tenant_id ORDER BY total_calls DESC`,
-                [month_key]
+                `SELECT tenant_id, SUM(calls)::int AS total_calls FROM call_log_hourly_rollup WHERE hour >= $1 AND hour <= $2 GROUP BY tenant_id ORDER BY total_calls DESC`,
+                [hourStart, hourEnd]
             );
             return res.rows.map((r) => ({ tenant_id: r.tenant_id, total_calls: Number(r.total_calls) }));
         } catch {
@@ -2035,10 +2132,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     }
 
     async getMonthlyUsageSummary(month_key: string): Promise<{ total_calls_this_month: number; active_tenants_this_month: number }> {
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
         try {
             const res = await this.pool.query<{ total_calls_this_month: string | number; active_tenants_this_month: string | number }>(
-                `SELECT COUNT(*)::int AS total_calls_this_month, COUNT(DISTINCT tenant_id)::int AS active_tenants_this_month FROM call_logs WHERE month_key = $1`,
-                [month_key]
+                `SELECT COALESCE(SUM(calls), 0)::int AS total_calls_this_month, COUNT(DISTINCT tenant_id)::int AS active_tenants_this_month FROM call_log_hourly_rollup WHERE hour >= $1 AND hour <= $2`,
+                [hourStart, hourEnd]
             );
             return {
                 total_calls_this_month: Number(res.rows[0]?.total_calls_this_month || 0),
@@ -2203,7 +2302,11 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         callLogCutoff: string;
         auditCutoff: string;
         rateBucketCutoffMs: number;
+        rollupCutoffHour?: string;
     }): Promise<ControlPlaneMaintenanceResult> {
+        const rollupCutoff =
+            cutoffs.rollupCutoffHour ||
+            new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
         const batchSize = 5000;
         const deleteBatched = async (table: string, predicateSql: string, cutoff: string | number): Promise<number> => {
             let total = 0;
@@ -2231,6 +2334,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const deletedCheckpoints = await deleteBatched("session_checkpoints", "created_at < $1", cutoffs.sessionCutoff);
         const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);
         const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
+        const deletedCallLogRollups = await deleteBatched("call_log_hourly_rollup", "hour < $1", rollupCutoff);
         const deletedAuditLogs = await deleteBatched("admin_audit_logs", "created_at < $1", cutoffs.auditCutoff);
         const deletedWebhookDeliveries = await deleteBatched("webhook_deliveries", "delivered_at < $1", cutoffs.sessionCutoff);
         const deletedRateBuckets = await deleteBatched("rate_limit_buckets", "window_start < $1", cutoffs.rateBucketCutoffMs);
@@ -2279,6 +2383,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             deleted_checkpoints: deletedCheckpoints,
             deleted_observations: deletedObservations,
             deleted_call_logs: deletedCallLogs,
+            deleted_call_log_rollups: deletedCallLogRollups,
             deleted_audit_logs: deletedAuditLogs,
             deleted_webhook_deliveries: deletedWebhookDeliveries,
             deleted_rate_buckets: deletedRateBuckets,

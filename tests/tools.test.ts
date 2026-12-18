@@ -479,10 +479,13 @@ describe("MCP Server End-to-End Integration", () => {
         });
         assert.equal(batchForbidden.status, 403);
 
-        // 2. Allowed JSON-RPC batch of 3 tool calls logs 3 separate call_logs rows with real tool names and counts 3 toward RPM
+        // 2. Allowed JSON-RPC batch of 3 tool calls logs 3 separate call_logs rows (under CALL_LOG_MODE=full) with real tool names and counts 3 toward RPM
         const prevRpm = process.env.TENANT_RPM_LIMIT;
-        process.env.TENANT_RPM_LIMIT = "4";
+        const prevLogMode = process.env.CALL_LOG_MODE;
+        process.env.CALL_LOG_MODE = "full";
         try {
+            process.env.TENANT_RPM_LIMIT = "4";
+            try {
             const batchAllowed = await fetch(`${baseUrl}/mcp`, {
                 method: "POST",
                 headers: {
@@ -578,6 +581,10 @@ describe("MCP Server End-to-End Integration", () => {
             .prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?")
             .all(tenantId) as { tool_name: string }[];
         assert.equal(rowsAfterSse.length, 4);
+        } finally {
+            if (prevLogMode === undefined) delete process.env.CALL_LOG_MODE;
+            else process.env.CALL_LOG_MODE = prevLogMode;
+        }
     });
 
     it("refuses /admin and /mcp when keys are unset without explicit localhost dev mode", async () => {

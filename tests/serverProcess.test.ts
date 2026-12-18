@@ -119,6 +119,7 @@ describe("Real Server Process Release Verification", () => {
         cleanEnv.AGENTGUARD_DB_PATH = dbFile;
         cleanEnv.PORT = String(port);
         cleanEnv.HOST = "127.0.0.1";
+        cleanEnv.CALL_LOG_MODE = "full";
 
         const distIndexPath = path.resolve(process.cwd(), "dist", "index.js");
         const proc = spawn("node", [distIndexPath], {

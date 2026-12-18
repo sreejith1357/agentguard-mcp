@@ -282,6 +282,9 @@ describe("PostgreSQL Repository Implementation", () => {
                     const cur = monthlyQuotas.get(qKey);
                     return { rows: cur !== undefined ? [{ count: cur }] : [], rowCount: cur !== undefined ? 1 : 0 };
                 }
+                if (text.includes("INSERT INTO call_log_hourly_rollup")) {
+                    return { rows: [], rowCount: 1 };
+                }
                 if (text.includes("INSERT INTO call_logs")) {
                     callLogs.push({
                         id: callLogs.length + 1,
@@ -374,18 +377,25 @@ describe("PostgreSQL Repository Implementation", () => {
         assert.deepEqual(q1, { allowed: true, countAfter: 2 });
         assert.deepEqual(q2, { allowed: false, countAfter: 2 });
 
-        await cpRepo.insertCallLog({
-            tenant_id: "pg-tenant",
-            project_id: "default-project",
-            env: "production",
-            tool_name: "health_check",
-            success: true,
-            response_time_ms: 15,
-            error_code: null,
-            called_at: now,
-            month_key: now.slice(0, 7),
-        });
-        assert.equal(await cpRepo.getMonthlyCallCount("pg-tenant", now.slice(0, 7)), 1);
+        const prevMode = process.env.CALL_LOG_MODE;
+        process.env.CALL_LOG_MODE = "full";
+        try {
+            await cpRepo.insertCallLog({
+                tenant_id: "pg-tenant",
+                project_id: "default-project",
+                env: "production",
+                tool_name: "health_check",
+                success: true,
+                response_time_ms: 15,
+                error_code: null,
+                called_at: now,
+                month_key: now.slice(0, 7),
+            });
+            assert.equal(await cpRepo.getMonthlyCallCount("pg-tenant", now.slice(0, 7)), 1);
+        } finally {
+            if (prevMode === undefined) delete process.env.CALL_LOG_MODE;
+            else process.env.CALL_LOG_MODE = prevMode;
+        }
 
         await cpRepo.insertWebhook({
             id: "wh-pg-1",

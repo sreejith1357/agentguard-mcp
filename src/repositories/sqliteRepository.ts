@@ -44,6 +44,7 @@ import {
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { parseEnvInt } from "../utils/validation.js";
+import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 
 const MAX_CACHE_SIZE = 10_000;
 const MAINTENANCE_BATCH_SIZE = 5_000;
@@ -823,6 +824,15 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    private stmtUpsertCallRollup = db.prepare<[string, string, string, number, number]>(`
+        INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
+        VALUES (?, ?, ?, 1, ?, ?)
+        ON CONFLICT(tenant_id, tool_name, hour) DO UPDATE SET
+            calls = call_log_hourly_rollup.calls + 1,
+            errors = call_log_hourly_rollup.errors + excluded.errors,
+            total_response_ms = call_log_hourly_rollup.total_response_ms + excluded.total_response_ms
+    `);
+
     private stmtReserveMonthlyQuota = db.prepare<[string, string, number, number], { count: number }>(`
         INSERT INTO tenant_monthly_quotas (tenant_id, month_key, count)
         VALUES (?, ?, ?)
@@ -947,6 +957,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     deleteTenantCascade(tenant_id: string): boolean {
         const deleteTx = db.transaction(() => {
             db.prepare("DELETE FROM call_logs WHERE tenant_id = ?").run(tenant_id);
+            db.prepare("DELETE FROM call_log_hourly_rollup WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM session_checkpoints WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM circuit_breakers WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tenant_id);
@@ -1057,17 +1068,42 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     }
 
     insertCallLog(entry: ControlPlaneCallLogInput): void {
-        this.stmtInsertCall.run(
-            entry.tenant_id,
-            entry.project_id,
-            entry.env,
-            entry.tool_name,
-            entry.success ? 1 : 0,
-            entry.response_time_ms,
-            entry.error_code,
-            entry.called_at,
-            entry.month_key
-        );
+        const hour = entry.called_at.slice(0, 13);
+        const errorIncrement = entry.success ? 0 : 1;
+        const responseMs = entry.response_time_ms ?? 0;
+
+        if (!shouldPersistRawCallLog(entry.success)) {
+            this.stmtUpsertCallRollup.run(
+                entry.tenant_id,
+                entry.tool_name,
+                hour,
+                errorIncrement,
+                responseMs
+            );
+            return;
+        }
+
+        const insertBoth = db.transaction(() => {
+            this.stmtUpsertCallRollup.run(
+                entry.tenant_id,
+                entry.tool_name,
+                hour,
+                errorIncrement,
+                responseMs
+            );
+            this.stmtInsertCall.run(
+                entry.tenant_id,
+                entry.project_id,
+                entry.env,
+                entry.tool_name,
+                entry.success ? 1 : 0,
+                entry.response_time_ms,
+                entry.error_code,
+                entry.called_at,
+                entry.month_key
+            );
+        });
+        insertBoth();
     }
 
     getMonthlyCallCount(tenant_id: string, month_key: string): number {
@@ -1083,83 +1119,103 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     getUsageStats(tenant_id: string, month_key: string): ControlPlaneUsageStats {
         const isAll = tenant_id === "all";
-        const whereClause = isAll ? "WHERE month_key = ?" : "WHERE tenant_id = ? AND month_key = ?";
-        const params = isAll ? [month_key] : [tenant_id, month_key];
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
+        const rollupWhere = isAll
+            ? "WHERE hour >= ? AND hour <= ?"
+            : "WHERE tenant_id = ? AND hour >= ? AND hour <= ?";
+        const rollupParams = isAll ? [hourStart, hourEnd] : [tenant_id, hourStart, hourEnd];
+        const rawWhere = isAll ? "WHERE month_key = ?" : "WHERE tenant_id = ? AND month_key = ?";
+        const rawParams = isAll ? [month_key] : [tenant_id, month_key];
 
         try {
-            const summaryRow = db.prepare(`
+            const rollupSummary = db.prepare(`
                 SELECT
-                    COUNT(*) as total_calls,
-                    SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful_calls,
-                    SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as failed_calls,
-                    AVG(response_time_ms) as avg_response_time_ms,
-                    MIN(called_at) as first_call_at,
-                    MAX(called_at) as last_call_at
-                FROM call_logs
-                ${whereClause}
-            `).get(...params) as {
+                    COALESCE(SUM(calls), 0) as total_calls,
+                    COALESCE(SUM(errors), 0) as failed_calls,
+                    COALESCE(SUM(total_response_ms), 0) as total_response_ms,
+                    MIN(hour) as first_hour,
+                    MAX(hour) as last_hour
+                FROM call_log_hourly_rollup
+                ${rollupWhere}
+            `).get(...rollupParams) as {
                 total_calls: number;
-                successful_calls: number | null;
-                failed_calls: number | null;
-                avg_response_time_ms: number | null;
-                first_call_at: string | null;
-                last_call_at: string | null;
+                failed_calls: number;
+                total_response_ms: number;
+                first_hour: string | null;
+                last_hour: string | null;
             } | undefined;
 
+            const totalCalls = rollupSummary?.total_calls || 0;
+            const failedCalls = rollupSummary?.failed_calls || 0;
+            const successfulCalls = Math.max(0, totalCalls - failedCalls);
+            const avgResponseTimeMs =
+                totalCalls > 0
+                    ? Number(((rollupSummary?.total_response_ms || 0) / totalCalls).toFixed(2))
+                    : 0;
+
             const calls_by_tool = db.prepare(`
-                SELECT tool_name, COUNT(*) as count
-                FROM call_logs
-                ${whereClause}
+                SELECT tool_name, SUM(calls) as count
+                FROM call_log_hourly_rollup
+                ${rollupWhere}
                 GROUP BY tool_name
                 ORDER BY count DESC
-            `).all(...params) as { tool_name: string; count: number }[];
+            `).all(...rollupParams) as { tool_name: string; count: number }[];
 
             const error_codes = db.prepare(`
                 SELECT error_code as code, COUNT(*) as count
                 FROM call_logs
-                ${whereClause} AND error_code IS NOT NULL AND error_code != ''
+                ${rawWhere} AND error_code IS NOT NULL AND error_code != ''
                 GROUP BY error_code
                 ORDER BY count DESC
-            `).all(...params) as { code: string; count: number }[];
+            `).all(...rawParams) as { code: string; count: number }[];
 
             const daily_breakdown = db.prepare(`
-                SELECT substr(called_at, 1, 10) as date, COUNT(*) as count
-                FROM call_logs
-                ${whereClause}
-                GROUP BY substr(called_at, 1, 10)
+                SELECT substr(hour, 1, 10) as date, SUM(calls) as count
+                FROM call_log_hourly_rollup
+                ${rollupWhere}
+                GROUP BY substr(hour, 1, 10)
                 ORDER BY date ASC
-            `).all(...params) as { date: string; count: number }[];
+            `).all(...rollupParams) as { date: string; count: number }[];
+
+            const rawBounds = db.prepare(`
+                SELECT MIN(called_at) as first_call_at, MAX(called_at) as last_call_at
+                FROM call_logs
+                ${rawWhere}
+            `).get(...rawParams) as { first_call_at: string | null; last_call_at: string | null } | undefined;
 
             // Bound latency sample scan to most recent 50,000 samples for memory safety
             const latencyRows = db.prepare(`
                 SELECT response_time_ms FROM (
                     SELECT response_time_ms
                     FROM call_logs
-                    ${whereClause} AND response_time_ms IS NOT NULL
+                    ${rawWhere} AND response_time_ms IS NOT NULL
                     ORDER BY id DESC
                     LIMIT 50000
                 )
                 ORDER BY response_time_ms ASC
-            `).all(...params) as { response_time_ms: number }[];
+            `).all(...rawParams) as { response_time_ms: number }[];
             const latencies = latencyRows.map((r) => r.response_time_ms);
 
             return {
                 tenant_id,
                 month: month_key,
-                total_calls: summaryRow?.total_calls || 0,
-                successful_calls: summaryRow?.successful_calls || 0,
-                failed_calls: summaryRow?.failed_calls || 0,
+                total_calls: totalCalls,
+                successful_calls: successfulCalls,
+                failed_calls: failedCalls,
                 calls_by_tool,
-                avg_response_time_ms: summaryRow?.avg_response_time_ms
-                    ? Number(summaryRow.avg_response_time_ms.toFixed(2))
-                    : 0,
+                avg_response_time_ms: avgResponseTimeMs,
                 p50_response_time_ms: computePercentile(latencies, 50),
                 p95_response_time_ms: computePercentile(latencies, 95),
                 p99_response_time_ms: computePercentile(latencies, 99),
                 error_codes,
                 daily_breakdown,
-                first_call_at: summaryRow?.first_call_at || null,
-                last_call_at: summaryRow?.last_call_at || null,
+                first_call_at:
+                    rawBounds?.first_call_at ||
+                    (rollupSummary?.first_hour ? `${rollupSummary.first_hour}:00:00.000Z` : null),
+                last_call_at:
+                    rawBounds?.last_call_at ||
+                    (rollupSummary?.last_hour ? `${rollupSummary.last_hour}:59:59.999Z` : null),
             };
         } catch {
             return {
@@ -1182,28 +1238,32 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     }
 
     getAllTenantsStats(month_key: string): { tenant_id: string; total_calls: number }[] {
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
         try {
             return db.prepare(`
-                SELECT tenant_id, COUNT(*) as total_calls
-                FROM call_logs
-                WHERE month_key = ?
+                SELECT tenant_id, SUM(calls) as total_calls
+                FROM call_log_hourly_rollup
+                WHERE hour >= ? AND hour <= ?
                 GROUP BY tenant_id
                 ORDER BY total_calls DESC
-            `).all(month_key) as { tenant_id: string; total_calls: number }[];
+            `).all(hourStart, hourEnd) as { tenant_id: string; total_calls: number }[];
         } catch {
             return [];
         }
     }
 
     getMonthlyUsageSummary(month_key: string): { total_calls_this_month: number; active_tenants_this_month: number } {
+        const hourStart = `${month_key}-01T00`;
+        const hourEnd = `${month_key}-31T23`;
         try {
             const row = db.prepare(`
                 SELECT
-                    COUNT(*) as total_calls_this_month,
+                    COALESCE(SUM(calls), 0) as total_calls_this_month,
                     COUNT(DISTINCT tenant_id) as active_tenants_this_month
-                FROM call_logs
-                WHERE month_key = ?
-            `).get(month_key) as { total_calls_this_month: number; active_tenants_this_month: number } | undefined;
+                FROM call_log_hourly_rollup
+                WHERE hour >= ? AND hour <= ?
+            `).get(hourStart, hourEnd) as { total_calls_this_month: number; active_tenants_this_month: number } | undefined;
             return {
                 total_calls_this_month: row?.total_calls_this_month || 0,
                 active_tenants_this_month: row?.active_tenants_this_month || 0,
@@ -1365,7 +1425,11 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         callLogCutoff: string;
         auditCutoff: string;
         rateBucketCutoffMs: number;
+        rollupCutoffHour?: string;
     }): ControlPlaneMaintenanceResult {
+        const rollupCutoff =
+            cutoffs.rollupCutoffHour ||
+            new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
         const lastPrunedAudit = db
             .prepare(
                 "SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < ? AND entry_hash != '' ORDER BY rowid DESC LIMIT 1"
@@ -1380,6 +1444,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             checkpoints: deleteInBatches("session_checkpoints", "created_at < ?", cutoffs.sessionCutoff),
             observations: deleteInBatches("metric_observations", "recorded_at < ?", cutoffs.sessionCutoff),
             call_logs: deleteInBatches("call_logs", "called_at < ?", cutoffs.callLogCutoff),
+            call_log_rollups: deleteInBatches("call_log_hourly_rollup", "hour < ?", rollupCutoff),
             audit_logs: deleteInBatches("admin_audit_logs", "created_at < ?", cutoffs.auditCutoff),
             webhook_deliveries: deleteInBatches("webhook_deliveries", "delivered_at < ?", cutoffs.sessionCutoff),
             rate_buckets: deleteInBatches("rate_limit_buckets", "window_start < ?", cutoffs.rateBucketCutoffMs),
@@ -1436,6 +1501,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             deleted_checkpoints: deleted.checkpoints,
             deleted_observations: deleted.observations,
             deleted_call_logs: deleted.call_logs,
+            deleted_call_log_rollups: deleted.call_log_rollups,
             deleted_audit_logs: deleted.audit_logs,
             deleted_webhook_deliveries: deleted.webhook_deliveries,
             deleted_rate_buckets: deleted.rate_buckets,
