@@ -57,7 +57,7 @@ export function setServerListenHost(host: string | null): void {
     serverListenHost = host;
 }
 
-export function isLoopbackAddress(addr?: string | null): boolean {
+function isLoopbackAddress(addr?: string | null): boolean {
     if (!addr) return false;
     const clean = addr.trim().toLowerCase();
     return (

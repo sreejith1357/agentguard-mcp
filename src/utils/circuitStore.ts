@@ -248,10 +248,6 @@ export function deleteCircuit(name: string, tenantId?: string, projectId?: strin
     if (res instanceof Promise) res.catch(() => {});
 }
 
-export async function deleteCircuitAsync(name: string, tenantId?: string, projectId?: string): Promise<void> {
-    await getCircuitBreakerRepository().delete(name, tenantId, projectId);
-}
-
 /**
  * Clear circuit cache on active repository.
  */

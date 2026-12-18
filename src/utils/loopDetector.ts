@@ -62,7 +62,7 @@ export function canonicalJson(value: unknown, depth: number = 0, seen: WeakSet<o
 /**
  * Computes a normalized fingerprint for a checkpoint's content and parameters.
  */
-export function computeCheckpointFingerprint(params: {
+function computeCheckpointFingerprint(params: {
     checkpoint_type: string;
     content: string;
     metadata?: Record<string, unknown>;
@@ -79,7 +79,7 @@ export function computeCheckpointFingerprint(params: {
 /**
  * Computes a parameter-only fingerprint when tool_name + tool_input are present in metadata.
  */
-export function computeToolParamFingerprint(metadata?: Record<string, unknown>): string | null {
+function computeToolParamFingerprint(metadata?: Record<string, unknown>): string | null {
     if (!metadata) return null;
     const toolName = metadata.tool_name;
     const toolInput = metadata.tool_input ?? metadata.input ?? metadata.arguments ?? metadata.params;

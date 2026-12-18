@@ -179,15 +179,6 @@ export function recordObservation(
     if (res instanceof Promise) res.catch(() => {});
 }
 
-export async function recordObservationAsync(
-    metric_name: string,
-    value: number,
-    tenantId?: string,
-    projectId?: string
-): Promise<void> {
-    await getBaselineRepository().recordObservation(metric_name, value, tenantId, projectId);
-}
-
 export function getBaseline(
     metric_name: string,
     tenantId?: string,
@@ -213,15 +204,6 @@ export function upsertBaseline(
 ): void {
     const res = getBaselineRepository().upsert(metric_name, data, tenantId, projectId);
     if (res instanceof Promise) res.catch(() => {});
-}
-
-export async function upsertBaselineAsync(
-    metric_name: string,
-    data: Partial<BaselineRow>,
-    tenantId?: string,
-    projectId?: string
-): Promise<void> {
-    await getBaselineRepository().upsert(metric_name, data, tenantId, projectId);
 }
 
 export function resetBaseline(

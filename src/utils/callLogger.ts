@@ -191,11 +191,6 @@ function formatPrometheusText(
     return lines.join("\n") + "\n";
 }
 
-export function getPrometheusMetrics(uptimeSeconds: number): string {
-    const stats = getUsageStats("all");
-    return formatPrometheusText(uptimeSeconds, stats, []);
-}
-
 export async function getPrometheusMetricsAsync(uptimeSeconds: number): Promise<string> {
     const [stats, circuitCounts] = await Promise.all([
         getUsageStatsAsync("all"),

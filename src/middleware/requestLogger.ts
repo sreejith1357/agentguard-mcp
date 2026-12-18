@@ -19,7 +19,7 @@ export interface ExtractedRpcBatch {
     isBatch: boolean;
 }
 
-export function extractRpcCalls(body: unknown): ExtractedRpcBatch {
+function extractRpcCalls(body: unknown): ExtractedRpcBatch {
     const isBatch = Array.isArray(body);
     const items = isBatch ? body : body && typeof body === "object" ? [body] : [];
     const toolCallNames: string[] = [];
@@ -119,7 +119,7 @@ export async function enforceHttpMcpGovernance(
  * Normal tool calls are logged individually per invocation by `wrapMcpServerGovernance`.
  */
 export function attachMcpCallTelemetry(
-    req: Request,
+    _req: Request,
     res: Response,
     tenantCtx: TenantIdentity,
     toolCallNames: string[]

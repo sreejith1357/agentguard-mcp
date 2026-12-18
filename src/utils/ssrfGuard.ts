@@ -395,10 +395,10 @@ export async function resolveAndValidateTarget(
  * Custom lookup function for http.Agent / https.Agent options.
  * Re-validates target IP at socket connection time.
  */
-export function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
+function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
     return async (
         hostname: string,
-        opts: LookupOptions,
+        _opts: LookupOptions,
         callback: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void
     ) => {
         try {
@@ -421,7 +421,7 @@ export function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
     };
 }
 
-export function createSSRFSafeAgents(options: { allowLoopback?: boolean } = {}): {
+function createSSRFSafeAgents(options: { allowLoopback?: boolean } = {}): {
     httpAgent: http.Agent;
     httpsAgent: https.Agent;
 } {

@@ -28,25 +28,6 @@ function buildAuditRecord(params: {
     };
 }
 
-/**
- * Logs an administrative action to the active backend audit trail.
- */
-export function logAdminAction(params: {
-    action: string;
-    tenant_id?: string | null;
-    details?: string | null;
-    ip_address?: string | null;
-}): AuditLogRecord {
-    const record = buildAuditRecord(params);
-    try {
-        const res = getControlPlaneRepository().insertAdminAuditLog(record);
-        if (res instanceof Promise) res.catch((err) => console.error("[AuditLogger] Failed:", err));
-    } catch (err) {
-        console.error("[AuditLogger] Failed to write audit log:", err);
-    }
-    return record;
-}
-
 export async function logAdminActionAsync(params: {
     action: string;
     tenant_id?: string | null;

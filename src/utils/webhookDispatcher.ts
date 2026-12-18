@@ -92,7 +92,7 @@ export function validateWebhookUrl(urlStr: string, allowedPorts?: number[]): URL
 /**
  * Validates and normalizes subscribed webhook events.
  */
-export function validateWebhookEvents(events?: string[]): WebhookEvent[] {
+function validateWebhookEvents(events?: string[]): WebhookEvent[] {
     if (!events || events.length === 0) {
         return ["circuit.tripped", "anomaly.detected", "quota.warning"];
     }

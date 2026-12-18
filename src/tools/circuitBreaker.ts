@@ -25,7 +25,7 @@ import type { CircuitState } from "../types/index.js";
 import { getTenantContext } from "../utils/auth.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 
-export function getCircuitThresholds() {
+function getCircuitThresholds() {
     return {
         FAILURE_THRESHOLD: parseEnvInt("CIRCUIT_FAILURE_THRESHOLD", 5, 1, 1000),
         COOLDOWN_SECONDS: parseEnvInt("CIRCUIT_COOLDOWN_SECONDS", 60, 1, 86400),

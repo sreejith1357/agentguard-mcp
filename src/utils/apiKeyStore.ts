@@ -414,38 +414,6 @@ export async function createTenantAsync(params: {
     return res;
 }
 
-export function updateTenantStatus(params: {
-    tenant_id: string;
-    status?: "active" | "suspended";
-    plan?: "free" | "starter" | "pro" | "team";
-    notes?: string;
-    email?: string;
-}): TenantRecord | null {
-    const tenant = getTenant(params.tenant_id);
-    if (!tenant) return null;
-
-    const newStatus = params.status || tenant.status;
-    const newPlan = params.plan || tenant.plan;
-    const newQuota = PLAN_QUOTAS[newPlan] || tenant.monthly_quota;
-    const newNotes = params.notes !== undefined ? params.notes : tenant.notes ?? null;
-    const newEmail = params.email !== undefined ? params.email : tenant.email ?? null;
-
-    const res = getControlPlaneRepository().updateTenant(params.tenant_id, {
-        status: newStatus,
-        plan: newPlan,
-        monthly_quota: newQuota,
-        notes: newNotes || null,
-        email: newEmail || null,
-    });
-    invalidateCachedKeysForTenant(params.tenant_id);
-    bumpTenantQuotaCacheEpoch();
-    if (res instanceof Promise) {
-        res.catch(() => {});
-        return null;
-    }
-    return res;
-}
-
 export async function updateTenantStatusAsync(params: {
     tenant_id: string;
     status?: "active" | "suspended";

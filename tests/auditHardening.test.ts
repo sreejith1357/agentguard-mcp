@@ -95,4 +95,29 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(runbook, /pg_restore/i);
         assert.match(runbook, /backup/i);
     });
+
+    it("AG-046: passes tsc --noUnusedLocals --noUnusedParameters and removes unused exports", async () => {
+        const { execFileSync } = await import("node:child_process");
+        const output = execFileSync(
+            process.execPath,
+            ["node_modules/typescript/bin/tsc", "--noEmit", "--noUnusedLocals", "--noUnusedParameters"],
+            { encoding: "utf8" }
+        );
+        assert.equal(output.trim(), "");
+
+        const deadChecks: Array<[string, RegExp]> = [
+            ["src/utils/apiKeyStore.ts", /export function updateTenantStatus\(/],
+            ["src/utils/auditLogger.ts", /export function logAdminAction\(/],
+            ["src/utils/callLogger.ts", /export function getPrometheusMetrics\(/],
+            ["src/utils/circuitStore.ts", /export async function deleteCircuitAsync\(/],
+            ["src/utils/metricStore.ts", /export async function (recordObservationAsync|upsertBaselineAsync)\(/],
+            ["src/utils/rateLimiter.ts", /export (async )?function (clearRateLimitStateAsync|checkTenantRateLimit|getMonthlyCallCountAsync)\(/],
+            ["src/utils/ssrfGuard.ts", /export function createSSRFLookup|export function createSSRFSafeAgents/],
+            ["src/utils/webhookDispatcher.ts", /export function validateWebhookEvents/],
+        ];
+        for (const [file, rx] of deadChecks) {
+            const src = fs.readFileSync(file, "utf8");
+            assert.equal(rx.test(src), false, `Expected dead/internal export ${rx} removed from ${file}`);
+        }
+    });
 });
