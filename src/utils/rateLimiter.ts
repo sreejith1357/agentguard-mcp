@@ -58,27 +58,14 @@ function consumeFallbackLimit(params: {
         });
     }
 
+    const existingRpm = fallbackRpmBuckets.get(params.tenant_id);
+    const baseRpm = existingRpm && existingRpm.windowStart === params.windowStart ? existingRpm.count : 0;
+    const projectedRpm = baseRpm + params.units;
     const mKey = `${params.tenant_id}:${params.monthKey}`;
     const existingM = fallbackMonthlyBuckets.get(mKey);
     const cachedM = monthlyCountCache.get(mKey)?.count ?? 0;
     const baseMonthly = existingM && existingM.monthKey === params.monthKey ? Math.max(existingM.count, cachedM) : cachedM;
-    if (baseMonthly + params.units > params.monthlyQuota) {
-        return formatRateLimitResult({
-            allowed: false,
-            reason: "monthly_quota_exceeded",
-            limit: params.monthlyQuota,
-            remaining: 0,
-            resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
-            monthlyUsed: baseMonthly,
-            monthlyQuota: params.monthlyQuota,
-        });
-    }
-    const nextMonthly = baseMonthly + params.units;
-    setBounded(fallbackMonthlyBuckets, mKey, { monthKey: params.monthKey, count: nextMonthly });
 
-    const existingRpm = fallbackRpmBuckets.get(params.tenant_id);
-    const baseRpm = existingRpm && existingRpm.windowStart === params.windowStart ? existingRpm.count : 0;
-    const projectedRpm = baseRpm + params.units;
     if (projectedRpm > params.perMinuteLimit) {
         return formatRateLimitResult({
             allowed: false,
@@ -86,10 +73,25 @@ function consumeFallbackLimit(params: {
             limit: params.perMinuteLimit,
             remaining: Math.max(0, params.perMinuteLimit - baseRpm),
             resetAt: Math.floor(params.resetAtMs / 1000),
-            monthlyUsed: nextMonthly,
+            monthlyUsed: baseMonthly,
             monthlyQuota: params.monthlyQuota,
         });
     }
+
+    if (baseMonthly + params.units > params.monthlyQuota) {
+        const d = new Date(params.windowStart);
+        return formatRateLimitResult({
+            allowed: false,
+            reason: "monthly_quota_exceeded",
+            limit: params.monthlyQuota,
+            remaining: 0,
+            resetAt: Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000),
+            monthlyUsed: baseMonthly,
+            monthlyQuota: params.monthlyQuota,
+        });
+    }
+    const nextMonthly = baseMonthly + params.units;
+    setBounded(fallbackMonthlyBuckets, mKey, { monthKey: params.monthKey, count: nextMonthly });
     setBounded(fallbackRpmBuckets, params.tenant_id, { windowStart: params.windowStart, count: projectedRpm });
     return formatRateLimitResult({
         allowed: true,
@@ -182,7 +184,9 @@ function formatRateLimitResult(params: {
 export async function checkTenantRateLimitAsync(tenant_id: string, callCount: number = 1): Promise<RateLimitCheckResult> {
     const units = Math.max(1, Math.floor(callCount));
     const now = Date.now();
-    const monthKey = new Date().toISOString().slice(0, 7);
+    const d = new Date(now);
+    const monthKey = d.toISOString().slice(0, 7);
+    const nextMonthResetSec = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000);
     const perMinuteLimit = getPerMinuteLimit();
     const windowStart = Math.floor(now / WINDOW_DURATION_MS) * WINDOW_DURATION_MS;
     const resetAtMs = windowStart + WINDOW_DURATION_MS;
@@ -191,6 +195,28 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
     let monthlyQuota = DEFAULT_UNKNOWN_TENANT_QUOTA;
     try {
         monthlyQuota = await resolveTenantQuotaAsync(tenant_id);
+
+        const { allowed, countAfter } = await repo.consumeRateLimitUnit(
+            tenant_id,
+            windowStart,
+            units,
+            perMinuteLimit
+        );
+        const remaining = Math.max(0, perMinuteLimit - countAfter);
+
+        if (!allowed) {
+            const monthlyUsed = monthlyCountCache.get(`${tenant_id}:${monthKey}`)?.count ?? 0;
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "per_minute_rate_exceeded",
+                limit: perMinuteLimit,
+                remaining,
+                resetAt: Math.floor(resetAtMs / 1000),
+                monthlyUsed,
+                monthlyQuota,
+            });
+        }
+
         let monthlyUsed: number;
         if (repo.consumeMonthlyQuotaUnit) {
             const quotaCheck = await repo.consumeMonthlyQuotaUnit(tenant_id, monthKey, units, monthlyQuota);
@@ -202,7 +228,7 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
                     reason: "monthly_quota_exceeded",
                     limit: monthlyQuota,
                     remaining: 0,
-                    resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                    resetAt: nextMonthResetSec,
                     monthlyUsed,
                     monthlyQuota,
                 });
@@ -215,31 +241,11 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
                     reason: "monthly_quota_exceeded",
                     limit: monthlyQuota,
                     remaining: 0,
-                    resetAt: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 1).getTime() / 1000),
+                    resetAt: nextMonthResetSec,
                     monthlyUsed,
                     monthlyQuota,
                 });
             }
-        }
-
-        const { allowed, countAfter } = await repo.consumeRateLimitUnit(
-            tenant_id,
-            windowStart,
-            units,
-            perMinuteLimit
-        );
-        const remaining = Math.max(0, perMinuteLimit - countAfter);
-
-        if (!allowed) {
-            return formatRateLimitResult({
-                allowed: false,
-                reason: "per_minute_rate_exceeded",
-                limit: perMinuteLimit,
-                remaining,
-                resetAt: Math.floor(resetAtMs / 1000),
-                monthlyUsed,
-                monthlyQuota,
-            });
         }
 
         return formatRateLimitResult({

@@ -426,7 +426,7 @@ export async function updateTenantStatusAsync(params: {
 
     const newStatus = params.status || tenant.status;
     const newPlan = params.plan || tenant.plan;
-    const newQuota = PLAN_QUOTAS[newPlan] || tenant.monthly_quota;
+    const newQuota = params.plan ? (PLAN_QUOTAS[params.plan] || tenant.monthly_quota) : tenant.monthly_quota;
     const newNotes = params.notes !== undefined ? params.notes : tenant.notes ?? null;
     const newEmail = params.email !== undefined ? params.email : tenant.email ?? null;
 

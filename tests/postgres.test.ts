@@ -534,5 +534,130 @@ describe("PostgreSQL Repository Implementation", () => {
         assert.deepEqual(cteQueries[0].values, ["t1", "p1", "s1", "cp-2"]);
         assert.deepEqual(cteQueries[1].values, ["t2", "p1", "s1", "cp-2"]);
     });
+
+    it("enforces Postgres quota rollover, batch weights, RPM before quota, mid-month plan change, and >13mo cleanup", async (t) => {
+        const monthlyQuotas = new Map<string, number>();
+        const rpmBuckets = new Map<string, { window_start: number; count: number }>();
+        const tenants = new Map<string, any>([
+            [
+                "pg-q",
+                {
+                    tenant_id: "pg-q",
+                    name: "PG Quota",
+                    plan: "free",
+                    monthly_quota: 5,
+                    status: "active",
+                    created_at: "2026-12-01T00:00:00Z",
+                    email: null,
+                    notes: null,
+                },
+            ],
+        ]);
+        const maintenanceSql: { text: string; values?: unknown[] }[] = [];
+
+        const exec: PgQueryExecutor = {
+            async query<T extends import("pg").QueryResultRow = any>(text: string, values: unknown[] = []): Promise<import("pg").QueryResult<T>> {
+                if (text.includes("SELECT * FROM tenants WHERE tenant_id = $1")) {
+                    const row = tenants.get(String(values[0]));
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (text.includes("UPDATE tenants")) {
+                    const [status, plan, monthly_quota, notes, email, tid] = values as [string, string, number, string | null, string | null, string];
+                    const row = tenants.get(tid);
+                    if (!row) return { rows: [], rowCount: 0 };
+                    Object.assign(row, { status, plan, monthly_quota, notes, email });
+                    return { rows: [row], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    const [tid, win, units, limit] = values as [string, number, number, number];
+                    const cur = rpmBuckets.get(tid)?.window_start === win ? rpmBuckets.get(tid)!.count : 0;
+                    if (cur + units > limit) return { rows: [], rowCount: 0 };
+                    rpmBuckets.set(tid, { window_start: win, count: cur + units });
+                    return { rows: [{ count: cur + units }], rowCount: 1 };
+                }
+                if (text.includes("SELECT window_start, count FROM rate_limit_buckets")) {
+                    const b = rpmBuckets.get(String(values[0]));
+                    return { rows: b ? [b as any] : [], rowCount: b ? 1 : 0 };
+                }
+                if (text.includes("INSERT INTO tenant_monthly_quotas")) {
+                    const [tid, mKey, units, quota] = values as [string, string, number, number];
+                    const key = `${tid}:${mKey}`;
+                    const cur = monthlyQuotas.get(key) ?? 0;
+                    if (cur + units > quota) return { rows: [], rowCount: 0 };
+                    monthlyQuotas.set(key, cur + units);
+                    return { rows: [{ count: cur + units }], rowCount: 1 };
+                }
+                if (text.includes("SELECT count FROM tenant_monthly_quotas")) {
+                    const cur = monthlyQuotas.get(`${values[0]}:${values[1]}`);
+                    return { rows: cur !== undefined ? [{ count: cur } as any] : [], rowCount: cur !== undefined ? 1 : 0 };
+                }
+                if (text.includes("DELETE FROM tenant_monthly_quotas WHERE ctid IN")) {
+                    maintenanceSql.push({ text, values });
+                    const cutoff = String(values[0]);
+                    let deleted = 0;
+                    for (const k of [...monthlyQuotas.keys()]) {
+                        const mk = k.split(":")[1];
+                        if (mk < cutoff) {
+                            monthlyQuotas.delete(k);
+                            deleted += 1;
+                        }
+                    }
+                    return { rows: [], rowCount: deleted };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+
+        const pool = new PostgresConnectionPool("postgres://mock:5432/db", 5, exec);
+        const factory = RepositoryFactory.getInstance();
+        const { checkTenantRateLimitAsync, clearRateLimitState } = await import("../src/utils/rateLimiter.js");
+        const { updateTenantStatusAsync } = await import("../src/utils/apiKeyStore.js");
+        const { runDatabaseMaintenance } = await import("../src/utils/maintenance.js");
+
+        const prevRpm = process.env.TENANT_RPM_LIMIT;
+        factory.setBackend("postgres", pool);
+        clearRateLimitState();
+        t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59.000Z") });
+        try {
+            process.env.TENANT_RPM_LIMIT = "4";
+
+            // Batch of 3 units allowed
+            assert.equal((await checkTenantRateLimitAsync("pg-q", 3)).allowed, true);
+            assert.equal(monthlyQuotas.get("pg-q:2026-12"), 3);
+
+            // RPM exceeded (3+2 > 4) must NOT burn monthly quota!
+            const rpmHit = await checkTenantRateLimitAsync("pg-q", 2);
+            assert.equal(rpmHit.allowed, false);
+            assert.equal(rpmHit.reason, "per_minute_rate_exceeded");
+            assert.equal(monthlyQuotas.get("pg-q:2026-12"), 3);
+
+            // Plan upgrade mid-month unlocks higher quota immediately
+            process.env.TENANT_RPM_LIMIT = "100";
+            assert.equal((await checkTenantRateLimitAsync("pg-q", 3)).allowed, false); // 3+3 > 5
+            await updateTenantStatusAsync({ tenant_id: "pg-q", plan: "pro" });
+            assert.equal((await checkTenantRateLimitAsync("pg-q", 3)).allowed, true);
+            assert.equal(monthlyQuotas.get("pg-q:2026-12"), 6);
+
+            // Month rollover to 2027-01
+            t.mock.timers.tick(2000);
+            const jan = await checkTenantRateLimitAsync("pg-q", 1);
+            assert.equal(jan.allowed, true);
+            assert.equal(monthlyQuotas.get("pg-q:2027-01"), 1);
+
+            // >13mo cleanup (current 2027-01 -> cutoff 2025-12 -> 2025-11 deleted, 2025-12 retained)
+            monthlyQuotas.set("pg-q:2025-11", 50);
+            monthlyQuotas.set("pg-q:2025-12", 75);
+            const maint = await runDatabaseMaintenance();
+            assert.equal(maint.deleted_quota_months, 1);
+            assert.equal(monthlyQuotas.has("pg-q:2025-11"), false);
+            assert.equal(monthlyQuotas.get("pg-q:2025-12"), 75);
+            assert.ok(maintenanceSql.some((q) => q.text.includes("DELETE FROM tenant_monthly_quotas")));
+        } finally {
+            t.mock.timers.reset();
+            if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevRpm;
+            factory.setBackend("sqlite");
+        }
+    });
 });
 

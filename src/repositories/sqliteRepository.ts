@@ -45,6 +45,7 @@ import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { parseEnvInt } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
+import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 
 const MAX_CACHE_SIZE = 10_000;
 const MAINTENANCE_BATCH_SIZE = 5_000;
@@ -1426,10 +1427,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         auditCutoff: string;
         rateBucketCutoffMs: number;
         rollupCutoffHour?: string;
+        quotaCutoffMonth?: string;
     }): ControlPlaneMaintenanceResult {
         const rollupCutoff =
             cutoffs.rollupCutoffHour ||
             new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
+        const quotaCutoff = cutoffs.quotaCutoffMonth || computeQuotaCutoffMonth();
         const lastPrunedAudit = db
             .prepare(
                 "SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < ? AND entry_hash != '' ORDER BY rowid DESC LIMIT 1"
@@ -1445,6 +1448,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             observations: deleteInBatches("metric_observations", "recorded_at < ?", cutoffs.sessionCutoff),
             call_logs: deleteInBatches("call_logs", "called_at < ?", cutoffs.callLogCutoff),
             call_log_rollups: deleteInBatches("call_log_hourly_rollup", "hour < ?", rollupCutoff),
+            quota_months: deleteInBatches("tenant_monthly_quotas", "month_key < ?", quotaCutoff),
             audit_logs: deleteInBatches("admin_audit_logs", "created_at < ?", cutoffs.auditCutoff),
             webhook_deliveries: deleteInBatches("webhook_deliveries", "delivered_at < ?", cutoffs.sessionCutoff),
             rate_buckets: deleteInBatches("rate_limit_buckets", "window_start < ?", cutoffs.rateBucketCutoffMs),
@@ -1502,6 +1506,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             deleted_observations: deleted.observations,
             deleted_call_logs: deleted.call_logs,
             deleted_call_log_rollups: deleted.call_log_rollups,
+            deleted_quota_months: deleted.quota_months,
             deleted_audit_logs: deleted.audit_logs,
             deleted_webhook_deliveries: deleted.webhook_deliveries,
             deleted_rate_buckets: deleted.rate_buckets,

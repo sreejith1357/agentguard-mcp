@@ -415,6 +415,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     PRIMARY KEY (tenant_id, month_key),
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
+                CREATE INDEX IF NOT EXISTS idx_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key);
             `);
 
             database.exec(`
@@ -816,6 +817,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     PRIMARY KEY (tenant_id, month_key),
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
+                CREATE INDEX IF NOT EXISTS idx_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key);
             `);
             database.exec(`
                 INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
@@ -883,6 +885,15 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     calls = MAX(call_log_hourly_rollup.calls, excluded.calls),
                     errors = MAX(call_log_hourly_rollup.errors, excluded.errors),
                     total_response_ms = MAX(call_log_hourly_rollup.total_response_ms, excluded.total_response_ms);
+            `);
+        },
+    },
+    {
+        version: "3.2.9_quota_month_index",
+        description: "Add month_key index on tenant_monthly_quotas for indexed >13-month retention pruning",
+        up(database) {
+            database.exec(`
+                CREATE INDEX IF NOT EXISTS idx_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key);
             `);
         },
     },

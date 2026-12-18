@@ -713,4 +713,187 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(okRes.status, 200);
         await resetAdminAuthFailLimiter();
     });
+
+    it("enforces quota counter month rollover, batch weights, failure/rejection accounting, suspension, mid-month plan changes, and >13mo cleanup", async (t) => {
+        const { updateTenantStatusAsync } = await import("../src/utils/apiKeyStore.js");
+        const { runDatabaseMaintenance } = await import("../src/utils/maintenance.js");
+
+        const tid = `quota-edge-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Quota Edge Corp", plan: "free" });
+        const fullKey = createApiKey({ tenant_id: tid, name: "full-key" });
+        const scopedKey = createApiKey({ tenant_id: tid, name: "scoped-key", scopes: ["get_circuit_state"] });
+        const curMonth = new Date().toISOString().slice(0, 7);
+
+        // Set initial tight quota=5 for batch + failure/rejection assertions via direct tenant plan override
+        db.prepare("UPDATE tenants SET monthly_quota = 5 WHERE tenant_id = ?").run(tid);
+        clearRateLimitState();
+
+        // 1. JSON-RPC batch of 3 tools/call consumes exact 3 units
+        const batchRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify([
+                { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b1" } } },
+                { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b2" } } },
+                { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b3" } } },
+            ]),
+        });
+        assert.equal(batchRes.status, 200);
+        const getCnt = (m: string = curMonth) =>
+            (db.prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?").get(tid, m) as { count: number } | undefined)?.count ?? 0;
+        assert.equal(getCnt(), 3, "Batch of 3 tools/call must consume 3 quota units");
+
+        // Batch of 3 when only 2 remain fails 429 without advancing counter
+        const overBatchRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify([
+                { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b4" } } },
+                { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b5" } } },
+                { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b6" } } },
+            ]),
+        });
+        assert.equal(overBatchRes.status, 429);
+        assert.equal(getCnt(), 3, "Quota-rejected batch must consume 0 units");
+
+        // 2. Rejected calls (401 invalid key, 403 scope, 429 RPM) must consume 0 quota units
+        const badAuth = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: "Bearer ag_live_invalid_token_12345",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "x" } } }),
+        });
+        assert.equal(badAuth.status, 401);
+        assert.equal(getCnt(), 3);
+
+        const scopeRej = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${scopedKey.key}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "reset_circuit", arguments: { tool_name: "x" } } }),
+        });
+        assert.equal(scopeRej.status, 403);
+        assert.equal(getCnt(), 3, "403 FORBIDDEN_SCOPE call must consume 0 quota units");
+
+        // RPM rejection must NOT burn monthly quota
+        const prevRpm = process.env.TENANT_RPM_LIMIT;
+        process.env.TENANT_RPM_LIMIT = "1";
+        clearRateLimitState();
+        try {
+            const firstRpmOk = await checkTenantRateLimitAsync(tid, 1);
+            assert.equal(firstRpmOk.allowed, true);
+            assert.equal(getCnt(), 4);
+
+            const rpmRejected = await checkTenantRateLimitAsync(tid, 1);
+            assert.equal(rpmRejected.allowed, false);
+            assert.equal(rpmRejected.reason, "per_minute_rate_exceeded");
+            assert.equal(getCnt(), 4, "429 per_minute_rate_exceeded must consume 0 monthly quota units");
+        } finally {
+            if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevRpm;
+            clearRateLimitState();
+        }
+
+        // Admitted failing tool call (isError / validation error) DOES consume 1 quota unit
+        const failedToolRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 9,
+                method: "tools/call",
+                params: { name: "analyze_causality", arguments: { session_id: "nonexistent-session", failed_checkpoint_ids: ["missing"] } },
+            }),
+        });
+        assert.equal(failedToolRes.status, 200);
+        assert.equal(getCnt(), 5, "Admitted failing tool execution must consume 1 quota unit");
+
+        // 3. Suspended tenant is rejected (401) and preserves counter without incrementing; reactivation keeps counter
+        await updateTenantStatusAsync({ tenant_id: tid, status: "suspended" });
+        const suspRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "x" } } }),
+        });
+        assert.equal(suspRes.status, 401);
+        assert.equal(getCnt(), 5);
+        await updateTenantStatusAsync({ tenant_id: tid, status: "active" });
+
+        // 4. Plan change mid-month: currently at 5/5 (blocked), upgrade to starter (50000) -> succeeds; downgrade back to free (1000) with >1000 used -> blocked
+        const blockedAt5 = await checkTenantRateLimitAsync(tid, 1);
+        assert.equal(blockedAt5.allowed, false);
+        assert.equal(blockedAt5.reason, "monthly_quota_exceeded");
+
+        await updateTenantStatusAsync({ tenant_id: tid, plan: "starter" });
+        const afterUpgrade = await checkTenantRateLimitAsync(tid, 1);
+        assert.equal(afterUpgrade.allowed, true);
+        assert.equal(afterUpgrade.monthlyUsed, 6);
+
+        db.prepare("UPDATE tenant_monthly_quotas SET count = 1005 WHERE tenant_id = ? AND month_key = ?").run(tid, curMonth);
+        await updateTenantStatusAsync({ tenant_id: tid, plan: "free" });
+        const afterDowngrade = await checkTenantRateLimitAsync(tid, 1);
+        assert.equal(afterDowngrade.allowed, false);
+        assert.equal(afterDowngrade.reason, "monthly_quota_exceeded");
+
+        // 5. Cleanup of counter rows older than 13 months (+ index EXPLAIN QUERY PLAN)
+        const shiftMonth = (baseYm: string, deltaMonths: number) => {
+            const [y, m] = baseYm.split("-").map(Number);
+            const d = new Date(Date.UTC(y, m - 1 + deltaMonths, 1));
+            return d.toISOString().slice(0, 7);
+        };
+        const mExact13 = shiftMonth(curMonth, -13);
+        const mOlder14 = shiftMonth(curMonth, -14);
+        db.prepare("INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 42)").run(tid, mExact13);
+        db.prepare("INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 99)").run(tid, mOlder14);
+        await runDatabaseMaintenance();
+        assert.equal(getCnt(mOlder14), 0, `14-month-old counter row (${mOlder14}) must be pruned`);
+        assert.equal(getCnt(mExact13), 42, `13-month-old counter row (${mExact13}) must be retained`);
+
+        const eqpQuota = db.prepare("EXPLAIN QUERY PLAN DELETE FROM tenant_monthly_quotas WHERE month_key < ?").all(mExact13).map((r: any) => String(r.detail || "")).join(" | ");
+        assert.match(eqpQuota, /idx_tenant_monthly_quotas_month/);
+        assert.equal(/\bSCAN\b/i.test(eqpQuota), false, `Unexpected SCAN in quota cleanup EQP: ${eqpQuota}`);
+
+        // 6. Month rollover across clock boundary (2026-12-31 -> 2027-01-01)
+        const rollTid = `quota-roll-${Date.now()}`;
+        createTenant({ tenant_id: rollTid, name: "Rollover Corp", plan: "free" });
+        db.prepare("UPDATE tenants SET monthly_quota = 2 WHERE tenant_id = ?").run(rollTid);
+        clearRateLimitState();
+        t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59.000Z") });
+        try {
+            assert.equal((await checkTenantRateLimitAsync(rollTid, 2)).allowed, true);
+            assert.equal((await checkTenantRateLimitAsync(rollTid, 1)).allowed, false);
+
+            // Advance clock 2 seconds into 2027-01
+            t.mock.timers.tick(2000);
+            const janRes = await checkTenantRateLimitAsync(rollTid, 1);
+            assert.equal(janRes.allowed, true, "New month must start with fresh 0 quota count");
+            assert.equal(janRes.monthlyUsed, 1);
+            const decCnt = (db.prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = '2026-12'").get(rollTid) as { count: number }).count;
+            assert.equal(decCnt, 2);
+        } finally {
+            t.mock.timers.reset();
+        }
+    });
 });

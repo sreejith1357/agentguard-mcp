@@ -80,8 +80,9 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | Variable | Default | Valid Values / Range | Description |
 | --- | --- | --- | --- |
 | `RATE_LIMIT_MAX` | `500` | Integer `>= 1` | Global Express HTTP IP rate limit max requests per 60s window (`healthRateLimiter` uses 60s public `/health` cap). |
-| `TENANT_RPM_LIMIT` | `600` | Integer `>= 1` | Default per-tenant requests-per-minute quota ceiling when no tenant override is stored (`RATE_LIMIT_RPM` fallback alias). |
+| `TENANT_RPM_LIMIT` | `600` | Integer `>= 1` | Default per-tenant requests-per-minute quota ceiling when no tenant override is stored (`RATE_LIMIT_RPM` fallback alias). Evaluated before monthly quota reservation so `429` RPM rejections do not consume monthly quota. |
 | `RATE_LIMIT_FAIL_MODE` | `"closed"` | `"closed"` \| `"fallback"` | Behavior when storage quota checks fail: `"closed"` rejects with fail-closed error; `"fallback"` uses in-process memory counters. |
+| `QUOTA_RETENTION_MONTHS` | `13` | Integer `>= 1` | Months of `tenant_monthly_quotas` history retained during maintenance (rows older than `13` months are pruned). **Quota accounting:** admitted `tools/call` executions consume `1` unit per `tools/call` item (including JSON-RPC batches and calls whose tool execution returns an error); rejected `401` (invalid/suspended tenant), `403` scope errors, `429` RPM limits, and `429` quota-exceeded calls consume `0` units. |
 | `ALLOWED_HTTP_PORTS` | `"80,443"` | Comma-separated ports `[1, 65535]` | Allowed destination ports in `ssrfGuard.ts` for `health_check` and webhooks. |
 | `SSRF_ALLOWED_PORTS` | *(unset)* | Comma-separated ports `[1, 65535]` | Fallback alias if `ALLOWED_HTTP_PORTS` is unset. |
 | `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |

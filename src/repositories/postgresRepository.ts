@@ -44,6 +44,7 @@ import type {
 } from "./interfaces.js";
 import { parseEnvInt } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
+import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
@@ -256,6 +257,8 @@ CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
     count     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, month_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_pg_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key);
 
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     tenant_id    TEXT PRIMARY KEY,
@@ -578,6 +581,13 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
                     errors = GREATEST(call_log_hourly_rollup.errors, EXCLUDED.errors),
                     total_response_ms = GREATEST(call_log_hourly_rollup.total_response_ms, EXCLUDED.total_response_ms)
             `);
+        },
+    },
+    {
+        version: "3.2.9_quota_month_index",
+        description: "Add month_key index on tenant_monthly_quotas for indexed >13-month retention pruning",
+        async up(exec) {
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key)`);
         },
     },
 ];
@@ -2303,10 +2313,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         auditCutoff: string;
         rateBucketCutoffMs: number;
         rollupCutoffHour?: string;
+        quotaCutoffMonth?: string;
     }): Promise<ControlPlaneMaintenanceResult> {
         const rollupCutoff =
             cutoffs.rollupCutoffHour ||
             new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
+        const quotaCutoff = cutoffs.quotaCutoffMonth || computeQuotaCutoffMonth();
         const batchSize = 5000;
         const deleteBatched = async (table: string, predicateSql: string, cutoff: string | number): Promise<number> => {
             let total = 0;
@@ -2335,6 +2347,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);
         const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
         const deletedCallLogRollups = await deleteBatched("call_log_hourly_rollup", "hour < $1", rollupCutoff);
+        const deletedQuotaMonths = await deleteBatched("tenant_monthly_quotas", "month_key < $1", quotaCutoff);
         const deletedAuditLogs = await deleteBatched("admin_audit_logs", "created_at < $1", cutoffs.auditCutoff);
         const deletedWebhookDeliveries = await deleteBatched("webhook_deliveries", "delivered_at < $1", cutoffs.sessionCutoff);
         const deletedRateBuckets = await deleteBatched("rate_limit_buckets", "window_start < $1", cutoffs.rateBucketCutoffMs);
@@ -2384,6 +2397,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             deleted_observations: deletedObservations,
             deleted_call_logs: deletedCallLogs,
             deleted_call_log_rollups: deletedCallLogRollups,
+            deleted_quota_months: deletedQuotaMonths,
             deleted_audit_logs: deletedAuditLogs,
             deleted_webhook_deliveries: deletedWebhookDeliveries,
             deleted_rate_buckets: deletedRateBuckets,

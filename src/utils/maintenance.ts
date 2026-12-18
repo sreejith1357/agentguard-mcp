@@ -15,19 +15,30 @@ import { parseEnvInt } from "./validation.js";
 export type MaintenanceResult = ControlPlaneMaintenanceResult;
 
 /**
+ * Computes the inclusive retention cutoff YYYY-MM for monthly quota counters (`now - keepMonths`).
+ * Rows strictly older than this cutoff (`month_key < cutoff`) are pruned.
+ */
+export function computeQuotaCutoffMonth(nowMs: number = Date.now(), keepMonths: number = parseEnvInt("QUOTA_RETENTION_MONTHS", 13, 1)): string {
+    const d = new Date(nowMs);
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - keepMonths, 1)).toISOString().slice(0, 7);
+}
+
+/**
  * Executes rolling TTL pruning and storage reclamation on the active backend.
  */
 export async function runDatabaseMaintenance(
     retentionDays: number = parseEnvInt("SESSION_TTL_DAYS", 30, 1),
     callLogDays: number = parseEnvInt("CALL_LOG_TTL_DAYS", 14, 1),
     auditLogDays: number = parseEnvInt("AUDIT_LOG_TTL_DAYS", 180, 1),
-    rollupDays: number = parseEnvInt("CALL_LOG_ROLLUP_TTL_DAYS", 400, 1)
+    rollupDays: number = parseEnvInt("CALL_LOG_ROLLUP_TTL_DAYS", 400, 1),
+    quotaRetentionMonths: number = parseEnvInt("QUOTA_RETENTION_MONTHS", 13, 1)
 ): Promise<MaintenanceResult> {
     const nowMs = Date.now();
     const sessionCutoff = new Date(nowMs - retentionDays * 24 * 60 * 60 * 1000).toISOString();
     const callLogCutoff = new Date(nowMs - callLogDays * 24 * 60 * 60 * 1000).toISOString();
     const auditCutoff = new Date(nowMs - auditLogDays * 24 * 60 * 60 * 1000).toISOString();
     const rollupCutoffHour = new Date(nowMs - rollupDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
+    const quotaCutoffMonth = computeQuotaCutoffMonth(nowMs, quotaRetentionMonths);
     const rateBucketCutoffMs = nowMs - 5 * 60 * 1000;
 
     return await getControlPlaneRepository().runMaintenance({
@@ -36,5 +47,6 @@ export async function runDatabaseMaintenance(
         auditCutoff,
         rateBucketCutoffMs,
         rollupCutoffHour,
+        quotaCutoffMonth,
     });
 }
