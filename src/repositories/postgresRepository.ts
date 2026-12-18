@@ -10,7 +10,12 @@
 import crypto from "node:crypto";
 import { Pool, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
 import { hasWebhookEncryptionKey, migrateWebhookSecretsPostgres } from "../utils/webhookCrypto.js";
-import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
+import {
+    AUDIT_CHAIN_GENESIS,
+    buildAuditChainCheckpoint,
+    computeAuditEntryHash,
+    type AuditChainCheckpoint,
+} from "../utils/auditHash.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
 import type {
     ICircuitBreakerRepository,
@@ -247,6 +252,18 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
+    id                     TEXT PRIMARY KEY,
+    last_pruned_id         TEXT NOT NULL,
+    last_pruned_created_at TEXT NOT NULL,
+    last_pruned_entry_hash TEXT NOT NULL,
+    pruned_count           INTEGER NOT NULL DEFAULT 0,
+    prev_checkpoint_hash   TEXT NOT NULL DEFAULT 'GENESIS',
+    checkpoint_hash        TEXT NOT NULL,
+    hmac_signature         TEXT NOT NULL DEFAULT '',
+    updated_at             TEXT NOT NULL
+);
 `;
 
 export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
@@ -435,6 +452,25 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         async up(exec) {
             await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`);
             await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`);
+        },
+    },
+    {
+        version: "3.2.5_audit_chain_checkpoints",
+        description: "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
+        async up(exec) {
+            await exec.query(`
+                CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
+                    id                     TEXT PRIMARY KEY,
+                    last_pruned_id         TEXT NOT NULL,
+                    last_pruned_created_at TEXT NOT NULL,
+                    last_pruned_entry_hash TEXT NOT NULL,
+                    pruned_count           INTEGER NOT NULL DEFAULT 0,
+                    prev_checkpoint_hash   TEXT NOT NULL DEFAULT 'GENESIS',
+                    checkpoint_hash        TEXT NOT NULL,
+                    hmac_signature         TEXT NOT NULL DEFAULT '',
+                    updated_at             TEXT NOT NULL
+                )
+            `);
         },
     },
 ];
@@ -2062,7 +2098,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 const lastRes = await exec.query<{ entry_hash: string }>(
                     `SELECT entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`
                 );
-                const prevHash = lastRes.rows[0]?.entry_hash || AUDIT_CHAIN_GENESIS;
+                const cpRes = !lastRes.rows[0]
+                    ? await exec.query<{ last_pruned_entry_hash: string }>(
+                          `SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'`
+                      )
+                    : null;
+                const prevHash = lastRes.rows[0]?.entry_hash || cpRes?.rows[0]?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);
                 record.prev_hash = prevHash;
                 record.entry_hash = entryHash;
@@ -2134,12 +2175,58 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             return total;
         };
 
+        const lastPrunedRes = await this.pool.query<{ id: string; created_at: string; entry_hash: string }>(
+            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < $1 AND entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`,
+            [cutoffs.auditCutoff]
+        );
+        const lastPrunedAudit = lastPrunedRes.rows[0];
+
         const deletedCheckpoints = await deleteBatched("session_checkpoints", "created_at < $1", cutoffs.sessionCutoff);
         const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);
         const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
         const deletedAuditLogs = await deleteBatched("admin_audit_logs", "created_at < $1", cutoffs.auditCutoff);
         const deletedWebhookDeliveries = await deleteBatched("webhook_deliveries", "delivered_at < $1", cutoffs.sessionCutoff);
         const deletedRateBuckets = await deleteBatched("rate_limit_buckets", "window_start < $1", cutoffs.rateBucketCutoffMs);
+
+        if (deletedAuditLogs > 0 && lastPrunedAudit) {
+            const cpRes = await this.pool.query<AuditChainCheckpoint>(
+                `SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'`
+            );
+            const existingCp = cpRes.rows[0];
+            const nextCp = buildAuditChainCheckpoint({
+                prev_checkpoint_hash: existingCp?.checkpoint_hash || AUDIT_CHAIN_GENESIS,
+                last_pruned_id: lastPrunedAudit.id,
+                last_pruned_created_at: lastPrunedAudit.created_at,
+                last_pruned_entry_hash: lastPrunedAudit.entry_hash,
+                pruned_count: Number(existingCp?.pruned_count || 0) + deletedAuditLogs,
+            });
+            await this.pool.query(
+                `INSERT INTO audit_chain_checkpoints (
+                    id, last_pruned_id, last_pruned_created_at, last_pruned_entry_hash,
+                    pruned_count, prev_checkpoint_hash, checkpoint_hash, hmac_signature, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (id) DO UPDATE SET
+                    last_pruned_id = EXCLUDED.last_pruned_id,
+                    last_pruned_created_at = EXCLUDED.last_pruned_created_at,
+                    last_pruned_entry_hash = EXCLUDED.last_pruned_entry_hash,
+                    pruned_count = EXCLUDED.pruned_count,
+                    prev_checkpoint_hash = EXCLUDED.prev_checkpoint_hash,
+                    checkpoint_hash = EXCLUDED.checkpoint_hash,
+                    hmac_signature = EXCLUDED.hmac_signature,
+                    updated_at = EXCLUDED.updated_at`,
+                [
+                    nextCp.id,
+                    nextCp.last_pruned_id,
+                    nextCp.last_pruned_created_at,
+                    nextCp.last_pruned_entry_hash,
+                    nextCp.pruned_count,
+                    nextCp.prev_checkpoint_hash,
+                    nextCp.checkpoint_hash,
+                    nextCp.hmac_signature,
+                    nextCp.updated_at,
+                ]
+            );
+        }
 
         return {
             deleted_checkpoints: deletedCheckpoints,

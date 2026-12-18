@@ -469,6 +469,20 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON admin_audit_logs(created_at DESC);
             `);
+
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
+                    id                     TEXT PRIMARY KEY,
+                    last_pruned_id         TEXT NOT NULL,
+                    last_pruned_created_at TEXT NOT NULL,
+                    last_pruned_entry_hash TEXT NOT NULL,
+                    pruned_count           INTEGER NOT NULL DEFAULT 0,
+                    prev_checkpoint_hash   TEXT NOT NULL DEFAULT 'GENESIS',
+                    checkpoint_hash        TEXT NOT NULL,
+                    hmac_signature         TEXT NOT NULL DEFAULT '',
+                    updated_at             TEXT NOT NULL
+                );
+            `);
         },
     },
     {
@@ -727,6 +741,25 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 upd.run(prevHash, entryHash, row.rowid);
                 prevHash = entryHash;
             }
+        },
+    },
+    {
+        version: "3.2.5_audit_chain_checkpoints",
+        description: "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
+        up(database) {
+            database.exec(`
+                CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
+                    id                     TEXT PRIMARY KEY,
+                    last_pruned_id         TEXT NOT NULL,
+                    last_pruned_created_at TEXT NOT NULL,
+                    last_pruned_entry_hash TEXT NOT NULL,
+                    pruned_count           INTEGER NOT NULL DEFAULT 0,
+                    prev_checkpoint_hash   TEXT NOT NULL DEFAULT 'GENESIS',
+                    checkpoint_hash        TEXT NOT NULL,
+                    hmac_signature         TEXT NOT NULL DEFAULT '',
+                    updated_at             TEXT NOT NULL
+                );
+            `);
         },
     },
 ];

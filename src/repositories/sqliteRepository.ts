@@ -34,7 +34,12 @@ import type {
 } from "./interfaces.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
-import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
+import {
+    AUDIT_CHAIN_GENESIS,
+    buildAuditChainCheckpoint,
+    computeAuditEntryHash,
+    type AuditChainCheckpoint,
+} from "../utils/auditHash.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { parseEnvInt } from "../utils/validation.js";
@@ -1310,7 +1315,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 const lastRow = db
                     .prepare("SELECT entry_hash FROM admin_audit_logs WHERE entry_hash != '' ORDER BY rowid DESC LIMIT 1")
                     .get() as { entry_hash: string } | undefined;
-                const prevHash = lastRow?.entry_hash || AUDIT_CHAIN_GENESIS;
+                const checkpointRow = !lastRow
+                    ? (db
+                          .prepare("SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'")
+                          .get() as { last_pruned_entry_hash: string } | undefined)
+                    : undefined;
+                const prevHash = lastRow?.entry_hash || checkpointRow?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);
                 record.prev_hash = prevHash;
                 record.entry_hash = entryHash;
@@ -1365,6 +1375,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         auditCutoff: string;
         rateBucketCutoffMs: number;
     }): ControlPlaneMaintenanceResult {
+        const lastPrunedAudit = db
+            .prepare(
+                "SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < ? AND entry_hash != '' ORDER BY rowid DESC LIMIT 1"
+            )
+            .get(cutoffs.auditCutoff) as { id: string; created_at: string; entry_hash: string } | undefined;
+
         const deleted = {
             checkpoints: deleteInBatches("session_checkpoints", "created_at < ?", cutoffs.sessionCutoff),
             observations: deleteInBatches("metric_observations", "recorded_at < ?", cutoffs.sessionCutoff),
@@ -1373,6 +1389,44 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             webhook_deliveries: deleteInBatches("webhook_deliveries", "delivered_at < ?", cutoffs.sessionCutoff),
             rate_buckets: deleteInBatches("rate_limit_buckets", "window_start < ?", cutoffs.rateBucketCutoffMs),
         };
+
+        if (deleted.audit_logs > 0 && lastPrunedAudit) {
+            const existingCp = db
+                .prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'")
+                .get() as AuditChainCheckpoint | undefined;
+            const nextCp = buildAuditChainCheckpoint({
+                prev_checkpoint_hash: existingCp?.checkpoint_hash || AUDIT_CHAIN_GENESIS,
+                last_pruned_id: lastPrunedAudit.id,
+                last_pruned_created_at: lastPrunedAudit.created_at,
+                last_pruned_entry_hash: lastPrunedAudit.entry_hash,
+                pruned_count: Number(existingCp?.pruned_count || 0) + deleted.audit_logs,
+            });
+            db.prepare(`
+                INSERT INTO audit_chain_checkpoints (
+                    id, last_pruned_id, last_pruned_created_at, last_pruned_entry_hash,
+                    pruned_count, prev_checkpoint_hash, checkpoint_hash, hmac_signature, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    last_pruned_id = excluded.last_pruned_id,
+                    last_pruned_created_at = excluded.last_pruned_created_at,
+                    last_pruned_entry_hash = excluded.last_pruned_entry_hash,
+                    pruned_count = excluded.pruned_count,
+                    prev_checkpoint_hash = excluded.prev_checkpoint_hash,
+                    checkpoint_hash = excluded.checkpoint_hash,
+                    hmac_signature = excluded.hmac_signature,
+                    updated_at = excluded.updated_at
+            `).run(
+                nextCp.id,
+                nextCp.last_pruned_id,
+                nextCp.last_pruned_created_at,
+                nextCp.last_pruned_entry_hash,
+                nextCp.pruned_count,
+                nextCp.prev_checkpoint_hash,
+                nextCp.checkpoint_hash,
+                nextCp.hmac_signature,
+                nextCp.updated_at
+            );
+        }
 
         let vacuumExecuted = false;
         try {

@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Audit Log Chain Verification Utility & CLI (`npm run audit:verify`).
- * Reads persisted `admin_audit_logs` in chronological order and verifies SHA-256 chaining.
+ * Reads persisted `admin_audit_logs` in chronological order and verifies SHA-256 chaining
+ * against `GENESIS` or the latest signed retention-pruning checkpoint anchor.
  */
 
 import Database from "better-sqlite3";
 import path from "node:path";
 import defaultDb, { initializeDatabase } from "../db/schema.js";
 import type { ControlPlaneAuditLog } from "../repositories/interfaces.js";
-import { verifyAuditLogChain } from "./auditHash.js";
+import {
+    AUDIT_CHAIN_GENESIS,
+    verifyAuditChainCheckpoint,
+    verifyAuditLogChain,
+    type AuditChainCheckpoint,
+} from "./auditHash.js";
 
 export interface AuditChainVerificationReport {
     valid: boolean;
     checked: number;
     brokenAtId?: string;
+    reason?: string;
+    anchorHash: string;
+    checkpointVerified?: boolean;
     backend: "sqlite" | "postgres";
     requireGenesis: boolean;
 }
@@ -25,6 +34,7 @@ export function verifySqliteAuditLogChain(options: {
     dbPath?: string;
     dbInstance?: Database.Database;
     requireGenesis?: boolean;
+    checkpointKey?: string;
 } = {}): AuditChainVerificationReport {
     const requireGenesis = options.requireGenesis !== false;
     let targetDb: Database.Database;
@@ -41,6 +51,35 @@ export function verifySqliteAuditLogChain(options: {
     }
 
     try {
+        let anchorHash = AUDIT_CHAIN_GENESIS;
+        let checkpointVerified: boolean | undefined;
+
+        const cpTable = targetDb
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'")
+            .get() as { name: string } | undefined;
+
+        if (cpTable) {
+            const cp = targetDb
+                .prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'")
+                .get() as AuditChainCheckpoint | undefined;
+            if (cp) {
+                const cpRes = verifyAuditChainCheckpoint(cp, options.checkpointKey);
+                if (!cpRes.valid) {
+                    return {
+                        valid: false,
+                        checked: 0,
+                        reason: cpRes.reason,
+                        anchorHash: cp.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS,
+                        checkpointVerified: false,
+                        backend: "sqlite",
+                        requireGenesis,
+                    };
+                }
+                checkpointVerified = true;
+                anchorHash = cp.last_pruned_entry_hash;
+            }
+        }
+
         const rows = targetDb
             .prepare(
                 `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash
@@ -49,9 +88,11 @@ export function verifySqliteAuditLogChain(options: {
             )
             .all() as ControlPlaneAuditLog[];
 
-        const res = verifyAuditLogChain(rows, { requireGenesis });
+        const res = verifyAuditLogChain(rows, { requireGenesis, expectedAnchorHash: anchorHash });
         return {
             ...res,
+            anchorHash,
+            ...(checkpointVerified !== undefined ? { checkpointVerified } : {}),
             backend: "sqlite",
             requireGenesis,
         };
@@ -67,20 +108,50 @@ export function verifySqliteAuditLogChain(options: {
  */
 export async function verifyPostgresAuditLogChain(
     pgUrl: string,
-    options: { requireGenesis?: boolean } = {}
+    options: { requireGenesis?: boolean; checkpointKey?: string } = {}
 ): Promise<AuditChainVerificationReport> {
     const requireGenesis = options.requireGenesis !== false;
     const { Pool } = await import("pg");
     const pool = new Pool({ connectionString: pgUrl });
     try {
+        let anchorHash = AUDIT_CHAIN_GENESIS;
+        let checkpointVerified: boolean | undefined;
+
+        try {
+            const cpRes = await pool.query<AuditChainCheckpoint>(
+                `SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'`
+            );
+            const cp = cpRes.rows[0];
+            if (cp) {
+                const cpCheck = verifyAuditChainCheckpoint(cp, options.checkpointKey);
+                if (!cpCheck.valid) {
+                    return {
+                        valid: false,
+                        checked: 0,
+                        reason: cpCheck.reason,
+                        anchorHash: cp.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS,
+                        checkpointVerified: false,
+                        backend: "postgres",
+                        requireGenesis,
+                    };
+                }
+                checkpointVerified = true;
+                anchorHash = cp.last_pruned_entry_hash;
+            }
+        } catch {
+            /* legacy schema without audit_chain_checkpoints table falls back to GENESIS */
+        }
+
         const res = await pool.query<ControlPlaneAuditLog>(
             `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash
              FROM admin_audit_logs
              ORDER BY created_at ASC, id ASC`
         );
-        const check = verifyAuditLogChain(res.rows || [], { requireGenesis });
+        const check = verifyAuditLogChain(res.rows || [], { requireGenesis, expectedAnchorHash: anchorHash });
         return {
             ...check,
+            anchorHash,
+            ...(checkpointVerified !== undefined ? { checkpointVerified } : {}),
             backend: "postgres",
             requireGenesis,
         };

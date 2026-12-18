@@ -8,6 +8,114 @@ import type { ControlPlaneAuditLog } from "../repositories/interfaces.js";
 
 export const AUDIT_CHAIN_GENESIS = "GENESIS";
 
+export interface AuditChainCheckpoint {
+    id: string;
+    last_pruned_id: string;
+    last_pruned_created_at: string;
+    last_pruned_entry_hash: string;
+    pruned_count: number;
+    prev_checkpoint_hash: string;
+    checkpoint_hash: string;
+    hmac_signature: string;
+    updated_at: string;
+}
+
+export function resolveAuditCheckpointKey(): string {
+    return (process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY || process.env.AGENTGUARD_ADMIN_KEY || "").trim();
+}
+
+export function computeAuditCheckpointHash(record: {
+    prev_checkpoint_hash: string;
+    last_pruned_id: string;
+    last_pruned_created_at: string;
+    last_pruned_entry_hash: string;
+    pruned_count: number;
+    updated_at: string;
+}): string {
+    const canonical = JSON.stringify([
+        record.prev_checkpoint_hash,
+        record.last_pruned_id,
+        record.last_pruned_created_at,
+        record.last_pruned_entry_hash,
+        record.pruned_count,
+        record.updated_at,
+    ]);
+    return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+export function computeAuditCheckpointHmac(checkpointHash: string, signingKey: string): string {
+    if (!signingKey) return "";
+    return crypto.createHmac("sha256", signingKey).update(checkpointHash, "utf8").digest("hex");
+}
+
+export function buildAuditChainCheckpoint(params: {
+    prev_checkpoint_hash: string;
+    last_pruned_id: string;
+    last_pruned_created_at: string;
+    last_pruned_entry_hash: string;
+    pruned_count: number;
+    updated_at?: string;
+    signingKey?: string;
+}): AuditChainCheckpoint {
+    const updated_at = params.updated_at || new Date().toISOString();
+    const checkpoint_hash = computeAuditCheckpointHash({
+        prev_checkpoint_hash: params.prev_checkpoint_hash,
+        last_pruned_id: params.last_pruned_id,
+        last_pruned_created_at: params.last_pruned_created_at,
+        last_pruned_entry_hash: params.last_pruned_entry_hash,
+        pruned_count: params.pruned_count,
+        updated_at,
+    });
+    const key = params.signingKey !== undefined ? params.signingKey.trim() : resolveAuditCheckpointKey();
+    const hmac_signature = computeAuditCheckpointHmac(checkpoint_hash, key);
+    return {
+        id: "latest",
+        last_pruned_id: params.last_pruned_id,
+        last_pruned_created_at: params.last_pruned_created_at,
+        last_pruned_entry_hash: params.last_pruned_entry_hash,
+        pruned_count: params.pruned_count,
+        prev_checkpoint_hash: params.prev_checkpoint_hash,
+        checkpoint_hash,
+        hmac_signature,
+        updated_at,
+    };
+}
+
+export function verifyAuditChainCheckpoint(
+    checkpoint: AuditChainCheckpoint,
+    signingKey: string = resolveAuditCheckpointKey()
+): { valid: boolean; reason?: string } {
+    if (!checkpoint.last_pruned_entry_hash || !checkpoint.checkpoint_hash) {
+        return { valid: false, reason: "Missing checkpoint hash fields" };
+    }
+    const expectedHash = computeAuditCheckpointHash({
+        prev_checkpoint_hash: checkpoint.prev_checkpoint_hash,
+        last_pruned_id: checkpoint.last_pruned_id,
+        last_pruned_created_at: checkpoint.last_pruned_created_at,
+        last_pruned_entry_hash: checkpoint.last_pruned_entry_hash,
+        pruned_count: Number(checkpoint.pruned_count),
+        updated_at: checkpoint.updated_at,
+    });
+    if (checkpoint.checkpoint_hash !== expectedHash) {
+        return { valid: false, reason: "Checkpoint hash mismatch" };
+    }
+    if (checkpoint.hmac_signature) {
+        if (!signingKey) {
+            return { valid: false, reason: "Checkpoint HMAC signature present but signing key is unset" };
+        }
+        const expectedHmac = computeAuditCheckpointHmac(checkpoint.checkpoint_hash, signingKey);
+        if (!/^[0-9a-f]{64}$/i.test(checkpoint.hmac_signature)) {
+            return { valid: false, reason: "Malformed checkpoint HMAC signature" };
+        }
+        const a = Buffer.from(checkpoint.hmac_signature.toLowerCase(), "hex");
+        const b = Buffer.from(expectedHmac, "hex");
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            return { valid: false, reason: "Checkpoint HMAC signature mismatch" };
+        }
+    }
+    return { valid: true };
+}
+
 export function computeAuditEntryHash(
     prevHash: string,
     record: {
@@ -33,23 +141,24 @@ export function computeAuditEntryHash(
 
 /**
  * Verifies a chronological (ascending) slice of audit log entries for hash-chain integrity.
- * Supports TTL-pruned tails where the first retained entry's `prev_hash` links to `"GENESIS"` or a pruned predecessor.
+ * Anchors index 0 to `expectedAnchorHash` (defaults to `GENESIS` or latest signed pruning checkpoint).
  */
 export function verifyAuditLogChain(
     entriesAscending: ControlPlaneAuditLog[],
-    options: { requireGenesis?: boolean } = {}
+    options: { requireGenesis?: boolean; expectedAnchorHash?: string } = {}
 ): {
     valid: boolean;
     checked: number;
     brokenAtId?: string;
 } {
     const requireGenesis = options.requireGenesis === true;
+    const expectedAnchor = options.expectedAnchorHash || AUDIT_CHAIN_GENESIS;
     for (let i = 0; i < entriesAscending.length; i++) {
         const entry = entriesAscending[i];
         if (!entry.prev_hash || !entry.entry_hash) {
             return { valid: false, checked: i + 1, brokenAtId: entry.id };
         }
-        if (i === 0 && requireGenesis && entry.prev_hash !== AUDIT_CHAIN_GENESIS) {
+        if (i === 0 && requireGenesis && entry.prev_hash !== expectedAnchor) {
             return { valid: false, checked: 1, brokenAtId: entry.id };
         }
         if (i > 0 && entry.prev_hash !== entriesAscending[i - 1].entry_hash) {

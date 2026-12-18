@@ -51,6 +51,7 @@
     "benchmark": "node load-test/benchmark.mjs",
     "backup": "node dist/utils/backup.js",
     "audit:verify": "node dist/utils/verifyAuditLog.js",
+    "audit:export-hash": "node dist/utils/exportAuditHash.js",
     "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts"
   },
   "type": "commonjs",

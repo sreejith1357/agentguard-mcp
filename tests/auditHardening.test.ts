@@ -187,6 +187,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.deepEqual(verifySqliteAuditLogChain({ dbInstance: isolatedDb }), {
                 valid: true,
                 checked: 3,
+                anchorHash: "GENESIS",
                 backend: "sqlite",
                 requireGenesis: true,
             });
@@ -235,6 +236,122 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(readme, /advisory unless (used|enforced) behind a proxy/i);
         assert.equal(/v3\.2\.0 Enterprise|Enterprise SaaS/i.test(readme), false);
         assert.equal(/Production-grade/i.test(pkg.description), false);
+    });
+
+    it("AG-031b: retention pruning stores a signed genesis checkpoint anchor so audit:verify passes and detects anchor tampering + exports latest hash", async () => {
+        const { execFileSync } = await import("node:child_process");
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+
+        const tmpDb = path.join(os.tmpdir(), `agentguard-prune-anchor-${Date.now()}.db`);
+        const signingKey = "audit_checkpoint_hmac_secret_test_123456";
+        const runner = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository } = await import("./src/repositories/factory.js");
+            const { verifySqliteAuditLogChain } = await import("./src/utils/verifyAuditLog.js");
+            const { computeAuditEntryHash, AUDIT_CHAIN_GENESIS } = await import("./src/utils/auditHash.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const repo = getControlPlaneRepository();
+
+            const insertOld = (id, prev, createdAt) => {
+                const rec = { id, action: "PRUNE_TEST", tenant_id: "default-tenant", details: id, ip_address: "127.0.0.1", created_at: createdAt };
+                const h = computeAuditEntryHash(prev, rec);
+                db.prepare("INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+                    rec.id, rec.action, rec.tenant_id, rec.details, rec.ip_address, rec.created_at, prev, h
+                );
+                return h;
+            };
+
+            const h1 = insertOld("old_1", AUDIT_CHAIN_GENESIS, "2020-01-01T00:00:00.000Z");
+            const h2 = insertOld("old_2", h1, "2020-01-02T00:00:00.000Z");
+            const h3 = insertOld("new_3", h2, "2026-12-01T00:00:00.000Z");
+
+            // Before pruning: chain verifies cleanly
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+            // Run retention pruning removing 2020 entries while keeping 2026 entry
+            const maint = repo.runMaintenance({
+                sessionCutoff: "2021-01-01T00:00:00.000Z",
+                callLogCutoff: "2021-01-01T00:00:00.000Z",
+                auditCutoff: "2021-01-01T00:00:00.000Z",
+                rateBucketCutoffMs: Date.parse("2021-01-01T00:00:00.000Z"),
+            });
+            assert.equal(maint.deleted_audit_logs, 2);
+
+            // After pruning: verifySqliteAuditLogChain MUST still pass using the signed checkpoint anchor (h2)
+            const afterPrune = verifySqliteAuditLogChain({ dbInstance: db });
+            assert.equal(afterPrune.valid, true, "Verification must succeed after retention pruning via checkpoint anchor");
+
+            // Appending a new entry chains cleanly after new_3 (h3)
+            repo.insertAdminAuditLog({ id: "new_4", action: "AFTER_PRUNE", tenant_id: "default-tenant", details: "d4", ip_address: "127.0.0.1", created_at: "2026-12-02T00:00:00.000Z" });
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+            const latestRow = db.prepare("SELECT entry_hash FROM admin_audit_logs WHERE id = 'new_4'").get();
+            const checkpoint = db.prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'").get();
+            assert.ok(checkpoint && checkpoint.last_pruned_entry_hash === h2, "Checkpoint must store last pruned entry_hash");
+            assert.ok(checkpoint.hmac_signature && checkpoint.hmac_signature.length === 64, "Checkpoint must be HMAC-signed");
+            console.log(JSON.stringify({ ok: true, latest_hash: latestRow.entry_hash, anchor_hash: h2 }));
+        `;
+
+        const verifyTamperScript = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { verifySqliteAuditLogChain } = await import("./src/utils/verifyAuditLog.js");
+
+            // Tampering with checkpoint anchor must FAIL verification
+            db.prepare("UPDATE audit_chain_checkpoints SET last_pruned_entry_hash = ? WHERE id = 'latest'").run("0".repeat(64));
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, false, "Tampered checkpoint anchor must fail verification");
+        `;
+
+        try {
+            const out = execFileSync(process.execPath, ["--import", "tsx", "-e", runner], {
+                env: {
+                    ...process.env,
+                    AGENTGUARD_DB_PATH: tmpDb,
+                    AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey,
+                },
+                encoding: "utf8",
+            });
+            const parsedOut = JSON.parse(out.trim().split("\n").pop()!);
+            assert.equal(parsedOut.ok, true);
+
+            // Built CLI `audit:verify` passes on pruned DB and `audit:export-hash` exports exact latest hash + anchor
+            const verifyCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpDb], {
+                env: { ...process.env, AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey },
+                encoding: "utf8",
+            });
+            const verifyCliJson = JSON.parse(verifyCliOut);
+            assert.equal(verifyCliJson.valid, true);
+            assert.equal(verifyCliJson.anchorHash, parsedOut.anchor_hash);
+            assert.equal(verifyCliJson.checkpointVerified, true);
+
+            const exportCliOut = execFileSync(process.execPath, ["dist/utils/exportAuditHash.js", tmpDb], {
+                encoding: "utf8",
+            });
+            const exportJson = JSON.parse(exportCliOut);
+            assert.equal(exportJson.latest_entry_hash, parsedOut.latest_hash);
+            assert.equal(exportJson.checkpoint_anchor_hash, parsedOut.anchor_hash);
+
+            execFileSync(process.execPath, ["--import", "tsx", "-e", verifyTamperScript], {
+                env: {
+                    ...process.env,
+                    AGENTGUARD_DB_PATH: tmpDb,
+                    AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey,
+                },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+
+        const secDoc = fs.readFileSync("SECURITY.md", "utf8");
+        assert.match(secDoc, /tail truncation/i);
+        assert.match(secDoc, /audit:export-hash/);
     });
 
     it("AG-045: includes OSS governance templates, Dependabot, CODEOWNERS, STRIDE threat model, and config reference", () => {
