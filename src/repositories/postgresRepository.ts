@@ -14,6 +14,7 @@ import {
     AUDIT_CHAIN_GENESIS,
     buildAuditChainCheckpoint,
     computeAuditEntryHash,
+    resolveAuditCheckpointKey,
     type AuditChainCheckpoint,
 } from "../utils/auditHash.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
@@ -2210,6 +2211,9 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             [cutoffs.auditCutoff]
         );
         const lastPrunedAudit = lastPrunedRes.rows[0];
+        if (lastPrunedAudit) {
+            resolveAuditCheckpointKey({ requiredInProduction: true });
+        }
 
         const deletedCheckpoints = await deleteBatched("session_checkpoints", "created_at < $1", cutoffs.sessionCutoff);
         const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);

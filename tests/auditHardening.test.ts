@@ -354,6 +354,122 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(secDoc, /audit:export-hash/);
     });
 
+    it("AG-031c: audit checkpoints sign with AGENTGUARD_AUDIT_KEY, fail closed in production if unset, and reject forged/stripped HMACs", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-audit-key-${Date.now()}.db`);
+
+        const script = `
+            import assert from "node:assert/strict";
+            import crypto from "node:crypto";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            const { RepositoryFactory, getControlPlaneRepository } = await import("./src/repositories/factory.js");
+            const { verifySqliteAuditLogChain } = await import("./src/utils/verifyAuditLog.js");
+            const {
+                AUDIT_CHAIN_GENESIS,
+                computeAuditEntryHash,
+                computeAuditCheckpointHash,
+                buildAuditChainCheckpoint,
+                verifyAuditChainCheckpoint,
+            } = await import("./src/utils/auditHash.js");
+
+            await RepositoryFactory.getInstance().initialize();
+            const repo = getControlPlaneRepository();
+
+            const rec = { id: "aud_1", action: "TEST_OLD", tenant_id: "default-tenant", details: "old", ip_address: "127.0.0.1", created_at: "2020-01-01T00:00:00.000Z" };
+            const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, rec);
+            db.prepare("INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+                rec.id, rec.action, rec.tenant_id, rec.details, rec.ip_address, rec.created_at, AUDIT_CHAIN_GENESIS, h1
+            );
+
+            // 1. In production with AGENTGUARD_AUDIT_KEY unset (even if AGENTGUARD_ADMIN_KEY is set), building/pruning must fail closed
+            const prevNodeEnv = process.env.NODE_ENV;
+            const prevAuditKey = process.env.AGENTGUARD_AUDIT_KEY;
+            const prevLegacyKey = process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY;
+            const prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
+            try {
+                process.env.NODE_ENV = "production";
+                delete process.env.AGENTGUARD_AUDIT_KEY;
+                delete process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY;
+                process.env.AGENTGUARD_ADMIN_KEY = "admin_only_must_not_substitute";
+
+                assert.throws(() => buildAuditChainCheckpoint({
+                    prev_checkpoint_hash: AUDIT_CHAIN_GENESIS,
+                    last_pruned_id: rec.id,
+                    last_pruned_created_at: rec.created_at,
+                    last_pruned_entry_hash: h1,
+                    pruned_count: 1,
+                }), /AGENTGUARD_AUDIT_KEY/);
+
+                assert.throws(() => repo.runMaintenance({
+                    sessionCutoff: "2021-01-01T00:00:00.000Z",
+                    callLogCutoff: "2021-01-01T00:00:00.000Z",
+                    auditCutoff: "2021-01-01T00:00:00.000Z",
+                    rateBucketCutoffMs: Date.parse("2021-01-01T00:00:00.000Z"),
+                }), /AGENTGUARD_AUDIT_KEY/);
+
+                // Ensure failed maintenance did not delete the audit row before checkpointing
+                const countRow = db.prepare("SELECT COUNT(*) as cnt FROM admin_audit_logs WHERE id = 'aud_1'").get();
+                assert.equal(countRow.cnt, 1, "Failed closed checkpointing must preserve unpruned audit rows");
+
+                // 2. With AGENTGUARD_AUDIT_KEY set in production, pruning signs checkpoint via HMAC-SHA256
+                const auditKey = "super_secret_audit_hmac_key_32bytes_min";
+                process.env.AGENTGUARD_AUDIT_KEY = auditKey;
+                const maint = repo.runMaintenance({
+                    sessionCutoff: "2021-01-01T00:00:00.000Z",
+                    callLogCutoff: "2021-01-01T00:00:00.000Z",
+                    auditCutoff: "2021-01-01T00:00:00.000Z",
+                    rateBucketCutoffMs: Date.parse("2021-01-01T00:00:00.000Z"),
+                });
+                assert.equal(maint.deleted_audit_logs, 1);
+
+                const cp = db.prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'").get();
+                assert.ok(cp && cp.hmac_signature.length === 64);
+                const expectedSig = crypto.createHmac("sha256", auditKey).update(cp.checkpoint_hash, "utf8").digest("hex");
+                assert.equal(cp.hmac_signature, expectedSig);
+                assert.equal(verifyAuditChainCheckpoint(cp).valid, true);
+                assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+                // 3a. Forged HMAC signature fails verification
+                const forgedHmac = { ...cp, hmac_signature: "f".repeat(64) };
+                assert.equal(verifyAuditChainCheckpoint(forgedHmac).valid, false, "Wrong HMAC signature must fail");
+
+                // 3b. Stripped HMAC signature with recomputed valid hash must STILL fail when key/production is active
+                const unsignedRecomputedHash = computeAuditCheckpointHash({
+                    prev_checkpoint_hash: cp.prev_checkpoint_hash,
+                    last_pruned_id: cp.last_pruned_id,
+                    last_pruned_created_at: cp.last_pruned_created_at,
+                    last_pruned_entry_hash: "a".repeat(64),
+                    pruned_count: 999,
+                    updated_at: cp.updated_at,
+                });
+                db.prepare("UPDATE audit_chain_checkpoints SET last_pruned_entry_hash = ?, pruned_count = ?, checkpoint_hash = ?, hmac_signature = '' WHERE id = 'latest'")
+                    .run("a".repeat(64), 999, unsignedRecomputedHash);
+                assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, false, "Unsigned checkpoint forgery must fail");
+
+                // 3c. Missing key in production also fails checkpoint verification even if checkpoint exists
+                delete process.env.AGENTGUARD_AUDIT_KEY;
+                assert.equal(verifyAuditChainCheckpoint(cp).valid, false, "Verification in production without AGENTGUARD_AUDIT_KEY must fail closed");
+            } finally {
+                if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
+                if (prevAuditKey === undefined) delete process.env.AGENTGUARD_AUDIT_KEY; else process.env.AGENTGUARD_AUDIT_KEY = prevAuditKey;
+                if (prevLegacyKey === undefined) delete process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY; else process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY = prevLegacyKey;
+                if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY; else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+            }
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
     it("AG-045: includes OSS governance templates, Dependabot, CODEOWNERS, STRIDE threat model, and config reference", () => {
         const requiredFiles = [
             "CONTRIBUTING.md",

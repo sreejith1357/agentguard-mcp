@@ -38,6 +38,7 @@ import {
     AUDIT_CHAIN_GENESIS,
     buildAuditChainCheckpoint,
     computeAuditEntryHash,
+    resolveAuditCheckpointKey,
     type AuditChainCheckpoint,
 } from "../utils/auditHash.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
@@ -1370,6 +1371,10 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 "SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < ? AND entry_hash != '' ORDER BY rowid DESC LIMIT 1"
             )
             .get(cutoffs.auditCutoff) as { id: string; created_at: string; entry_hash: string } | undefined;
+
+        if (lastPrunedAudit) {
+            resolveAuditCheckpointKey({ requiredInProduction: true });
+        }
 
         const deleted = {
             checkpoints: deleteInBatches("session_checkpoints", "created_at < ?", cutoffs.sessionCutoff),

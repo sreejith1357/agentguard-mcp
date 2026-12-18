@@ -20,8 +20,22 @@ export interface AuditChainCheckpoint {
     updated_at: string;
 }
 
-export function resolveAuditCheckpointKey(): string {
-    return (process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY || process.env.AGENTGUARD_ADMIN_KEY || "").trim();
+export function resolveAuditCheckpointKey(options: { requiredInProduction?: boolean } = {}): string {
+    const auditKey = (process.env.AGENTGUARD_AUDIT_KEY || "").trim();
+    if (process.env.NODE_ENV === "production") {
+        if (!auditKey && options.requiredInProduction) {
+            throw new Error(
+                "AGENTGUARD_AUDIT_KEY must be configured in production to sign or verify audit checkpoints"
+            );
+        }
+        return auditKey;
+    }
+    return (
+        auditKey ||
+        process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY ||
+        process.env.AGENTGUARD_ADMIN_KEY ||
+        ""
+    ).trim();
 }
 
 export function computeAuditCheckpointHash(record: {
@@ -66,7 +80,15 @@ export function buildAuditChainCheckpoint(params: {
         pruned_count: params.pruned_count,
         updated_at,
     });
-    const key = params.signingKey !== undefined ? params.signingKey.trim() : resolveAuditCheckpointKey();
+    const key =
+        params.signingKey !== undefined
+            ? params.signingKey.trim()
+            : resolveAuditCheckpointKey({ requiredInProduction: true });
+    if (process.env.NODE_ENV === "production" && !key) {
+        throw new Error(
+            "AGENTGUARD_AUDIT_KEY must be configured in production to sign audit checkpoints"
+        );
+    }
     const hmac_signature = computeAuditCheckpointHmac(checkpoint_hash, key);
     return {
         id: "latest",
@@ -83,10 +105,17 @@ export function buildAuditChainCheckpoint(params: {
 
 export function verifyAuditChainCheckpoint(
     checkpoint: AuditChainCheckpoint,
-    signingKey: string = resolveAuditCheckpointKey()
+    signingKey?: string
 ): { valid: boolean; reason?: string } {
     if (!checkpoint.last_pruned_entry_hash || !checkpoint.checkpoint_hash) {
         return { valid: false, reason: "Missing checkpoint hash fields" };
+    }
+    const effectiveKey = signingKey !== undefined ? signingKey.trim() : resolveAuditCheckpointKey();
+    if (process.env.NODE_ENV === "production" && !effectiveKey) {
+        return {
+            valid: false,
+            reason: "AGENTGUARD_AUDIT_KEY must be configured in production to verify audit checkpoints",
+        };
     }
     const expectedHash = computeAuditCheckpointHash({
         prev_checkpoint_hash: checkpoint.prev_checkpoint_hash,
@@ -99,11 +128,11 @@ export function verifyAuditChainCheckpoint(
     if (checkpoint.checkpoint_hash !== expectedHash) {
         return { valid: false, reason: "Checkpoint hash mismatch" };
     }
-    if (checkpoint.hmac_signature) {
-        if (!signingKey) {
-            return { valid: false, reason: "Checkpoint HMAC signature present but signing key is unset" };
+    if (effectiveKey || process.env.NODE_ENV === "production") {
+        if (!checkpoint.hmac_signature) {
+            return { valid: false, reason: "Missing required checkpoint HMAC signature" };
         }
-        const expectedHmac = computeAuditCheckpointHmac(checkpoint.checkpoint_hash, signingKey);
+        const expectedHmac = computeAuditCheckpointHmac(checkpoint.checkpoint_hash, effectiveKey);
         if (!/^[0-9a-f]{64}$/i.test(checkpoint.hmac_signature)) {
             return { valid: false, reason: "Malformed checkpoint HMAC signature" };
         }
@@ -112,6 +141,8 @@ export function verifyAuditChainCheckpoint(
         if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
             return { valid: false, reason: "Checkpoint HMAC signature mismatch" };
         }
+    } else if (checkpoint.hmac_signature) {
+        return { valid: false, reason: "Checkpoint HMAC signature present but signing key is unset" };
     }
     return { valid: true };
 }
