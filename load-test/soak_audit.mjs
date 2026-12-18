@@ -81,6 +81,8 @@ async function run() {
             },
             stdio: ["ignore", "pipe", "pipe"],
         });
+        serverProc.stdout?.resume();
+        serverProc.stderr?.resume();
         await waitForHealth(baseUrl);
     }
 
