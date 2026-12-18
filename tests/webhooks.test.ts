@@ -98,7 +98,7 @@ describe("Webhook Security, Signing & Retries", () => {
             wh,
             "circuit.tripped",
             { tool_name: "stripe_api", failure_count: 5 },
-            { maxRetries: 3, retryDelaysMs: [10, 10], allowLoopback: true }
+            { maxRetries: 3, retryDelaysMs: [10, 10], allowLoopback: true, allowedPorts: [port] }
         );
 
         assert.equal(delivered, true);

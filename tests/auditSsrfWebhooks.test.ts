@@ -28,7 +28,13 @@ import {
     executeSSRFRequest,
     SSRFBlockError,
 } from "../src/utils/ssrfGuard.js";
-import { createWebhook, createWebhookAsync, deliverWebhookWithRetry, listWebhooks } from "../src/utils/webhookDispatcher.js";
+import {
+    createWebhook,
+    createWebhookAsync,
+    deliverWebhookWithRetry,
+    listWebhooks,
+    validateWebhookUrl,
+} from "../src/utils/webhookDispatcher.js";
 import { createTenant } from "../src/utils/apiKeyStore.js";
 
 describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
@@ -111,7 +117,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // Without trusted CA, TLS cert verification must reject self-signed cert
             await assert.rejects(
-                () => executeSSRFRequest(`https://pinned-tls.test:${tlsPort}/check`, { allowLoopback: true }),
+                () => executeSSRFRequest(`https://pinned-tls.test:${tlsPort}/check`, { allowLoopback: true, allowedPorts: [tlsPort] }),
                 (err: any) => err?.code === "DEPTH_ZERO_SELF_SIGNED_CERT"
             );
 
@@ -123,7 +129,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
                 dns.resolve4 = async () => ["127.0.0.1"];
                 dns.resolve6 = async () => [];
-                const res = await executeSSRFRequest("https://pinned-tls.test:${tlsPort}/check", { allowLoopback: true, captureBody: true });
+                const res = await executeSSRFRequest("https://pinned-tls.test:${tlsPort}/check", { allowLoopback: true, allowedPorts: [${tlsPort}], captureBody: true });
                 console.log(JSON.stringify(res));
                 `,
             ], { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } });
@@ -233,6 +239,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             // Proxy env vars must not divert pinned request
             const direct = await executeSSRFRequest(`http://127.0.0.1:${appPort}/direct`, {
                 allowLoopback: true,
+                allowedPorts: [appPort],
                 captureBody: true,
             });
             assert.equal(direct.body, "direct-ok");
@@ -240,13 +247,14 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // Max redirects enforced
             await assert.rejects(
-                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/hop1`, { allowLoopback: true, maxRedirects: 1 }),
+                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/hop1`, { allowLoopback: true, allowedPorts: [appPort], maxRedirects: 1 }),
                 /TOO_MANY_REDIRECTS/
             );
 
             // maxBodyBytes caps captured body
             const big = await executeSSRFRequest(`http://127.0.0.1:${appPort}/big`, {
                 allowLoopback: true,
+                allowedPorts: [appPort],
                 captureBody: true,
                 maxBodyBytes: 128,
             });
@@ -254,7 +262,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // timeoutMs triggers TIMEOUT error on stalled server
             await assert.rejects(
-                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/stall`, { allowLoopback: true, timeoutMs: 120 }),
+                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/stall`, { allowLoopback: true, allowedPorts: [appPort], timeoutMs: 120 }),
                 /TIMEOUT/
             );
         } finally {
@@ -304,7 +312,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 },
                 "circuit.tripped",
                 { tool: "test" },
-                { maxRetries: 2, retryDelaysMs: [5], allowLoopback: true }
+                { maxRetries: 2, retryDelaysMs: [5], allowLoopback: true, allowedPorts: [hookPort] }
             );
             assert.equal(ssrfBlocked, false);
 
@@ -316,7 +324,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 },
                 "circuit.tripped",
                 { tool: "test" },
-                { maxRetries: 1, allowLoopback: true }
+                { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
             );
             assert.equal(delivered, true);
             const parts = Object.fromEntries(receivedSig.split(",").map((s) => s.split("=")));
@@ -385,7 +393,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 `
                 import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
                 try {
-                    await executeSSRFRequest("https://127.0.0.1:${tlsPort}/start", { allowLoopback: true });
+                    await executeSSRFRequest("https://127.0.0.1:${tlsPort}/start", { allowLoopback: true, allowedPorts: [${tlsPort}, ${plainPort}] });
                     console.log("FOLLOWED_DOWNGRADE");
                 } catch (err) {
                     console.log(err.code || err.name || err.message);
@@ -461,6 +469,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         try {
             const capped = await executeSSRFRequest(`http://127.0.0.1:${port}/infinite`, {
                 allowLoopback: true,
+                allowedPorts: [port],
                 captureBody: true,
                 maxBodyBytes: 128,
                 timeoutMs: 1000,
@@ -473,6 +482,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 () =>
                     executeSSRFRequest(`http://127.0.0.1:${port}/trickle`, {
                         allowLoopback: true,
+                        allowedPorts: [port],
                         captureBody: true,
                         timeoutMs: 120,
                     }),
@@ -511,5 +521,33 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             () => resolveAndValidateTarget("0x7f000001"),
             (err: any) => err instanceof SSRFBlockError && err.category === "ipv4_loopback"
         );
+    });
+
+    it("AG-035: restricts outbound SSRF and webhook ports to 80 and 443 by default while allowing env or explicit overrides", async () => {
+        await assert.rejects(
+            () => executeSSRFRequest("http://93.184.216.34:22/"),
+            (err: any) => err instanceof SSRFBlockError && /PORT_BLOCKED/i.test(err.message)
+        );
+        await assert.rejects(
+            () => executeSSRFRequest("http://93.184.216.34:6379/"),
+            (err: any) => err instanceof SSRFBlockError && /PORT_BLOCKED/i.test(err.message)
+        );
+        assert.throws(
+            () => validateWebhookUrl("https://93.184.216.34:6379/hook"),
+            (err: any) => err instanceof SSRFBlockError && /PORT_BLOCKED/i.test(err.message)
+        );
+
+        const prevEnv = process.env.ALLOWED_HTTP_PORTS;
+        process.env.ALLOWED_HTTP_PORTS = "80,443,8080";
+        try {
+            assert.doesNotThrow(() => validateWebhookUrl("https://93.184.216.34:8080/hook"));
+            assert.throws(
+                () => validateWebhookUrl("https://93.184.216.34:9090/hook"),
+                (err: any) => err instanceof SSRFBlockError && /PORT_BLOCKED/i.test(err.message)
+            );
+        } finally {
+            if (prevEnv === undefined) delete process.env.ALLOWED_HTTP_PORTS;
+            else process.env.ALLOWED_HTTP_PORTS = prevEnv;
+        }
     });
 });

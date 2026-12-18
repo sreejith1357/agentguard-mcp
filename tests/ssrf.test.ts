@@ -288,6 +288,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                 // Bypass static category check for this specific mock domain test
                 const response = await executeSSRFRequest(`http://custom-safe-domain.org:${publicPort}/health`, {
                     allowLoopback: true,
+                    allowedPorts: [publicPort],
                 });
 
                 assert.equal(response.status, 200);
@@ -324,6 +325,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
             try {
                 const resp = await executeSSRFRequest(`http://127.0.0.1:${bouncePort}/start`, {
                     allowLoopback: true,
+                    allowedPorts: [bouncePort, targetPort],
                     captureBody: true,
                     headers: {
                         Authorization: "Bearer super-secret",

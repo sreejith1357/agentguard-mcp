@@ -12,7 +12,13 @@
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
-import { getSSRFBlockCategory, executeSSRFRequest, resolveAndValidateTarget, SSRFBlockError } from "./ssrfGuard.js";
+import {
+    getSSRFBlockCategory,
+    getAllowedOutboundPorts,
+    executeSSRFRequest,
+    resolveAndValidateTarget,
+    SSRFBlockError,
+} from "./ssrfGuard.js";
 
 export const ALLOWED_WEBHOOK_EVENTS = [
     "circuit.tripped",
@@ -48,7 +54,7 @@ export interface WebhookDeliveryRecord {
 /**
  * Validates a webhook URL against protocol and SSRF rules.
  */
-export function validateWebhookUrl(urlStr: string): URL {
+export function validateWebhookUrl(urlStr: string, allowedPorts?: number[]): URL {
     let parsed: URL;
     try {
         parsed = new URL(urlStr);
@@ -65,6 +71,16 @@ export function validateWebhookUrl(urlStr: string): URL {
         throw new SSRFBlockError(
             `Webhook URL host "${parsed.hostname}" is in a private/reserved range (${blockedCategory})`,
             blockedCategory,
+            parsed.hostname
+        );
+    }
+
+    const port = parsed.port ? parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
+    const allowedSet = getAllowedOutboundPorts(allowedPorts);
+    if (!allowedSet.has(port)) {
+        throw new SSRFBlockError(
+            `PORT_BLOCKED: Webhook port ${port} is not in allowed outbound ports [${[...allowedSet].join(", ")}]`,
+            "hostname_reserved",
             parsed.hostname
         );
     }
@@ -257,6 +273,7 @@ export interface WebhookDispatchOptions {
     maxRetries?: number;
     retryDelaysMs?: number[];
     allowLoopback?: boolean;
+    allowedPorts?: number[];
 }
 
 /**
@@ -294,6 +311,7 @@ export async function deliverWebhookWithRetry(
                 timeoutMs: 5000,
                 maxRedirects: 2,
                 allowLoopback: options.allowLoopback ?? false,
+                allowedPorts: options.allowedPorts,
             });
 
             const success = response.status >= 200 && response.status < 300;

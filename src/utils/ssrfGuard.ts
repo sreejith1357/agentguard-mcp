@@ -442,6 +442,22 @@ export interface SSRFRequestOptions {
     allowSchemeDowngrade?: boolean;
     captureBody?: boolean;
     maxBodyBytes?: number;
+    allowedPorts?: number[];
+}
+
+export function getAllowedOutboundPorts(override?: number[]): Set<number> {
+    if (override && override.length > 0) {
+        return new Set(override.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535));
+    }
+    const raw = process.env.ALLOWED_HTTP_PORTS || process.env.SSRF_ALLOWED_PORTS;
+    if (raw && raw.trim()) {
+        const parsed = raw
+            .split(",")
+            .map((s) => parseInt(s.trim(), 10))
+            .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+        if (parsed.length > 0) return new Set(parsed);
+    }
+    return new Set([80, 443]);
 }
 
 export interface SSRFResponse {
@@ -472,7 +488,10 @@ export async function executeSSRFRequest(
         allowSchemeDowngrade = false,
         captureBody = false,
         maxBodyBytes = 65536,
+        allowedPorts,
     } = options;
+
+    const allowedPortsSet = getAllowedOutboundPorts(allowedPorts);
 
     let currentUrlStr = targetUrlStr;
     let currentMethod = method.toUpperCase();
@@ -499,12 +518,20 @@ export async function executeSSRFRequest(
                 );
             }
 
-            // 1. DNS Pre-Resolution & Validation (throws immediately if ANY IP is blocked)
-            const validatedIps = await resolveAndValidateTarget(parsed.hostname, { allowLoopback });
-
             const isHttps = parsed.protocol === "https:";
             const defaultPort = isHttps ? 443 : 80;
             const port = parsed.port ? parseInt(parsed.port, 10) : defaultPort;
+            if (!allowedPortsSet.has(port)) {
+                throw new SSRFBlockError(
+                    `PORT_BLOCKED: Port ${port} is not in allowed outbound ports [${[...allowedPortsSet].join(", ")}]`,
+                    "hostname_reserved",
+                    parsed.hostname
+                );
+            }
+
+            // 1. DNS Pre-Resolution & Validation (throws immediately if ANY IP is blocked)
+            const validatedIps = await resolveAndValidateTarget(parsed.hostname, { allowLoopback });
+
             const pinnedIp = validatedIps[0] || parsed.hostname;
 
             // 2. Format request options for IP Pinning
