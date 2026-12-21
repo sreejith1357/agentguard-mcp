@@ -38,7 +38,8 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `PORT` | `3000` | Integer `[1, 65535]` | HTTP listen port. |
 | `NODE_ENV` | `"development"` | Standard Node env string | Affects stdio `tenantCtx.env`, production key checks (`AGENTGUARD_WEBHOOK_KEK`), and operational logging. |
 | `MCP_SERVER_POOL_MAX` | `64` | Integer `[1, 512]` | Maximum reusable stateless `McpServer` instances kept in memory pool (`acquireMcpServer` / `releaseMcpServer`). |
-| `MAX_SSE_SESSIONS` | `1000` | Integer `[1, 100000]` | Maximum concurrent legacy `/sse` sessions. |
+| `MAX_SSE_SESSIONS` | `1000` | Integer `[1, 100000]` | Maximum concurrent legacy `/sse` sessions globally. |
+| `MAX_SSE_SESSIONS_PER_TENANT` | `20` | Integer `[1, 10000]` | Maximum concurrent legacy `/sse` sessions per `tenant_id` (returns HTTP `503` beyond limit). |
 | `SSE_SESSION_IDLE_MS` | `1800000` *(30 min)* | Integer `[10000, 86400000]` | Idle timeout before stale `/sse` sessions are closed and pruned. |
 | `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Integer `[1000, 600000]` | Node `server.requestTimeout` in ms. |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | Integer `[1000, 120000]` | Node `server.keepAliveTimeout` in ms. |

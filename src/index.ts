@@ -837,6 +837,22 @@ app.get("/sse", enforceMcpAuth, async (req: Request, res: Response) => {
     }
     const identity: TenantIdentity | undefined = (req as any).tenantIdentity;
     const credentialId: string | undefined = (req as any).credentialId;
+    const maxSsePerTenant = parseEnvInt("MAX_SSE_SESSIONS_PER_TENANT", 20, 1, 10_000);
+    const tenantId = identity?.tenant_id || "default-tenant";
+    let activeForTenant = 0;
+    for (const existing of sseSessions.values()) {
+        if ((existing.identity?.tenant_id || "default-tenant") === tenantId) {
+            activeForTenant += 1;
+        }
+    }
+    if (activeForTenant >= maxSsePerTenant) {
+        res.status(503).json({
+            error: "TOO_MANY_TENANT_SSE_SESSIONS",
+            message: "Maximum active SSE session capacity per tenant reached.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
     const sseServer = createMcpServer();
     const transport = new SSEServerTransport("/messages", res);
     const now = Date.now();

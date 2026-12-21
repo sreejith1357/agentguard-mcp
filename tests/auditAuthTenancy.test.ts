@@ -1417,4 +1417,72 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             RepositoryFactory.getInstance().setBackend("sqlite");
         }
     });
+
+    it("enforces MAX_SSE_SESSIONS_PER_TENANT (default 20) returning 503 beyond limit while isolating other tenants", async () => {
+        const ts = Date.now();
+        const tidA = `sse-cap-a-${ts}`;
+        const tidB = `sse-cap-b-${ts}`;
+        createTenant({ tenant_id: tidA, name: "SSE Cap A", plan: "pro" });
+        createTenant({ tenant_id: tidB, name: "SSE Cap B", plan: "pro" });
+        const keyA = createApiKey({ tenant_id: tidA, name: "SSE Key A" });
+        const keyB = createApiKey({ tenant_id: tidB, name: "SSE Key B" });
+
+        const openStreams: Array<{ req: http.ClientRequest; res: http.IncomingMessage }> = [];
+        const openSse = (apiKey: string) =>
+            new Promise<{ status: number; req: http.ClientRequest; res: http.IncomingMessage }>(
+                (resolve, reject) => {
+                    const req = http.get(
+                        `${baseUrl}/sse`,
+                        { headers: { Authorization: `Bearer ${apiKey}`, Accept: "text/event-stream" } },
+                        (res) => resolve({ status: res.statusCode || 0, req, res })
+                    );
+                    req.on("error", reject);
+                }
+            );
+
+        try {
+            // Default MAX_SSE_SESSIONS_PER_TENANT is 20 -> 20 succeed
+            for (let i = 0; i < 20; i++) {
+                const conn = await openSse(keyA.key);
+                openStreams.push(conn);
+                assert.equal(conn.status, 200, `Expected SSE connection #${i + 1} to succeed with 200`);
+            }
+
+            // 21st connection for Tenant A returns 503
+            const overCap = await openSse(keyA.key);
+            openStreams.push(overCap);
+            assert.equal(
+                overCap.status,
+                503,
+                `Expected 21st Tenant A SSE connection to return 503, got ${overCap.status}`
+            );
+            overCap.res.resume();
+            overCap.req.destroy();
+
+            // Tenant B is unaffected and succeeds with 200
+            const connB = await openSse(keyB.key);
+            openStreams.push(connB);
+            assert.equal(connB.status, 200, "Expected Tenant B SSE connection to succeed");
+
+            // Closing one Tenant A stream frees a slot for Tenant A
+            const closedA = openStreams.shift()!;
+            closedA.res.destroy();
+            closedA.req.destroy();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const connAAfter = await openSse(keyA.key);
+            openStreams.push(connAAfter);
+            assert.equal(
+                connAAfter.status,
+                200,
+                "Expected Tenant A to reconnect after closing one SSE stream"
+            );
+        } finally {
+            for (const s of openStreams) {
+                s.res.destroy();
+                s.req.destroy();
+            }
+            await new Promise((r) => setTimeout(r, 30));
+        }
+    });
 });

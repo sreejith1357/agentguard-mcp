@@ -116,6 +116,7 @@ export const StartupEnvSchema = z
         PG_QUERY_TIMEOUT_MS: optionalBoundedInt(500, 300_000),
         HTTP_REQUEST_TIMEOUT_MS: optionalBoundedInt(1_000, 600_000),
         SHUTDOWN_GRACE_MS: optionalBoundedInt(0, 30_000),
+        MAX_SSE_SESSIONS_PER_TENANT: optionalBoundedInt(1, 10_000),
     })
     .superRefine((data, ctx) => {
         if (data.STORAGE_BACKEND === "postgres") {
