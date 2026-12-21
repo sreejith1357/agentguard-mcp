@@ -979,7 +979,7 @@ const CreateApiKeyBodySchema = z.object({
     name: z.string().min(1).max(128).optional(),
     expires_in_days: z.number().int().finite().min(1).max(3650).optional(),
     expires_at: z.string().max(64).optional(),
-    scopes: z.array(z.string().min(1).max(64)).max(32).optional(),
+    scopes: z.array(z.string().trim().min(1).max(64)).min(1).max(32).optional(),
 });
 
 const CreateWebhookBodySchema = z.object({

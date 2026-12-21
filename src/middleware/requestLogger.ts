@@ -35,10 +35,12 @@ function extractRpcCalls(body: unknown): ExtractedRpcBatch {
 }
 
 /**
- * Checks whether `scopes` allows `toolName`. Empty/undefined scopes allow all tools.
+ * Checks whether `scopes` allows `toolName`.
+ * `undefined` means unrestricted access; an explicit empty array `[]` grants no access.
  */
 export function isToolAllowedByScopes(scopes: string[] | undefined, toolName: string): boolean {
-    if (!scopes || scopes.length === 0) return true;
+    if (scopes === undefined) return true;
+    if (scopes.length === 0) return false;
     if (scopes.includes("*")) return true;
     return scopes.includes(toolName);
 }
@@ -65,12 +67,13 @@ export async function enforceHttpMcpGovernance(
     const tenantId = tenantCtx.tenant_id;
 
     // 1. Enforce per-key tool scopes for every tools/call in single or batch request
-    if (tenantCtx?.scopes && tenantCtx.scopes.length > 0 && toolCallNames.length > 0) {
+    if (Array.isArray(tenantCtx?.scopes) && toolCallNames.length > 0) {
         const disallowed = toolCallNames.filter((name) => !isToolAllowedByScopes(tenantCtx.scopes, name));
         if (disallowed.length > 0) {
+            const allowedLabel = tenantCtx.scopes.length > 0 ? tenantCtx.scopes.join(", ") : "(none)";
             res.status(403).json({
                 error: "FORBIDDEN_SCOPE",
-                message: `API key is not authorized to invoke tool(s): ${[...new Set(disallowed)].join(", ")}. Allowed scopes: ${tenantCtx.scopes.join(", ")}`,
+                message: `API key is not authorized to invoke tool(s): ${[...new Set(disallowed)].join(", ")}. Allowed scopes: ${allowedLabel}`,
                 timestamp: new Date().toISOString(),
             });
             return { allowed: false, toolCallNames };

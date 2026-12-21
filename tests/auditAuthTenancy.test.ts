@@ -949,4 +949,51 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             t.mock.timers.reset();
         }
     });
+
+    it("rejects empty scopes arrays at key creation (400) and treats stored empty scopes [] as no access", async () => {
+        const db = (await import("../src/db/schema.js")).default;
+        const { createTenant, createApiKey, verifyApiKey, clearApiKeyCache } = await import("../src/utils/apiKeyStore.js");
+        const { isToolAllowedByScopes } = await import("../src/middleware/requestLogger.js");
+
+        assert.equal(isToolAllowedByScopes([], "get_circuit_state"), false, "Empty scope list must deny all tools");
+        assert.equal(isToolAllowedByScopes(undefined, "get_circuit_state"), true, "Omitted scopes mean full access");
+
+        const tid = `empty-scope-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Empty Scope Corp", plan: "free" });
+        assert.throws(() => createApiKey({ tenant_id: tid, name: "Bad Empty", scopes: [] }));
+
+        // HTTP /admin/api-keys rejects scopes: [] with 400
+        const badRes = await fetch(`${baseUrl}/admin/api-keys`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${ADMIN_KEY}` },
+            body: JSON.stringify({ tenant_id: tid, name: "Empty Array Key", scopes: [] }),
+        });
+        assert.equal(badRes.status, 400);
+
+        // Legacy DB row with stored scopes_json = "[]" must verify as [] and be denied on /mcp (403 FORBIDDEN_SCOPE)
+        const legacyKey = createApiKey({ tenant_id: tid, name: "Legacy Stored Empty" });
+        db.prepare("UPDATE api_keys SET scopes_json = '[]' WHERE id = ?").run(legacyKey.id);
+        clearApiKeyCache();
+
+        const verified = verifyApiKey(legacyKey.key);
+        assert.deepEqual(verified?.scopes, []);
+
+        const mcpDeny = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${legacyKey.key}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "svc" } },
+            }),
+        });
+        assert.equal(mcpDeny.status, 403);
+        const denyJson = (await mcpDeny.json()) as any;
+        assert.equal(denyJson.error, "FORBIDDEN_SCOPE");
+    });
 });

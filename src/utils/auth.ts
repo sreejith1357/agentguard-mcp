@@ -266,7 +266,7 @@ function finishTokenAuth(
                 rate_limit: dbKeyCtx.monthly_quota,
                 plan: dbKeyCtx.plan,
                 monthly_quota: dbKeyCtx.monthly_quota,
-                ...(dbKeyCtx.scopes && dbKeyCtx.scopes.length > 0 ? { scopes: dbKeyCtx.scopes } : {}),
+                ...(dbKeyCtx.scopes !== null ? { scopes: dbKeyCtx.scopes } : {}),
             },
         };
     }

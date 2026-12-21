@@ -111,12 +111,13 @@ export function hashApiKey(rawKey: string): string {
 }
 
 function parseScopes(raw: string | null | undefined): string[] | null {
-    if (!raw) return null;
+    if (raw === null || raw === undefined || raw === "") return null;
     try {
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) && parsed.length > 0 ? parsed.map(String) : null;
+        if (!Array.isArray(parsed)) return null;
+        return parsed.map((s) => String(s).trim()).filter(Boolean);
     } catch {
-        return null;
+        return [];
     }
 }
 
@@ -241,11 +242,17 @@ function prepareNewApiKey(params: {
         expiresAt = new Date(Date.now() + params.expires_in_days * 24 * 60 * 60 * 1000).toISOString();
     }
 
-    const cleanScopes =
-        Array.isArray(params.scopes) && params.scopes.length > 0
-            ? params.scopes.map((s) => s.trim()).filter(Boolean)
-            : null;
-    const scopesJson = cleanScopes && cleanScopes.length > 0 ? JSON.stringify(cleanScopes) : null;
+    let cleanScopes: string[] | null = null;
+    if (params.scopes !== undefined) {
+        if (!Array.isArray(params.scopes)) {
+            throw new Error("scopes must be an array of non-empty tool names.");
+        }
+        cleanScopes = params.scopes.map((s) => s.trim()).filter(Boolean);
+        if (cleanScopes.length === 0) {
+            throw new Error("scopes array cannot be empty; omit scopes for unrestricted access or provide at least one tool scope.");
+        }
+    }
+    const scopesJson = cleanScopes ? JSON.stringify(cleanScopes) : null;
 
     return { rawKey, keyHash, prefix, id, createdAt, keyName, expiresAt, cleanScopes, scopesJson };
 }
