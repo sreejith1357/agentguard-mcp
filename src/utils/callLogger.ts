@@ -13,6 +13,17 @@ import { incrementMonthlyCountCache } from "./rateLimiter.js";
 import type { CallLogMode } from "./validation.js";
 
 let sampledSuccessCounter = 0;
+let callLogFailuresTotal = 0;
+
+/** Increment in-memory counter for failed call log persistence attempts. */
+export function incrementCallLogFailuresTotal(): void {
+    callLogFailuresTotal += 1;
+}
+
+/** Return total failed call log persistence attempts since process start. */
+export function getCallLogFailuresTotal(): number {
+    return callLogFailuresTotal;
+}
 
 /**
  * Resolves `CALL_LOG_MODE` (`full` | `sampled` | `failures`), defaulting to `"sampled"`.
@@ -70,11 +81,15 @@ export function logCall(params: LogCallParams): void {
             month_key,
         });
         if (res instanceof Promise) {
-            res.catch((err) => console.error("[AgentGuard] Call logging error:", err));
+            res.catch((err) => {
+                incrementCallLogFailuresTotal();
+                console.error("[AgentGuard] Call logging error:", err);
+            });
         }
 
         incrementMonthlyCountCache(params.tenant_id, month_key);
     } catch (error) {
+        incrementCallLogFailuresTotal();
         console.error("[AgentGuard] Call logging error:", error);
     }
 }
@@ -96,6 +111,7 @@ export async function logCallAsync(params: LogCallParams): Promise<void> {
         });
         incrementMonthlyCountCache(params.tenant_id, month_key);
     } catch (error) {
+        incrementCallLogFailuresTotal();
         console.error("[AgentGuard] Call logging error:", error);
     }
 }
@@ -197,6 +213,9 @@ function formatPrometheusText(
         "# TYPE agentguard_mcp_calls_total counter",
         `agentguard_mcp_calls_total{status="success"} ${stats.successful_calls}`,
         `agentguard_mcp_calls_total{status="error"} ${stats.failed_calls}`,
+        "# HELP agentguard_call_log_failures_total Total failed tool call log persistence attempts",
+        "# TYPE agentguard_call_log_failures_total counter",
+        `agentguard_call_log_failures_total ${callLogFailuresTotal}`,
         "# HELP agentguard_mcp_response_time_ms Tool call response latency in milliseconds",
         "# TYPE agentguard_mcp_response_time_ms gauge",
         `agentguard_mcp_response_time_ms{quantile="0.5"} ${stats.p50_response_time_ms}`,

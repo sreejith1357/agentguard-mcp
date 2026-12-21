@@ -8,7 +8,7 @@
  */
 
 import type { Request, Response } from "express";
-import { logCallAsync } from "../utils/callLogger.js";
+import { incrementCallLogFailuresTotal, logCallAsync } from "../utils/callLogger.js";
 import { checkTenantRateLimitAsync } from "../utils/rateLimiter.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js";
@@ -162,7 +162,9 @@ export function attachMcpCallTelemetry(
                     success: false,
                     response_time_ms: responseTime,
                     error_code: `HTTP_${res.statusCode}`,
-                }).catch(() => {});
+                }).catch(() => {
+                    incrementCallLogFailuresTotal();
+                });
             }
         }
     });

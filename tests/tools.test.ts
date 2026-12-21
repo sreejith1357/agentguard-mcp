@@ -1100,4 +1100,52 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(loopRes.loop_detected, true);
         assert.equal(loopRes.loop_type, "oscillation");
     });
+
+    it("never fails or alters a tool result when logCallAsync fails, incrementing agentguard_call_log_failures_total", async () => {
+        const repo = RepositoryFactory.getInstance().getControlPlaneRepository();
+        const origInsertCallLog = repo.insertCallLog.bind(repo);
+        const callLoggerMod: any = await import("../src/utils/callLogger.js");
+
+        const beforeRes = await fetch(`${baseUrl}/admin/metrics`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(beforeRes.status, 200);
+        const beforeText = await beforeRes.text();
+        assert.match(beforeText, /agentguard_call_log_failures_total\s+\d+/);
+        const beforeCount = Number(
+            beforeText.match(/agentguard_call_log_failures_total\s+(\d+)/)?.[1] ?? "0"
+        );
+
+        repo.insertCallLog = () => {
+            throw new Error("Simulated SQLite write lock during call logging");
+        };
+
+        try {
+            const toolOut = await callTool("detect_anomaly", {
+                value: 15,
+                metric_name: "log_fail_resilience",
+                baseline: [10, 12, 14, 16, 18],
+            });
+            assert.equal(toolOut.anomaly_detected, false);
+            assert.equal(toolOut.error, undefined);
+
+            const toolOut2 = await callTool("get_circuit_state", { tool_name: "svc-log-fail-check" });
+            assert.equal(toolOut2.state, "CLOSED");
+        } finally {
+            repo.insertCallLog = origInsertCallLog;
+        }
+
+        const afterRes = await fetch(`${baseUrl}/admin/metrics`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(afterRes.status, 200);
+        const afterText = await afterRes.text();
+        const afterCount = Number(afterText.match(/agentguard_call_log_failures_total\s+(\d+)/)?.[1] ?? "0");
+        assert.equal(
+            afterCount,
+            beforeCount + 2,
+            `Expected agentguard_call_log_failures_total to increment by 2, got ${beforeCount} -> ${afterCount}`
+        );
+        assert.equal(typeof callLoggerMod.getCallLogFailuresTotal, "function");
+    });
 });

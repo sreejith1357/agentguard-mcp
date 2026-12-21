@@ -56,6 +56,7 @@ import {
     getAllTenantsStatsAsync,
     getMonthlyUsageSummaryAsync,
     getPrometheusMetricsAsync,
+    incrementCallLogFailuresTotal,
     logCallAsync,
 } from "./utils/callLogger.js";
 import { checkTenantRateLimitAsync } from "./utils/rateLimiter.js";
@@ -120,6 +121,14 @@ export const REGISTERED_TOOLS = [
 // ---------------------------------------------------------------------------
 
 function wrapMcpServerGovernance(mcp: McpServer): void {
+    const safeLogCall = async (params: Parameters<typeof logCallAsync>[0]): Promise<void> => {
+        try {
+            await logCallAsync(params);
+        } catch (err) {
+            incrementCallLogFailuresTotal();
+            console.error("[AgentGuard] Governance call logging error:", err);
+        }
+    };
     const origRegisterTool = mcp.registerTool.bind(mcp) as (...args: any[]) => any;
     (mcp as any).registerTool = (name: string, config: any, cb: (...cbArgs: any[]) => Promise<any>) => {
         const governedCb = async (...cbArgs: any[]) => {
@@ -129,7 +138,7 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
             // Non-HTTP transports (e.g. stdio) enforce scopes, rate limits, and quotas per tool call here
             if (!ctx.httpIngressChecked) {
                 if (!isToolAllowedByScopes(ctx.scopes, name)) {
-                    await logCallAsync({
+                    await safeLogCall({
                         tenant_id: ctx.tenant_id,
                         project_id: ctx.project_id,
                         env: ctx.env,
@@ -169,7 +178,7 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                         rateLimitCheck.reason === "store_unavailable"
                             ? "RATE_LIMIT_STORE_UNAVAILABLE"
                             : "TOO_MANY_REQUESTS";
-                    await logCallAsync({
+                    await safeLogCall({
                         tenant_id: ctx.tenant_id,
                         project_id: ctx.project_id,
                         env: ctx.env,
@@ -227,7 +236,7 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                 if (ctx.toolCallsLogged !== undefined) {
                     ctx.toolCallsLogged += 1;
                 }
-                await logCallAsync({
+                await safeLogCall({
                     tenant_id: ctx.tenant_id,
                     project_id: ctx.project_id,
                     env: ctx.env,
