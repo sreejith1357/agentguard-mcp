@@ -44,7 +44,6 @@ import {
     isDevLocalhostAllowed,
     isDevModeWithoutKeys,
     safeCredentialEqual,
-    setRequireExplicitTenantContext,
     setServerListenHost,
     tenantContextStorage,
     verifyAdminKey,
@@ -388,9 +387,6 @@ export function createMcpServer(): McpServer {
 }
 
 const server = createMcpServer();
-if (!(process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio")) {
-    setRequireExplicitTenantContext(true);
-}
 
 // ---------------------------------------------------------------------------
 // Express HTTP Application Setup
@@ -1539,7 +1535,6 @@ async function startHttpMode(): Promise<void> {
     const startupEnv = validateStartupEnv(process.env);
     warnUnprotectedSecurityKeys(process.env);
     assertDistinctAuthKeys();
-    setRequireExplicitTenantContext(true);
     const repoFactory = RepositoryFactory.getInstance();
     await repoFactory.initialize();
     await ensureStartupTenantSeeded("default-tenant");

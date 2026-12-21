@@ -47,7 +47,7 @@ import {
 import { parseEnvInt } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
-import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
+import { resolveTenantScope } from "../utils/auth.js";
 import { CheckpointLimitError, MAX_CHECKPOINTS, getMaxCheckpointsPerSession, recordSessionEviction } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
@@ -1745,9 +1745,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
     }
 
     async queryHistory(options: QueryHistoryOptions): Promise<QueryHistoryResult> {
-        const ctx = getTenantContext();
-        const tid = options.tenant_id ?? ctx.tenant_id;
-        const pid = options.project_id ?? ctx.project_id;
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(options.tenant_id, options.project_id);
         const {
             session_id,
             limit = 50,

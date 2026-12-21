@@ -179,22 +179,16 @@ export class MissingTenantContextError extends Error {
     }
 }
 
-let requireExplicitTenantContext = false;
-
-/** Enables fail-closed behavior for getTenantContext() in HTTP server mode. */
-export function setRequireExplicitTenantContext(enabled: boolean): void {
-    requireExplicitTenantContext = enabled;
-}
-
 /**
  * Returns the active TenantIdentity for the current async execution context.
+ * Always requires explicit AsyncLocalStorage tenant context unless running on stdio transport (`--stdio` or `MCP_TRANSPORT=stdio`).
  */
 export function getTenantContext(): TenantIdentity {
     const active = tenantContextStorage.getStore();
     if (active) return active;
 
     const isStdio = process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio";
-    if (requireExplicitTenantContext && !isStdio) {
+    if (!isStdio) {
         throw new MissingTenantContextError();
     }
 

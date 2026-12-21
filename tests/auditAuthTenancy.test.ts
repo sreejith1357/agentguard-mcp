@@ -311,8 +311,33 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.ok(parB.entries.every((e: any) => e.content.startsWith("only-B-")));
     });
 
-    it("AG-001: fails closed with MissingTenantContextError in HTTP mode, allows default-tenant only in --stdio, and isolates two tenants", async () => {
-        // HTTP app loaded -> non-stdio getTenantContext() fails closed by default without needing startHttpMode()
+    it("AG-001: fails closed with MissingTenantContextError in HTTP mode, allows default-tenant only in --stdio, removes global toggle, and isolates two tenants", async () => {
+        const { execFileSync } = await import("node:child_process");
+        assert.equal(
+            "setRequireExplicitTenantContext" in authMod,
+            false,
+            "Global setRequireExplicitTenantContext toggle must be removed"
+        );
+
+        // Fresh process importing auth.ts directly (without src/index.ts side effects) must still fail closed
+        execFileSync(
+            process.execPath,
+            [
+                "--import",
+                "tsx",
+                "--input-type=module",
+                "-e",
+                `import assert from "node:assert/strict";
+                 import { getTenantContext } from "./src/utils/auth.js";
+                 assert.throws(() => getTenantContext(), (err) => err?.name === "MissingTenantContextError");`,
+            ],
+            {
+                env: { ...process.env, MCP_TRANSPORT: "" },
+                encoding: "utf8",
+            }
+        );
+
+        // non-stdio getTenantContext() fails closed by default
         assert.throws(
             () => authMod.getTenantContext(),
             (err: any) => err?.name === "MissingTenantContextError"

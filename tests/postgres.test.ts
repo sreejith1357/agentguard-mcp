@@ -151,20 +151,20 @@ describe("PostgreSQL Repository Implementation", () => {
         const { pool, queries } = createMockPool();
         const cbRepo = new PostgresCircuitBreakerRepository(pool);
 
-        await cbRepo.upsert("stripe", { state: "OPEN", failure_count: 5, last_error: "502" });
+        await cbRepo.upsert("stripe", { state: "OPEN", failure_count: 5, last_error: "502" }, "default-tenant", "default-project");
         cbRepo.clearCache();
-        const fetched = await cbRepo.get("stripe");
+        const fetched = await cbRepo.get("stripe", "default-tenant", "default-project");
         assert.equal(fetched?.state, "OPEN");
         assert.equal(fetched?.last_error, "502");
         assert.ok(queries.some((q) => q.text.includes("ON CONFLICT (tenant_id, project_id, name)")));
 
         const baseRepo = new PostgresBaselineRepository(pool);
-        await baseRepo.recordObservation("api.ms", 45);
-        await baseRepo.upsert("api.ms", { ema_mean: 45, observation_count: 1, status: "learning" });
+        await baseRepo.recordObservation("api.ms", 45, "default-tenant", "default-project");
+        await baseRepo.upsert("api.ms", { ema_mean: 45, observation_count: 1, status: "learning" }, "default-tenant", "default-project");
         baseRepo.clearCache();
-        const b = await baseRepo.get("api.ms");
+        const b = await baseRepo.get("api.ms", "default-tenant", "default-project");
         assert.equal(b?.ema_mean, 45);
-        assert.equal(await baseRepo.getObservationCount("api.ms"), 1);
+        assert.equal(await baseRepo.getObservationCount("api.ms", "default-tenant", "default-project"), 1);
     });
 
     it("executes recursive CTE lineage queries on PostgresCausalTraceRepository", async () => {
@@ -176,16 +176,16 @@ describe("PostgreSQL Repository Implementation", () => {
             checkpoint_type: "reasoning",
             content: "Root",
             created_at: "2026-01-01T00:00:00Z",
-        });
+        }, "default-tenant", "default-project");
         await traceRepo.append("pg-sess", {
             id: "cp-2",
             parent_checkpoint_id: "cp-1",
             checkpoint_type: "error",
             content: "Failed",
             created_at: "2026-01-01T00:01:00Z",
-        });
+        }, "default-tenant", "default-project");
 
-        const lineage = await traceRepo.getLineageForFailures("pg-sess", ["cp-2"]);
+        const lineage = await traceRepo.getLineageForFailures("pg-sess", ["cp-2"], "default-tenant", "default-project");
         assert.equal(lineage.length, 2);
         assert.ok(queries.some((q) => q.text.includes("WITH RECURSIVE lineage")));
     });

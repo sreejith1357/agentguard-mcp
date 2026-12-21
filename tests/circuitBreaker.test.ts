@@ -6,11 +6,19 @@ import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { circuitBreakerTools } from "../src/tools/circuitBreaker.js";
+import { tenantContextStorage } from "../src/utils/auth.js";
 import {
     upsertCircuitAsync,
     getCircuitAsync,
     tryTransitionOpenToHalfOpenAsync,
 } from "../src/utils/circuitStore.js";
+
+const TEST_TENANT = {
+    tenant_id: "default-tenant",
+    project_id: "default-project",
+    env: "development",
+    rate_limit: 10000,
+};
 
 describe("Circuit Breaker State Machine & Configuration", () => {
     const origThresh = process.env.CIRCUIT_FAILURE_THRESHOLD;
@@ -37,13 +45,15 @@ describe("Circuit Breaker State Machine & Configuration", () => {
             },
         } as unknown as McpServer;
         circuitBreakerTools(mockServer);
-        return async (name: string, args: any) => {
-            const res = await handlers.get(name)!(args);
-            return JSON.parse(res.content[0].text);
-        };
+        return async (name: string, args: any) =>
+            tenantContextStorage.run(TEST_TENANT, async () => {
+                const res = await handlers.get(name)!(args);
+                return JSON.parse(res.content[0].text);
+            });
     }
 
-    it("reads CIRCUIT_FAILURE_THRESHOLD and transitions CLOSED -> OPEN -> HALF_OPEN -> CLOSED", async () => {
+    it("reads CIRCUIT_FAILURE_THRESHOLD and transitions CLOSED -> OPEN -> HALF_OPEN -> CLOSED", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         process.env.CIRCUIT_FAILURE_THRESHOLD = "2";
         process.env.CIRCUIT_COOLDOWN_SECONDS = "10";
         const call = createToolCaller();
@@ -83,9 +93,10 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         const r3 = await call("report_tool_result", { tool_name: toolName, success: true });
         assert.equal(r3.current_state, "CLOSED");
         assert.equal(r3.action_taken, "circuit_closed");
-    });
+    }));
 
-    it("reopens stale HALF_OPEN probes after CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS", async () => {
+    it("reopens stale HALF_OPEN probes after CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         process.env.CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS = "5";
         const call = createToolCaller();
         const toolName = `cb_stale_ho_${Date.now()}`;
@@ -99,9 +110,10 @@ describe("Circuit Breaker State Machine & Configuration", () => {
 
         const state = await call("get_circuit_state", { tool_name: toolName, check_cooldown: true });
         assert.equal(state.state, "OPEN");
-    });
+    }));
 
-    it("preserves historical success_count on manual reset by default", async () => {
+    it("preserves historical success_count on manual reset by default", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         const call = createToolCaller();
         const toolName = `cb_reset_${Date.now()}`;
 
@@ -115,9 +127,10 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         assert.equal(resetRes.reset, true);
         assert.equal(resetRes.current_state, "CLOSED");
         assert.equal(resetRes.success_count_preserved, 42);
-    });
+    }));
 
-    it("requires CIRCUIT_SUCCESS_THRESHOLD consecutive successes in HALF_OPEN even with prior success_count", async () => {
+    it("requires CIRCUIT_SUCCESS_THRESHOLD consecutive successes in HALF_OPEN even with prior success_count", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         process.env.CIRCUIT_SUCCESS_THRESHOLD = "3";
         const call = createToolCaller();
         const toolName = `cb_ho_multi_${Date.now()}`;
@@ -140,9 +153,10 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         const s3 = await call("report_tool_result", { tool_name: toolName, success: true });
         assert.equal(s3.current_state, "CLOSED");
         assert.equal(s3.action_taken, "circuit_closed");
-    });
+    }));
 
-    it("does not skip or reset failure tracking when error_message contains SQL keywords", async () => {
+    it("does not skip or reset failure tracking when error_message contains SQL keywords", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         process.env.CIRCUIT_FAILURE_THRESHOLD = "2";
         const call = createToolCaller();
         const toolName = `cb_sql_err_${Date.now()}`;
@@ -162,9 +176,10 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         });
         assert.equal(f2.failure_count, 2);
         assert.equal(f2.current_state, "OPEN");
-    });
+    }));
 
-    it("elects only a single atomic HALF_OPEN probe under concurrent cooldown transitions", async () => {
+    it("elects only a single atomic HALF_OPEN probe under concurrent cooldown transitions", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
         const toolName = `cb_atomic_probe_${Date.now()}`;
         const past = new Date(Date.now() - 120_000).toISOString();
         await upsertCircuitAsync(toolName, {
@@ -181,6 +196,6 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         assert.equal(transitionedCount, 1);
         const current = await getCircuitAsync(toolName);
         assert.equal(current?.state, "HALF_OPEN");
-    });
+    }));
 });
 

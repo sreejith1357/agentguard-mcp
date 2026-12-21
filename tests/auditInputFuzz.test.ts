@@ -21,7 +21,7 @@ import { scanForPromptInjection } from "../src/utils/injectionDetector.js";
 import * as validateMod from "../src/tools/validateToolResponse.js";
 import { validateToolResponseTool } from "../src/tools/validateToolResponse.js";
 import { safeNumericSchema } from "../src/utils/validation.js";
-import { isAllowedLocalHostHeader, isAllowedLocalOriginHeader } from "../src/utils/auth.js";
+import { isAllowedLocalHostHeader, isAllowedLocalOriginHeader, tenantContextStorage } from "../src/utils/auth.js";
 import db from "../src/db/schema.js";
 
 describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
@@ -29,42 +29,45 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         const traceRepo = getCausalTraceRepository();
         const cpRepo = getControlPlaneRepository();
 
-        await fc.assert(
-            fc.asyncProperty(
-                fc.oneof(
-                    fc.string(),
-                    fc.constant("' OR 1=1 --"),
-                    fc.constant("'; DROP TABLE tenants; --"),
-                    fc.constant("x') UNION SELECT 1,2,3 --"),
-                    fc.constant("%' AND 1=0 --")
+        await tenantContextStorage.run(
+            { tenant_id: "default-tenant", project_id: "default-project", env: "development", rate_limit: 10000 },
+            async () => fc.assert(
+                fc.asyncProperty(
+                    fc.oneof(
+                        fc.string(),
+                        fc.constant("' OR 1=1 --"),
+                        fc.constant("'; DROP TABLE tenants; --"),
+                        fc.constant("x') UNION SELECT 1,2,3 --"),
+                        fc.constant("%' AND 1=0 --")
+                    ),
+                    fc.array(fc.string({ maxLength: 64 }), { maxLength: 12 }),
+                    async (maliciousStr, maliciousIds) => {
+                        const hist = await traceRepo.queryHistory({
+                            session_id: maliciousStr || "s",
+                            checkpoint_type: maliciousStr || undefined,
+                            tenant_id: maliciousStr || undefined,
+                            limit: 10,
+                        });
+                        assert.ok(Array.isArray(hist.entries));
+
+                        const lineage = await traceRepo.getLineageForFailures(
+                            maliciousStr || "s",
+                            maliciousIds,
+                            "default-tenant",
+                            "default-project"
+                        );
+                        assert.ok(Array.isArray(lineage));
+
+                        const logs = await cpRepo.listAdminAuditLogs({
+                            limit: 10,
+                            action: maliciousStr || undefined,
+                            tenant_id: maliciousStr || undefined,
+                        });
+                        assert.ok(Array.isArray(logs));
+                    }
                 ),
-                fc.array(fc.string({ maxLength: 64 }), { maxLength: 12 }),
-                async (maliciousStr, maliciousIds) => {
-                    const hist = await traceRepo.queryHistory({
-                        session_id: maliciousStr || "s",
-                        checkpoint_type: maliciousStr || undefined,
-                        tenant_id: maliciousStr || undefined,
-                        limit: 10,
-                    });
-                    assert.ok(Array.isArray(hist.entries));
-
-                    const lineage = await traceRepo.getLineageForFailures(
-                        maliciousStr || "s",
-                        maliciousIds,
-                        "default-tenant",
-                        "default-project"
-                    );
-                    assert.ok(Array.isArray(lineage));
-
-                    const logs = await cpRepo.listAdminAuditLogs({
-                        limit: 10,
-                        action: maliciousStr || undefined,
-                        tenant_id: maliciousStr || undefined,
-                    });
-                    assert.ok(Array.isArray(logs));
-                }
-            ),
-            { numRuns: 60 }
+                { numRuns: 60 }
+            )
         );
 
         // Verify tenants table still intact after fuzzing
