@@ -72,7 +72,7 @@ AgentGuard MCP Server operates as an **advisory** MCP governance server and mult
 | --- | --- | --- |
 | Tenant API key or `AGENTGUARD_API_KEY` accessing `/admin/*` | `/admin/*` authenticates exclusively against `AGENTGUARD_ADMIN_KEY`; tenant keys and `AGENTGUARD_API_KEY` are always rejected | `src/utils/auth.ts` |
 | Scoped API key executing restricted MCP tools or bypassing via batch/SSE | Tool-level scopes enforced uniformly per individual tool invocation on `/mcp` single calls, JSON-RPC batches, and SSE `/messages` | `src/index.ts`, `src/utils/auth.ts` |
-| Unintended cross-tenant master key override | `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` can be set to `"false"` to disable `X-Tenant-ID` header switching for `AGENTGUARD_API_KEY` | `src/utils/auth.ts` |
+| Unintended cross-tenant master key override | `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` defaults to `"false"`, pinning `AGENTGUARD_API_KEY` to `default-tenant` unless `"true"` is explicitly opted into | `src/utils/auth.ts` |
 
 ---
 

@@ -16,7 +16,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `AGENTGUARD_AUDIT_CHECKPOINT_KEY` | *(legacy non-prod alias)* | Non-empty secret string | Non-production fallback alias for `AGENTGUARD_AUDIT_KEY`. |
 | `AGENTGUARD_API_KEY` | *(unset)* | Non-empty string | Single-instance master MCP key for `/mcp`, `/sse`, `/messages`. Refused if equal to `AGENTGUARD_ADMIN_KEY`. |
 | `AGENTGUARD_DEV_MODE` | `"false"` | `"true"` \| `"false"` | Enables unauthenticated local dev access **only** when keys are unset and bound strictly to loopback (`127.0.0.1` / `localhost` / `::1`) with local `Host`/`Origin` validation. |
-| `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` | `"true"` | `"true"` \| `"false"` | Controls whether callers using `AGENTGUARD_API_KEY` may scope requests with `X-Tenant-ID` / `X-Project-ID`. Set `"false"` to pin master key to `default-tenant`. |
+| `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` | `"false"` | `"true"` \| `"false"` | Controls whether callers using `AGENTGUARD_API_KEY` may scope requests via `tenant_id:project_id:env:key` prefixes. Defaults to `"false"` (pinned to `default-tenant`); set `"true"` only if intentionally delegating multi-tenant scoping to a trusted gateway. |
 | `AGENTGUARD_WEBHOOK_KEK` | *(unset)* | Non-empty secret string | AES-256-GCM Key Encryption Key for encrypting `webhooks.secret` at rest. |
 | `AGENTGUARD_WEBHOOK_PREVIOUS_KEK` | *(unset)* | Non-empty secret string | Optional previous KEK consulted as read fallback during rolling webhook key rotation (`KEK_1 -> KEK_2`). |
 | `AGENTGUARD_WEBHOOK_SECRET_KEY` | *(unset)* | Non-empty secret string | Legacy fallback alias for `AGENTGUARD_WEBHOOK_KEK` if `AGENTGUARD_WEBHOOK_KEK` is unset. |

@@ -272,7 +272,7 @@ function finishTokenAuth(
     }
 
     if (envApiKey !== "" && safeTokenEqual(tokenKey, envApiKey)) {
-        const allowTenantOverride = process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE !== "false";
+        const allowTenantOverride = process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE === "true";
         const resolvedTenantId = allowTenantOverride && customTenantId ? customTenantId : "default-tenant";
         const resolvedProjectId = allowTenantOverride ? customProjectId : "default-project";
         const resolvedEnv = allowTenantOverride ? customEnv : "production";

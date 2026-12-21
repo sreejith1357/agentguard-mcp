@@ -206,9 +206,10 @@ describe("Authentication & API Key Hardening", () => {
         assert.equal(authenticateRequest(validIpv6Req).authenticated, true);
     });
 
-    it("supports colon-containing keys and honors AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE=false", () => {
+    it("supports colon-containing keys and defaults AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE to false", () => {
         process.env.AGENTGUARD_ADMIN_KEY = "adm:one:two:three";
         process.env.AGENTGUARD_API_KEY = "api:with:many:colons";
+        delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
 
         assert.equal(verifyAdminKey("Bearer adm:one:two:three"), true);
         const colonReq = {
@@ -219,14 +220,20 @@ describe("Authentication & API Key Hardening", () => {
         assert.equal(colonRes.authenticated, true);
         assert.equal(colonRes.identity?.tenant_id, "default-tenant");
 
-        process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = "false";
         const overrideReq = {
             headers: { authorization: "Bearer tenant-spoof:proj1:production:api:with:many:colons" },
             socket: { localAddress: "0.0.0.0" },
         } as unknown as Request;
-        const lockedRes = authenticateRequest(overrideReq);
-        assert.equal(lockedRes.authenticated, true);
-        assert.equal(lockedRes.identity?.tenant_id, "default-tenant");
+        const defaultLockedRes = authenticateRequest(overrideReq);
+        assert.equal(defaultLockedRes.authenticated, true);
+        assert.equal(defaultLockedRes.identity?.tenant_id, "default-tenant");
+        assert.equal(defaultLockedRes.identity?.project_id, "default-project");
+
+        process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = "true";
+        const optedInRes = authenticateRequest(overrideReq);
+        assert.equal(optedInRes.authenticated, true);
+        assert.equal(optedInRes.identity?.tenant_id, "tenant-spoof");
+        assert.equal(optedInRes.identity?.project_id, "proj1");
     });
 });
 

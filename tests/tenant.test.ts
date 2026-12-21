@@ -31,8 +31,10 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
     // 1. Bearer Token Parsing & Identity Derivation
     // -----------------------------------------------------------------------
     describe("Token Identity Derivation", () => {
-        it("parses structured Bearer token tenant_id:project_id:env:key", () => {
+        it("parses structured Bearer token tenant_id:project_id:env:key only when AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE=true (defaults to false)", () => {
             process.env.AGENTGUARD_API_KEY = "secret123";
+            const prevOverride = process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
+            delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
 
             const mockReq = {
                 headers: {
@@ -40,14 +42,24 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
                 },
             } as unknown as Request;
 
-            const res = authenticateRequest(mockReq);
-            assert.equal(res.authenticated, true);
-            assert.deepEqual(res.identity, {
-                tenant_id: "tenant-alpha",
-                project_id: "proj-x",
-                env: "production",
-                rate_limit: 10000,
-            });
+            try {
+                const defaultRes = authenticateRequest(mockReq);
+                assert.equal(defaultRes.authenticated, true);
+                assert.equal(defaultRes.identity?.tenant_id, "default-tenant");
+
+                process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = "true";
+                const res = authenticateRequest(mockReq);
+                assert.equal(res.authenticated, true);
+                assert.deepEqual(res.identity, {
+                    tenant_id: "tenant-alpha",
+                    project_id: "proj-x",
+                    env: "production",
+                    rate_limit: 10000,
+                });
+            } finally {
+                if (prevOverride === undefined) delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
+                else process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = prevOverride;
+            }
         });
 
         it("falls back to default identity for standard Bearer token", () => {
