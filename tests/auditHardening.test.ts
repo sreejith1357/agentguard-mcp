@@ -661,6 +661,70 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.equal(Boolean(pkg.scripts?.["audit:rotate"]), true);
     });
 
+    it("audit:verify prints a warning and exits with code 2 when 0 rows remain and a checkpoint has pruned_count > 0", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync, spawnSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `ag-audit-empty-pruned-${Date.now()}.db`);
+        const signingKey = "test_audit_signing_key_0123456789abcdef";
+        const seedScript = `
+            const { initializeDatabase, default: schemaDefault } = await import("./src/db/schema.js");
+            initializeDatabase();
+            const db = schemaDefault?.prepare ? schemaDefault : schemaDefault.default;
+            const { SqliteControlPlaneRepository } = await import("./src/repositories/sqliteRepository.js");
+            const repo = new SqliteControlPlaneRepository();
+            repo.insertAdminAuditLog({
+                id: "old_only_1",
+                action: "SEED",
+                tenant_id: "default-tenant",
+                details: "pruned away",
+                ip_address: "127.0.0.1",
+                created_at: "2020-01-01T00:00:00.000Z",
+            });
+            repo.runMaintenance({
+                sessionCutoff: "2025-01-01T00:00:00.000Z",
+                callLogCutoff: "2025-01-01T00:00:00.000Z",
+                auditCutoff: "2025-01-01T00:00:00.000Z",
+                rateBucketCutoffMs: Date.parse("2025-01-01T00:00:00.000Z"),
+            });
+        `;
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", seedScript], {
+                env: {
+                    ...process.env,
+                    AGENTGUARD_DB_PATH: tmpDb,
+                    AGENTGUARD_AUDIT_KEY: signingKey,
+                },
+                encoding: "utf8",
+            });
+
+            const res = spawnSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpDb], {
+                env: {
+                    ...process.env,
+                    AGENTGUARD_AUDIT_KEY: signingKey,
+                },
+                encoding: "utf8",
+            });
+            assert.equal(
+                res.status,
+                2,
+                `Expected exit code 2 when 0 rows checked with pruned_count > 0, got ${res.status} (stdout=${res.stdout}, stderr=${res.stderr})`
+            );
+            const parsed = JSON.parse(res.stdout.trim()) as {
+                valid: boolean;
+                checked: number;
+                checkpointPrunedCount?: number;
+                warning?: string;
+            };
+            assert.equal(parsed.valid, true);
+            assert.equal(parsed.checked, 0);
+            assert.ok((parsed.checkpointPrunedCount ?? 0) > 0);
+            assert.match(res.stderr + (parsed.warning || ""), /0 active rows|pruned|truncation|warning/i);
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
     it("AG-045: includes OSS governance templates, Dependabot, CODEOWNERS, STRIDE threat model, and config reference", () => {
         const requiredFiles = [
             "CONTRIBUTING.md",

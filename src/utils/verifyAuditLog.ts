@@ -21,8 +21,10 @@ export interface AuditChainVerificationReport {
     checked: number;
     brokenAtId?: string;
     reason?: string;
+    warning?: string;
     anchorHash: string;
     checkpointVerified?: boolean;
+    checkpointPrunedCount?: number;
     backend: "sqlite" | "postgres";
     requireGenesis: boolean;
 }
@@ -55,6 +57,7 @@ export function verifySqliteAuditLogChain(
     try {
         let anchorHash = AUDIT_CHAIN_GENESIS;
         let checkpointVerified: boolean | undefined;
+        let checkpointPrunedCount: number | undefined;
 
         const cpTable = targetDb
             .prepare(
@@ -66,6 +69,7 @@ export function verifySqliteAuditLogChain(
             const cp = targetDb.prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'").get() as
                 AuditChainCheckpoint | undefined;
             if (cp) {
+                checkpointPrunedCount = Number(cp.pruned_count || 0);
                 const cpRes = verifyAuditChainCheckpoint(cp, options.checkpointKey);
                 if (!cpRes.valid) {
                     return {
@@ -74,6 +78,7 @@ export function verifySqliteAuditLogChain(
                         reason: cpRes.reason,
                         anchorHash: cp.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS,
                         checkpointVerified: false,
+                        checkpointPrunedCount,
                         backend: "sqlite",
                         requireGenesis,
                     };
@@ -92,10 +97,16 @@ export function verifySqliteAuditLogChain(
             .all() as ControlPlaneAuditLog[];
 
         const res = verifyAuditLogChain(rows, { requireGenesis, expectedAnchorHash: anchorHash });
+        const warning =
+            res.valid && res.checked === 0 && (checkpointPrunedCount ?? 0) > 0
+                ? `Warning: 0 active audit log rows checked while a checkpoint exists (pruned_count=${checkpointPrunedCount}); post-checkpoint truncation cannot be ruled out without an external anchor comparison.`
+                : undefined;
         return {
             ...res,
+            ...(warning ? { warning } : {}),
             anchorHash,
             ...(checkpointVerified !== undefined ? { checkpointVerified } : {}),
+            ...(checkpointPrunedCount !== undefined ? { checkpointPrunedCount } : {}),
             backend: "sqlite",
             requireGenesis,
         };
@@ -125,6 +136,7 @@ export async function verifyPostgresAuditLogChain(
     try {
         let anchorHash = AUDIT_CHAIN_GENESIS;
         let checkpointVerified: boolean | undefined;
+        let checkpointPrunedCount: number | undefined;
 
         try {
             const cpRes = await pool.query<AuditChainCheckpoint>(
@@ -132,6 +144,7 @@ export async function verifyPostgresAuditLogChain(
             );
             const cp = cpRes.rows[0];
             if (cp) {
+                checkpointPrunedCount = Number(cp.pruned_count || 0);
                 const cpCheck = verifyAuditChainCheckpoint(cp, options.checkpointKey);
                 if (!cpCheck.valid) {
                     return {
@@ -140,6 +153,7 @@ export async function verifyPostgresAuditLogChain(
                         reason: cpCheck.reason,
                         anchorHash: cp.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS,
                         checkpointVerified: false,
+                        checkpointPrunedCount,
                         backend: "postgres",
                         requireGenesis,
                     };
@@ -157,10 +171,16 @@ export async function verifyPostgresAuditLogChain(
              ORDER BY chain_seq ASC, created_at ASC, id ASC`
         );
         const check = verifyAuditLogChain(res.rows || [], { requireGenesis, expectedAnchorHash: anchorHash });
+        const warning =
+            check.valid && check.checked === 0 && (checkpointPrunedCount ?? 0) > 0
+                ? `Warning: 0 active audit log rows checked while a checkpoint exists (pruned_count=${checkpointPrunedCount}); post-checkpoint truncation cannot be ruled out without an external anchor comparison.`
+                : undefined;
         return {
             ...check,
+            ...(warning ? { warning } : {}),
             anchorHash,
             ...(checkpointVerified !== undefined ? { checkpointVerified } : {}),
+            ...(checkpointPrunedCount !== undefined ? { checkpointPrunedCount } : {}),
             backend: "postgres",
             requireGenesis,
         };
@@ -192,8 +212,17 @@ async function runCli(): Promise<void> {
         });
     }
 
+    if (report.warning) {
+        console.warn(report.warning);
+    }
     console.log(JSON.stringify(report));
-    process.exit(report.valid ? 0 : 1);
+    if (!report.valid) {
+        process.exit(1);
+    }
+    if (report.checked === 0 && (report.checkpointPrunedCount ?? 0) > 0) {
+        process.exit(2);
+    }
+    process.exit(0);
 }
 
 if (typeof require !== "undefined" && require.main === module) {
