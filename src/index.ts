@@ -517,58 +517,40 @@ app.get("/livez", (_req: Request, res: Response) => {
 
 app.get("/readyz", async (_req: Request, res: Response) => {
     if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            timestamp: new Date().toISOString(),
-        });
+        res.status(503).json({ status: "draining" });
         return;
     }
-    const dbHealth = await RepositoryFactory.getInstance()
-        .getDatabaseHealth()
-        .catch((err) => ({
-            healthy: false,
-            backend: RepositoryFactory.getInstance().getBackend(),
-            connection_pooled: false,
-            latency_ms: -1,
-            error: String(err),
-        }));
-    res.status(dbHealth.healthy ? 200 : 503).json({
-        status: dbHealth.healthy ? "ready" : "not_ready",
-        database_health: dbHealth,
-        timestamp: new Date().toISOString(),
-    });
+    try {
+        const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth();
+        if (!dbHealth.healthy) {
+            console.error("[AgentGuard] /readyz check unhealthy:", dbHealth.error || "database unhealthy");
+        }
+        res.status(dbHealth.healthy ? 200 : 503).json({
+            status: dbHealth.healthy ? "ready" : "not_ready",
+        });
+    } catch (err) {
+        console.error("[AgentGuard] /readyz check failed:", err instanceof Error ? err.message : String(err));
+        res.status(503).json({ status: "not_ready" });
+    }
 });
 
 app.get("/health", async (_req: Request, res: Response) => {
     if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            server: SERVER_NAME,
-            version: SERVER_VERSION,
-            timestamp: new Date().toISOString(),
-        });
+        res.status(503).json({ status: "draining" });
         return;
     }
-    const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
-
-    const dbHealth = await RepositoryFactory.getInstance()
-        .getDatabaseHealth()
-        .catch((err) => ({
-            healthy: false,
-            backend: RepositoryFactory.getInstance().getBackend(),
-            connection_pooled: false,
-            latency_ms: -1,
-            error: String(err),
-        }));
-
-    res.status(dbHealth.healthy ? 200 : 503).json({
-        status: dbHealth.healthy ? "ok" : "degraded",
-        server: SERVER_NAME,
-        version: SERVER_VERSION,
-        uptime_seconds: uptimeSeconds,
-        database_health: dbHealth,
-        timestamp: new Date().toISOString(),
-    });
+    try {
+        const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth();
+        if (!dbHealth.healthy) {
+            console.error("[AgentGuard] /health check degraded:", dbHealth.error || "database unhealthy");
+        }
+        res.status(dbHealth.healthy ? 200 : 503).json({
+            status: dbHealth.healthy ? "ok" : "degraded",
+        });
+    } catch (err) {
+        console.error("[AgentGuard] /health check failed:", err instanceof Error ? err.message : String(err));
+        res.status(503).json({ status: "degraded" });
+    }
 });
 
 // Global IP rate limiter (mounted BEFORE express.json; exempts authenticated POST /mcp & /messages

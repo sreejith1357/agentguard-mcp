@@ -1364,4 +1364,57 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
 
         assert.equal(okCount, 2000);
     });
+
+    it("returns only {status} from /health and /readyz without leaking errors, hostnames, or file paths on forced DB failure", async () => {
+        const okHealth = await fetch(`${baseUrl}/health`);
+        assert.equal(okHealth.status, 200);
+        assert.deepEqual(await okHealth.json(), { status: "ok" });
+
+        const okReady = await fetch(`${baseUrl}/readyz`);
+        assert.equal(okReady.status, 200);
+        assert.deepEqual(await okReady.json(), { status: "ready" });
+
+        const leakedHost = "pg-secret-db.internal.corp:5432";
+        const leakedPath = "/var/lib/private/agentguard-prod.db";
+        const leakedErrMsg = `ECONNREFUSED ${leakedHost} while opening ${leakedPath}`;
+        const loggedMessages: string[] = [];
+        const origErr = console.error;
+        console.error = (...args: unknown[]) => {
+            loggedMessages.push(args.map((a) => String(a)).join(" "));
+        };
+
+        const brokenPool = new PostgresConnectionPool(`postgres://user:pass@${leakedHost}/prod`, 5, {
+            async query() {
+                throw new Error(leakedErrMsg);
+            },
+        });
+        RepositoryFactory.getInstance().setBackend("postgres", brokenPool);
+        try {
+            const hRes = await fetch(`${baseUrl}/health`);
+            assert.equal(hRes.status, 503);
+            const hText = await hRes.text();
+            const hJson = JSON.parse(hText);
+            assert.deepEqual(hJson, { status: "degraded" });
+            assert.equal(hText.includes(leakedHost), false);
+            assert.equal(hText.includes(leakedPath), false);
+            assert.equal(hText.includes("ECONNREFUSED"), false);
+
+            const rRes = await fetch(`${baseUrl}/readyz`);
+            assert.equal(rRes.status, 503);
+            const rText = await rRes.text();
+            const rJson = JSON.parse(rText);
+            assert.deepEqual(rJson, { status: "not_ready" });
+            assert.equal(rText.includes(leakedHost), false);
+            assert.equal(rText.includes(leakedPath), false);
+            assert.equal(rText.includes("ECONNREFUSED"), false);
+
+            assert.ok(
+                loggedMessages.some((m) => m.includes("ECONNREFUSED")),
+                "Expected raw DB health error to be logged server-side"
+            );
+        } finally {
+            console.error = origErr;
+            RepositoryFactory.getInstance().setBackend("sqlite");
+        }
+    });
 });

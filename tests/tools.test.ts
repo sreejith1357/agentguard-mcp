@@ -382,8 +382,14 @@ describe("MCP Server End-to-End Integration", () => {
         const healthRes = await fetch(`${baseUrl}/health`);
         assert.equal(healthRes.status, 200);
         const healthJson = await healthRes.json();
-        assert.equal(healthJson.status, "ok");
-        assert.equal(healthJson.version, "4.0.0");
+        assert.deepEqual(healthJson, { status: "ok" });
+
+        const adminHealthRes = await fetch(`${baseUrl}/admin/health`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(adminHealthRes.status, 200);
+        const adminHealthJson = (await adminHealthRes.json()) as any;
+        assert.equal(adminHealthJson.version, "4.0.0");
 
         const metricsRes = await fetch(`${baseUrl}/admin/metrics`, {
             headers: { Authorization: `Bearer ${ADMIN_KEY}` },
@@ -976,8 +982,14 @@ describe("MCP Server End-to-End Integration", () => {
             const degradedRes = await fetch(`${baseUrl}/health`);
             assert.equal(degradedRes.status, 503);
             const degradedJson = (await degradedRes.json()) as any;
-            assert.equal(degradedJson.status, "degraded");
-            assert.equal(degradedJson.database_health.healthy, false);
+            assert.deepEqual(degradedJson, { status: "degraded" });
+
+            const adminDegradedRes = await fetch(`${baseUrl}/admin/health`, {
+                headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+            });
+            assert.equal(adminDegradedRes.status, 503);
+            const adminDegradedJson = (await adminDegradedRes.json()) as any;
+            assert.equal(adminDegradedJson.database_health.healthy, false);
         } finally {
             RepositoryFactory.getInstance().setBackend("sqlite");
         }
