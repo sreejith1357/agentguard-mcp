@@ -1124,6 +1124,76 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         }
     });
 
+    it("defaults SHUTDOWN_GRACE_MS to 5000ms on SIGTERM and documents Docker/Kubernetes grace settings", async () => {
+        const sigDb = `/tmp/audit06-shutdown-default-${Date.now()}.db`;
+        cleanupDbFiles(sigDb);
+        const port = await getFreePort();
+        const childEnv = { ...process.env };
+        delete childEnv.SHUTDOWN_GRACE_MS;
+
+        try {
+            const srv = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    ...childEnv,
+                    DOTENV_CONFIG_PATH: "/dev/null",
+                    NODE_ENV: "development",
+                    HOST: "127.0.0.1",
+                    PORT: String(port),
+                    AGENTGUARD_DB_PATH: sigDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            try {
+                let ready = false;
+                for (let i = 0; i < 40; i++) {
+                    try {
+                        const r = await fetch(`http://127.0.0.1:${port}/readyz`);
+                        if (r.status === 200) {
+                            ready = true;
+                            break;
+                        }
+                    } catch {
+                        /* retry */
+                    }
+                    await new Promise((r) => setTimeout(r, 100));
+                }
+                assert.equal(ready, true, "Server failed to become ready");
+
+                const t0 = Date.now();
+                srv.kill("SIGTERM");
+                await new Promise((r) => setTimeout(r, 200));
+                assert.equal(
+                    srv.exitCode,
+                    null,
+                    "Expected default SHUTDOWN_GRACE_MS=5000 to hold process open past 200ms"
+                );
+                const exitCode = await new Promise<number | null>((resolve) => {
+                    srv.once("close", (code) => resolve(code));
+                });
+                const elapsedMs = Date.now() - t0;
+                assert.equal(exitCode, 0);
+                assert.ok(
+                    elapsedMs >= 4500,
+                    `Expected default SHUTDOWN_GRACE_MS=5000 drain (>=4500ms), exited in ${elapsedMs}ms`
+                );
+            } finally {
+                if (srv.exitCode === null) srv.kill("SIGKILL");
+            }
+
+            const configDoc = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
+            const composeYml = fs.readFileSync("docker-compose.yml", "utf8");
+            const upgradeDoc = fs.readFileSync("docs/UPGRADING.md", "utf8");
+            assert.match(configDoc, /\|\s*`SHUTDOWN_GRACE_MS`\s*\|\s*`5000`/);
+            assert.match(composeYml, /SHUTDOWN_GRACE_MS/);
+            assert.match(composeYml, /stop_grace_period/);
+            assert.match(upgradeDoc, /SHUTDOWN_GRACE_MS.*5000|5000.*SHUTDOWN_GRACE_MS/);
+            assert.match(upgradeDoc, /terminationGracePeriodSeconds/);
+        } finally {
+            cleanupDbFiles(sigDb);
+        }
+    });
+
     it("AG-031: README and Admin Console guide match verified runtime controls and remove inaccurate claims", () => {
         const readme = fs.readFileSync("README.md", "utf8");
         const adminGuide = fs.readFileSync("docs/admin_console_guide.md", "utf8");

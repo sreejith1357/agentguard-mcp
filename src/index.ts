@@ -1768,7 +1768,7 @@ export async function startHttpMode(): Promise<void> {
         }
         sseSessions.clear();
 
-        const drainGraceMs = parseEnvInt("SHUTDOWN_GRACE_MS", 0, 0, 30_000);
+        const drainGraceMs = parseEnvInt("SHUTDOWN_GRACE_MS", 5000, 0, 30_000);
         const closeHttpServer = () => {
             httpServer.close(async (err) => {
                 await flushAdminAuthFailedAuditLogs().catch(() => {});

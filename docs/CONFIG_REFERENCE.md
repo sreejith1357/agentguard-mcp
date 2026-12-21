@@ -44,7 +44,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Integer `[1000, 600000]` | Node `server.requestTimeout` in ms. |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | Integer `[1000, 120000]` | Node `server.keepAliveTimeout` in ms. |
 | `HTTP_HEADERS_TIMEOUT_MS` | `15000` | Integer `[1000, 120000]` *(>= keepAlive + 1000)* | Node `server.headersTimeout` in ms. |
-| `SHUTDOWN_GRACE_MS` | `0` | Integer `[0, 30000]` | Grace period before draining connections after `SIGTERM`/`SIGINT` (`/readyz` immediately flips to `503`). |
+| `SHUTDOWN_GRACE_MS` | `5000` | Integer `[0, 30000]` | Grace period before draining connections after `SIGTERM`/`SIGINT` (`/readyz` immediately flips to `503`). Set Docker `stop_grace_period` or Kubernetes `terminationGracePeriodSeconds` higher than `SHUTDOWN_GRACE_MS` + `HTTP_REQUEST_TIMEOUT_MS`. |
 | `UNHANDLED_REJECTION_POLICY` | `"exit"` | `"exit"` \| `"log"` | Controls `unhandledRejection` handling: `"exit"` logs the rejection, initiates graceful shutdown, and exits with code `1`; `"log"` logs without shutting down. |
 
 ### Stdio-Only Identity Overrides

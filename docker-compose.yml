@@ -29,6 +29,9 @@ services:
       - CORS_ORIGIN=${CORS_ORIGIN:-}
       # Set TRUST_PROXY=1 only when deployed behind a trusted reverse proxy
       - TRUST_PROXY=${TRUST_PROXY:-false}
+      # Graceful drain delay after SIGTERM (/readyz flips to 503 immediately); keep stop_grace_period higher
+      - SHUTDOWN_GRACE_MS=${SHUTDOWN_GRACE_MS:-5000}
+    stop_grace_period: 15s
     volumes:
       - agentguard_data:/app/data
     deploy:
