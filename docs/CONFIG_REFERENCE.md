@@ -44,6 +44,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | Integer `[1000, 120000]` | Node `server.keepAliveTimeout` in ms. |
 | `HTTP_HEADERS_TIMEOUT_MS` | `15000` | Integer `[1000, 120000]` *(>= keepAlive + 1000)* | Node `server.headersTimeout` in ms. |
 | `SHUTDOWN_GRACE_MS` | `0` | Integer `[0, 30000]` | Grace period before draining connections after `SIGTERM`/`SIGINT` (`/readyz` immediately flips to `503`). |
+| `UNHANDLED_REJECTION_POLICY` | `"exit"` | `"exit"` \| `"log"` | Controls `unhandledRejection` handling: `"exit"` logs the rejection, initiates graceful shutdown, and exits with code `1`; `"log"` logs without shutting down. |
 
 ### Stdio-Only Identity Overrides
 

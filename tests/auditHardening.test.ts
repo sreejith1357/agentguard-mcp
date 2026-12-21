@@ -1435,4 +1435,109 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+
+    it("unhandledRejection logs, triggers graceful shutdown, and exits 1 by default (exit|log policy)", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const net = await import("node:net");
+        const { spawn } = await import("node:child_process");
+
+        const getPort = () =>
+            new Promise<number>((resolve, reject) => {
+                const srv = net.createServer();
+                srv.listen(0, "127.0.0.1", () => {
+                    const port = (srv.address() as net.AddressInfo).port;
+                    srv.close((e) => (e ? reject(e) : resolve(port)));
+                });
+            });
+
+        const dbDefault = path.join(os.tmpdir(), `ag-rej-exit-${Date.now()}.db`);
+        const dbLog = path.join(os.tmpdir(), `ag-rej-log-${Date.now()}.db`);
+        const portExit = await getPort();
+        const portLog = await getPort();
+
+        try {
+            // 1. Default policy (exit): starts HTTP server, rejects unhandled promise -> logs, gracefully shuts down, exits 1
+            const exitScript = `
+                import { startHttpMode } from "./src/index.ts";
+                await startHttpMode();
+                setTimeout(() => { void Promise.reject(new Error("test-unhandled-boom")); }, 150);
+            `;
+            const childExit = spawn(
+                process.execPath,
+                ["--import", "tsx", "--input-type=module", "-e", exitScript],
+                {
+                    env: {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH: "/dev/null",
+                        HOST: "127.0.0.1",
+                        PORT: String(portExit),
+                        AGENTGUARD_DB_PATH: dbDefault,
+                        AGENTGUARD_DEV_MODE: "true",
+                    },
+                    stdio: ["ignore", "pipe", "pipe"],
+                }
+            );
+            let outExit = "";
+            let errExit = "";
+            childExit.stdout.on("data", (d) => (outExit += d.toString()));
+            childExit.stderr.on("data", (d) => (errExit += d.toString()));
+            const exitCode = await new Promise<number | null>((resolve) => {
+                childExit.on("close", (code) => resolve(code));
+                setTimeout(() => {
+                    childExit.kill("SIGKILL");
+                    resolve(null);
+                }, 8000);
+            });
+            assert.equal(
+                exitCode,
+                1,
+                `Expected exit code 1 on unhandledRejection, got ${exitCode}. stderr=${errExit}`
+            );
+            assert.match(errExit, /Unhandled promise rejection.*test-unhandled-boom/s);
+            assert.match(outExit, /Shutting down gracefully/i);
+            assert.match(outExit, /Server closed/i);
+
+            // 2. UNHANDLED_REJECTION_POLICY=log: logs rejection without shutting down or exiting
+            const logScript = `
+                import { startHttpMode } from "./src/index.ts";
+                await startHttpMode();
+                setTimeout(() => { void Promise.reject(new Error("test-log-only-boom")); }, 150);
+            `;
+            const childLog = spawn(
+                process.execPath,
+                ["--import", "tsx", "--input-type=module", "-e", logScript],
+                {
+                    env: {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH: "/dev/null",
+                        HOST: "127.0.0.1",
+                        PORT: String(portLog),
+                        AGENTGUARD_DB_PATH: dbLog,
+                        AGENTGUARD_DEV_MODE: "true",
+                        UNHANDLED_REJECTION_POLICY: "log",
+                    },
+                    stdio: ["ignore", "pipe", "pipe"],
+                }
+            );
+            let errLog = "";
+            childLog.stderr.on("data", (d) => (errLog += d.toString()));
+            const waitLogDeadline = Date.now() + 5000;
+            while (Date.now() < waitLogDeadline && !errLog.includes("test-log-only-boom")) {
+                await new Promise((r) => setTimeout(r, 50));
+            }
+            await new Promise((r) => setTimeout(r, 250));
+            assert.equal(childLog.exitCode, null, "UNHANDLED_REJECTION_POLICY=log must not exit process");
+            const liveCheck = await fetch(`http://127.0.0.1:${portLog}/livez`);
+            assert.equal(liveCheck.status, 200);
+            assert.match(errLog, /Unhandled promise rejection.*test-log-only-boom/s);
+
+            childLog.kill("SIGTERM");
+            await new Promise((r) => childLog.on("close", () => r(undefined)));
+        } finally {
+            for (const f of [dbDefault, dbLog]) {
+                for (const s of ["", "-wal", "-shm"]) fs.rmSync(f + s, { force: true });
+            }
+        }
+    });
 });

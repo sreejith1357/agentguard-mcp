@@ -82,7 +82,12 @@ import {
     enforceHttpMcpGovernance,
     isToolAllowedByScopes,
 } from "./middleware/requestLogger.js";
-import { parseEnvInt, validateStartupEnv, warnUnprotectedSecurityKeys } from "./utils/validation.js";
+import {
+    getUnhandledRejectionPolicy,
+    parseEnvInt,
+    validateStartupEnv,
+    warnUnprotectedSecurityKeys,
+} from "./utils/validation.js";
 import { PACKAGE_VERSION } from "./utils/version.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
@@ -1522,6 +1527,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 // ---------------------------------------------------------------------------
 
 let processErrorHooksRegistered = false;
+let activeShutdownHandler: ((signal: string, exitCode?: number) => void) | null = null;
 
 export function registerProcessErrorHooks(): void {
     if (processErrorHooksRegistered) return;
@@ -1529,6 +1535,30 @@ export function registerProcessErrorHooks(): void {
     process.on("unhandledRejection", (reason) => {
         const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
         console.error("[AgentGuard] Unhandled promise rejection:", msg);
+        if (getUnhandledRejectionPolicy() === "log") {
+            return;
+        }
+        if (activeShutdownHandler) {
+            activeShutdownHandler("unhandledRejection", 1);
+            return;
+        }
+        if (isShuttingDown) return;
+        isShuttingDown = true;
+        console.log("\n[AgentGuard] Received unhandledRejection. Shutting down gracefully…");
+        Promise.resolve()
+            .then(() => RepositoryFactory.getInstance().close())
+            .catch(() => {})
+            .finally(() => {
+                if (isSqliteOpened()) {
+                    try {
+                        db.close();
+                    } catch {
+                        /* ignore if already closed */
+                    }
+                }
+                console.log("[AgentGuard] Server closed. Goodbye.");
+                process.exit(1);
+            });
     });
     process.on("uncaughtExceptionMonitor", (err) => {
         console.error(
@@ -1584,7 +1614,7 @@ async function startStdioMode(): Promise<void> {
     console.error(`[AgentGuard] ${SERVER_NAME} v${SERVER_VERSION} running on stdio transport`);
 }
 
-async function startHttpMode(): Promise<void> {
+export async function startHttpMode(): Promise<void> {
     registerProcessErrorHooks();
     const startupEnv = validateStartupEnv(process.env);
     warnUnprotectedSecurityKeys(process.env);
@@ -1677,7 +1707,7 @@ async function startHttpMode(): Promise<void> {
     });
     applyHttpServerTimeouts(httpServer);
 
-    function shutdown(signal: string): void {
+    function shutdown(signal: string, exitCode: number = 0): void {
         if (isShuttingDown) return;
         isShuttingDown = true;
         console.log(`\n[AgentGuard] Received ${signal}. Shutting down gracefully…`);
@@ -1707,7 +1737,7 @@ async function startHttpMode(): Promise<void> {
                     process.exit(1);
                 }
                 console.log("[AgentGuard] Server closed. Goodbye.");
-                process.exit(0);
+                process.exit(exitCode);
             });
         };
 
@@ -1736,8 +1766,9 @@ async function startHttpMode(): Promise<void> {
         }, 10_000 + drainGraceMs).unref();
     }
 
-    process.on("SIGTERM", () => shutdown("SIGTERM"));
-    process.on("SIGINT", () => shutdown("SIGINT"));
+    activeShutdownHandler = shutdown;
+    process.on("SIGTERM", () => shutdown("SIGTERM", 0));
+    process.on("SIGINT", () => shutdown("SIGINT", 0));
 }
 
 if (require.main === module) {

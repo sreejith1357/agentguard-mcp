@@ -35,6 +35,7 @@ export function parseEnvInt(
 }
 
 export type CallLogMode = "full" | "sampled" | "failures";
+export type UnhandledRejectionPolicy = "exit" | "log";
 
 export interface ValidatedStartupEnv {
     STORAGE_BACKEND: "sqlite" | "postgres";
@@ -42,7 +43,13 @@ export interface ValidatedStartupEnv {
     HOST?: string;
     RATE_LIMIT_FAIL_MODE: "closed" | "fallback";
     CALL_LOG_MODE: CallLogMode;
+    UNHANDLED_REJECTION_POLICY: UnhandledRejectionPolicy;
     DATABASE_URL?: string;
+}
+
+export function getUnhandledRejectionPolicy(): UnhandledRejectionPolicy {
+    const raw = process.env.UNHANDLED_REJECTION_POLICY?.trim().toLowerCase();
+    return raw === "log" ? "log" : "exit";
 }
 
 const optionalBoundedInt = (min: number, max: number) =>
@@ -90,6 +97,11 @@ export const StartupEnvSchema = z
             .optional()
             .transform((v) => (v?.trim() ? v.trim().toLowerCase() : "sampled"))
             .pipe(z.enum(["full", "sampled", "failures"])),
+        UNHANDLED_REJECTION_POLICY: z
+            .string()
+            .optional()
+            .transform((v) => (v?.trim() ? v.trim().toLowerCase() : "exit"))
+            .pipe(z.enum(["exit", "log"])),
         CALL_LOG_ROLLUP_TTL_DAYS: optionalBoundedInt(1, 36_500),
         DATABASE_URL: z
             .string()
@@ -201,6 +213,7 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
         HOST: parsed.data.HOST,
         RATE_LIMIT_FAIL_MODE: parsed.data.RATE_LIMIT_FAIL_MODE,
         CALL_LOG_MODE: parsed.data.CALL_LOG_MODE,
+        UNHANDLED_REJECTION_POLICY: parsed.data.UNHANDLED_REJECTION_POLICY,
         DATABASE_URL: parsed.data.DATABASE_URL || parsed.data.POSTGRES_URL,
     };
 }
