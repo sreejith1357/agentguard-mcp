@@ -12,6 +12,36 @@
 
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
 
+export class CircuitLimitError extends Error {
+    readonly tenantId: string;
+    readonly limit: number;
+
+    constructor(tenantId: string, limit: number) {
+        super(
+            `Tenant "${tenantId}" has reached the maximum of ${limit} circuit breakers ` +
+            `(MAX_CIRCUITS_PER_TENANT=${limit}). Delete unused circuits or raise MAX_CIRCUITS_PER_TENANT.`
+        );
+        this.name = "CircuitLimitError";
+        this.tenantId = tenantId;
+        this.limit = limit;
+    }
+}
+
+export class BaselineLimitError extends Error {
+    readonly tenantId: string;
+    readonly limit: number;
+
+    constructor(tenantId: string, limit: number) {
+        super(
+            `Tenant "${tenantId}" has reached the maximum of ${limit} metric baselines ` +
+            `(MAX_BASELINES_PER_TENANT=${limit}). Delete unused baselines with hard_delete=true or raise MAX_BASELINES_PER_TENANT.`
+        );
+        this.name = "BaselineLimitError";
+        this.tenantId = tenantId;
+        this.limit = limit;
+    }
+}
+
 export interface IDatabaseHealth {
     healthy: boolean;
     backend: "sqlite" | "postgres";

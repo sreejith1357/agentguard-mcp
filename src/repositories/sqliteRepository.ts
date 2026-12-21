@@ -9,8 +9,10 @@
 import crypto from "node:crypto";
 import db from "../db/schema.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
-import type {
-    ICircuitBreakerRepository,
+import {
+    CircuitLimitError,
+    BaselineLimitError,
+    type ICircuitBreakerRepository,
     IBaselineRepository,
     ICausalTraceRepository,
     IControlPlaneRepository,
@@ -98,6 +100,9 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
     private stmtDelete = db.prepare<[string, string, string]>(
         "DELETE FROM circuit_breakers WHERE tenant_id = ? AND project_id = ? AND name = ?"
     );
+    private stmtCountByTenant = db.prepare<[string], { cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM circuit_breakers WHERE tenant_id = ?"
+    );
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -156,6 +161,13 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
 
         const tx = db.transaction(() => {
             const existing = this.stmtGet.get(tid, pid, name);
+            if (!existing) {
+                const maxCircuits = parseEnvInt("MAX_CIRCUITS_PER_TENANT", 1000, 1);
+                const { cnt } = this.stmtCountByTenant.get(tid) ?? { cnt: 0 };
+                if (cnt >= maxCircuits) {
+                    throw new CircuitLimitError(tid, maxCircuits);
+                }
+            }
             const merged: CircuitRow = Object.assign(
                 {
                     tenant_id: tid,
@@ -190,6 +202,13 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
 
         const tx = db.transaction(() => {
             const existing = this.stmtGet.get(tid, pid, params.name);
+            if (!existing) {
+                const maxCircuits = parseEnvInt("MAX_CIRCUITS_PER_TENANT", 1000, 1);
+                const { cnt } = this.stmtCountByTenant.get(tid) ?? { cnt: 0 };
+                if (cnt >= maxCircuits) {
+                    throw new CircuitLimitError(tid, maxCircuits);
+                }
+            }
             const result = computeNextCircuitRow(existing, {
                 tenant_id: tid,
                 project_id: pid,
@@ -448,6 +467,10 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         return row;
     }
 
+    private stmtCountBaselinesByTenant = db.prepare<[string], { cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM metric_baselines WHERE tenant_id = ?"
+    );
+
     private stmtUpsertBaseline = db.prepare<BaselineRow>(`
         INSERT INTO metric_baselines
             (tenant_id, project_id, metric_name, ema_mean, ema_variance, observation_count,
@@ -482,6 +505,13 @@ export class SqliteBaselineRepository implements IBaselineRepository {
 
         const tx = db.transaction(() => {
             const existing = this.stmtGetBaseline.get(tid, pid, metricName);
+            if (!existing) {
+                const maxBaselines = parseEnvInt("MAX_BASELINES_PER_TENANT", 1000, 1);
+                const { cnt } = this.stmtCountBaselinesByTenant.get(tid) ?? { cnt: 0 };
+                if (cnt >= maxBaselines) {
+                    throw new BaselineLimitError(tid, maxBaselines);
+                }
+            }
 
             const merged: BaselineRow = Object.assign(
                 {
@@ -518,6 +548,14 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         const key = this.getCacheKey(tid, pid, params.metricName);
 
         const tx = db.transaction(() => {
+            const existing = this.stmtGetBaseline.get(tid, pid, params.metricName);
+            if (!existing) {
+                const maxBaselines = parseEnvInt("MAX_BASELINES_PER_TENANT", 1000, 1);
+                const { cnt } = this.stmtCountBaselinesByTenant.get(tid) ?? { cnt: 0 };
+                if (cnt >= maxBaselines) {
+                    throw new BaselineLimitError(tid, maxBaselines);
+                }
+            }
             const now = new Date().toISOString();
             this.stmtInsertObs.run({
                 tenant_id: tid,
@@ -527,7 +565,6 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                 recorded_at: now,
             });
             this.trimObservations(tid, pid, params.metricName);
-            const existing = this.stmtGetBaseline.get(tid, pid, params.metricName);
             const result = computeNextBaselineRow(existing, {
                 ...params,
                 tenant_id: tid,
@@ -1464,8 +1501,8 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     .get() as { entry_hash: string } | undefined;
                 const checkpointRow = !lastRow
                     ? (db
-                          .prepare("SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'")
-                          .get() as { last_pruned_entry_hash: string } | undefined)
+                        .prepare("SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'")
+                        .get() as { last_pruned_entry_hash: string } | undefined)
                     : undefined;
                 const prevHash = lastRow?.entry_hash || checkpointRow?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);

@@ -1569,4 +1569,143 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         assert.equal(verifyReport.valid, true, `Expected valid audit chain after 20 parallel writes: ${verifyReport.reason}`);
         assert.equal(verifyReport.checked, 20);
     });
+
+    it("enforces per-tenant caps for circuit_breakers and metric_baselines (default 1000) in SQLite and PostgreSQL", async () => {
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = `/tmp/audit-cb-mb-cap-${Date.now()}.db`;
+        const script = `
+            import assert from "node:assert/strict";
+            import dbMod from "./src/db/schema.js";
+            const db = dbMod.default ?? dbMod;
+            import { SqliteCircuitBreakerRepository, SqliteBaselineRepository, SqliteControlPlaneRepository } from "./src/repositories/sqliteRepository.js";
+            const ctrl = new SqliteControlPlaneRepository();
+            const now = new Date().toISOString();
+            ctrl.upsertTenant({ tenant_id: "cap-t1", name: "T1", plan: "free", monthly_quota: 1000, created_at: now, email: null, notes: null });
+            ctrl.upsertTenant({ tenant_id: "cap-t2", name: "T2", plan: "free", monthly_quota: 1000, created_at: now, email: null, notes: null });
+
+            process.env.MAX_CIRCUITS_PER_TENANT = "3";
+            process.env.MAX_BASELINES_PER_TENANT = "3";
+            const cbRepo = new SqliteCircuitBreakerRepository();
+            const mbRepo = new SqliteBaselineRepository();
+
+            for (let i = 0; i < 3; i++) {
+                cbRepo.recordResultAtomic({ name: "c_" + i, success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "cap-t1", projectId: "p1" });
+                mbRepo.recordAndUpdateBaselineAtomic({ metricName: "m_" + i, value: 10 + i, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "cap-t1", projectId: "p1" });
+            }
+
+            // Updating existing circuit or baseline at cap must still succeed
+            cbRepo.recordResultAtomic({ name: "c_0", success: false, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "cap-t1", projectId: "p1" });
+            mbRepo.recordAndUpdateBaselineAtomic({ metricName: "m_0", value: 15, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "cap-t1", projectId: "p1" });
+
+            // Different tenant must be unaffected by cap-t1 being full
+            cbRepo.recordResultAtomic({ name: "c_other", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "cap-t2", projectId: "p1" });
+            mbRepo.recordAndUpdateBaselineAtomic({ metricName: "m_other", value: 22, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "cap-t2", projectId: "p1" });
+
+            // 4th distinct name for cap-t1 must fail cleanly with cap error without adding rows or orphan observations
+            assert.throws(
+                () => cbRepo.recordResultAtomic({ name: "c_overflow", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "cap-t1", projectId: "p1" }),
+                /circuit.*cap|limit|1000|MAX_CIRCUITS_PER_TENANT/i
+            );
+            assert.throws(
+                () => cbRepo.upsert("c_overflow_upsert", { state: "OPEN" }, "cap-t1", "p1"),
+                /circuit.*cap|limit|MAX_CIRCUITS_PER_TENANT/i
+            );
+            assert.throws(
+                () => mbRepo.recordAndUpdateBaselineAtomic({ metricName: "m_overflow", value: 99, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "cap-t1", projectId: "p1" }),
+                /baseline.*cap|limit|MAX_BASELINES_PER_TENANT/i
+            );
+            assert.throws(
+                () => mbRepo.upsert("m_overflow_upsert", { window_size: 20 }, "cap-t1", "p1"),
+                /baseline.*cap|limit|MAX_BASELINES_PER_TENANT/i
+            );
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM circuit_breakers WHERE tenant_id = 'cap-t1'").get().cnt, 3);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM metric_baselines WHERE tenant_id = 'cap-t1'").get().cnt, 3);
+            assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM metric_observations WHERE tenant_id = 'cap-t1' AND metric_name = 'm_overflow'").get().cnt, 0);
+        `;
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+
+        // PostgreSQL repository cap enforcement
+        const pgMod: any = await import("../src/repositories/postgresRepository.js");
+        const pgCircuits = new Map<string, any>();
+        const pgBaselines = new Map<string, any>();
+        const pgObs: Array<any> = [];
+        const mockPgCap: PgQueryExecutor = {
+            async query(text: string, values: unknown[] = []) {
+                const sql = text.trim();
+                if (sql === "SELECT 1" || sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [{ ok: 1 }], rowCount: 1 };
+                if (sql.includes("FROM circuit_breakers") && sql.includes("COUNT(")) {
+                    const cnt = [...pgCircuits.values()].filter((r) => r.tenant_id === values[0]).length;
+                    return { rows: [{ cnt }], rowCount: 1 };
+                }
+                if (sql.includes("FROM circuit_breakers") && sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND name = $3")) {
+                    const row = pgCircuits.get(`${values[0]}::${values[1]}::${values[2]}`);
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (sql.includes("INSERT INTO circuit_breakers")) {
+                    pgCircuits.set(`${values[0]}::${values[1]}::${values[2]}`, { tenant_id: values[0], project_id: values[1], name: values[2], state: values[3] });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (sql.includes("FROM metric_baselines") && sql.includes("COUNT(")) {
+                    const cnt = [...pgBaselines.values()].filter((r) => r.tenant_id === values[0]).length;
+                    return { rows: [{ cnt }], rowCount: 1 };
+                }
+                if (sql.includes("FROM metric_baselines") && sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3")) {
+                    const row = pgBaselines.get(`${values[0]}::${values[1]}::${values[2]}`);
+                    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+                }
+                if (sql.includes("INSERT INTO metric_baselines")) {
+                    pgBaselines.set(`${values[0]}::${values[1]}::${values[2]}`, { tenant_id: values[0], project_id: values[1], metric_name: values[2] });
+                    return { rows: [], rowCount: 1 };
+                }
+                if (sql.includes("INSERT INTO metric_observations")) {
+                    pgObs.push({ tenant_id: values[0], metric_name: values[2] });
+                    return { rows: [], rowCount: 1 };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+        const pgPool = new PostgresConnectionPool("postgres://mock:5432/captest", 5, mockPgCap);
+        (pgPool as any).connected = true;
+        const pgCbRepo = new pgMod.PostgresCircuitBreakerRepository(pgPool);
+        const pgMbRepo = new pgMod.PostgresBaselineRepository(pgPool);
+
+        const prevCbCap = process.env.MAX_CIRCUITS_PER_TENANT;
+        const prevMbCap = process.env.MAX_BASELINES_PER_TENANT;
+        process.env.MAX_CIRCUITS_PER_TENANT = "2";
+        process.env.MAX_BASELINES_PER_TENANT = "2";
+        try {
+            await pgCbRepo.recordResultAtomic({ name: "pc1", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
+            await pgCbRepo.recordResultAtomic({ name: "pc2", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
+            await pgCbRepo.recordResultAtomic({ name: "pc1", success: false, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
+            await assert.rejects(
+                () => pgCbRepo.recordResultAtomic({ name: "pc3", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" }),
+                /circuit.*cap|limit|MAX_CIRCUITS_PER_TENANT/i
+            );
+
+            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm1", value: 1, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
+            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm2", value: 2, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
+            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm1", value: 3, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
+            await assert.rejects(
+                () => pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm3", value: 4, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" }),
+                /baseline.*cap|limit|MAX_BASELINES_PER_TENANT/i
+            );
+            assert.equal(pgObs.filter((o) => o.metric_name === "pm3").length, 0);
+        } finally {
+            if (prevCbCap === undefined) delete process.env.MAX_CIRCUITS_PER_TENANT;
+            else process.env.MAX_CIRCUITS_PER_TENANT = prevCbCap;
+            if (prevMbCap === undefined) delete process.env.MAX_BASELINES_PER_TENANT;
+            else process.env.MAX_BASELINES_PER_TENANT = prevMbCap;
+        }
+
+        const cfgRef = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
+        assert.match(cfgRef, /MAX_CIRCUITS_PER_TENANT.*1000/);
+        assert.match(cfgRef, /MAX_BASELINES_PER_TENANT.*1000/);
+    });
 });

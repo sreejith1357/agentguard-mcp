@@ -109,6 +109,8 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `BASELINE_STALE_DAYS` | `14` | Integer `[1, 3650]` | Days without observations before a baseline is marked stale. |
 | `MAX_OBSERVATIONS_PER_METRIC` | `1000` | Integer `>= 1` | Maximum `metric_observations` retained per `(tenant_id, project_id, metric_name)` sliding window. |
 | `MAX_OBSERVATIONS_PER_TENANT` | `5000` | Integer `>= 1` | Rolling per-tenant row cap across all metrics in `metric_observations`; oldest rows for the tenant are trimmed on insert. |
+| `MAX_BASELINES_PER_TENANT` | `1000` | Integer `>= 1` | Hard per-tenant cap on distinct `metric_baselines` names; new metric names beyond the cap fail with `BaselineLimitError`. |
+| `MAX_CIRCUITS_PER_TENANT` | `1000` | Integer `>= 1` | Hard per-tenant cap on distinct `circuit_breakers` names; new circuit names beyond the cap fail with `CircuitLimitError`. |
 | `CIRCUIT_FAILURE_THRESHOLD` | `5` | Integer `[1, 1000]` | Default consecutive failures required to trip a circuit breaker to `OPEN`. |
 | `CIRCUIT_COOLDOWN_SECONDS` | `60` | Integer `[1, 86400]` | Cooldown duration in `OPEN` state before transitioning to `HALF_OPEN`. |
 | `CIRCUIT_SUCCESS_THRESHOLD` | `1` | Integer `[1, 100]` | Successful probe calls in `HALF_OPEN` required to close the circuit. |

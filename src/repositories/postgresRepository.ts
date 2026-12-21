@@ -18,8 +18,10 @@ import {
     type AuditChainCheckpoint,
 } from "../utils/auditHash.js";
 import type { CircuitRow, BaselineRow, ObservationRow, CheckpointEntry } from "../types/index.js";
-import type {
-    ICircuitBreakerRepository,
+import {
+    CircuitLimitError,
+    BaselineLimitError,
+    type ICircuitBreakerRepository,
     IBaselineRepository,
     ICausalTraceRepository,
     IControlPlaneRepository,
@@ -867,6 +869,17 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
                 [tid, pid, name]
             );
             const existing = existingRes.rows[0];
+            if (!existing) {
+                const maxCircuits = parseEnvInt("MAX_CIRCUITS_PER_TENANT", 1000, 1);
+                const countRes = await exec.query<{ cnt: string | number }>(
+                    `SELECT COUNT(*)::int AS cnt FROM circuit_breakers WHERE tenant_id = $1`,
+                    [tid]
+                );
+                const cnt = Number(countRes.rows[0]?.cnt ?? 0);
+                if (cnt >= maxCircuits) {
+                    throw new CircuitLimitError(tid, maxCircuits);
+                }
+            }
             const nextRow: CircuitRow = Object.assign(
                 {
                     tenant_id: tid,
@@ -945,6 +958,17 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
                 [tid, pid, params.name]
             );
             const existing = existingRes.rows[0];
+            if (!existing) {
+                const maxCircuits = parseEnvInt("MAX_CIRCUITS_PER_TENANT", 1000, 1);
+                const countRes = await exec.query<{ cnt: string | number }>(
+                    `SELECT COUNT(*)::int AS cnt FROM circuit_breakers WHERE tenant_id = $1`,
+                    [tid]
+                );
+                const cnt = Number(countRes.rows[0]?.cnt ?? 0);
+                if (cnt >= maxCircuits) {
+                    throw new CircuitLimitError(tid, maxCircuits);
+                }
+            }
             const computed = computeNextCircuitRow(existing, {
                 tenant_id: tid,
                 project_id: pid,
@@ -1282,6 +1306,17 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                 [tid, pid, metricName]
             );
             const existing = existingRes.rows[0];
+            if (!existing) {
+                const maxBaselines = parseEnvInt("MAX_BASELINES_PER_TENANT", 1000, 1);
+                const countRes = await exec.query<{ cnt: string | number }>(
+                    `SELECT COUNT(*)::int AS cnt FROM metric_baselines WHERE tenant_id = $1`,
+                    [tid]
+                );
+                const cnt = Number(countRes.rows[0]?.cnt ?? 0);
+                if (cnt >= maxBaselines) {
+                    throw new BaselineLimitError(tid, maxBaselines);
+                }
+            }
             const nextRow: BaselineRow = Object.assign(
                 {
                     tenant_id: tid,
@@ -1347,6 +1382,25 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 1000, 1);
         const tenantCap = parseEnvInt("MAX_OBSERVATIONS_PER_TENANT", 5000, 1);
         const result = await this.pool.runInTransaction(async (exec) => {
+            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
+            const existingRes = await exec.query<BaselineRow>(
+                `SELECT * FROM metric_baselines
+                 WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3${forUpdateSuffix}`,
+                [tid, pid, params.metricName]
+            );
+            const existing = existingRes.rows[0];
+            if (!existing) {
+                const maxBaselines = parseEnvInt("MAX_BASELINES_PER_TENANT", 1000, 1);
+                const countRes = await exec.query<{ cnt: string | number }>(
+                    `SELECT COUNT(*)::int AS cnt FROM metric_baselines WHERE tenant_id = $1`,
+                    [tid]
+                );
+                const cnt = Number(countRes.rows[0]?.cnt ?? 0);
+                if (cnt >= maxBaselines) {
+                    throw new BaselineLimitError(tid, maxBaselines);
+                }
+            }
+
             const now = new Date().toISOString();
             await exec.query(
                 `INSERT INTO metric_observations (tenant_id, project_id, metric_name, value, recorded_at)
@@ -1372,13 +1426,6 @@ export class PostgresBaselineRepository implements IBaselineRepository {
                 [tid, tenantCap]
             );
 
-            const forUpdateSuffix = this.pool.hasTransactionalClients() ? " FOR UPDATE" : "";
-            const existingRes = await exec.query<BaselineRow>(
-                `SELECT * FROM metric_baselines
-                 WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3${forUpdateSuffix}`,
-                [tid, pid, params.metricName]
-            );
-            const existing = existingRes.rows[0];
             const computed = computeNextBaselineRow(existing, {
                 ...params,
                 tenant_id: tid,
