@@ -326,11 +326,7 @@ export async function resolveAndValidateTarget(
         staticCategory &&
         !(options.allowLoopback && (staticCategory === "ipv4_loopback" || staticCategory === "ipv6_loopback"))
     ) {
-        throw new SSRFBlockError(
-            `Hostname/IP "${hostname}" is in a private/reserved range (${staticCategory})`,
-            staticCategory,
-            hostname
-        );
+        throw new SSRFBlockError(`SSRF_BLOCKED (${staticCategory})`, staticCategory, hostname);
     }
 
     // If target is already a valid or canonicalized IP string (IPv4 or IPv6), static check was sufficient
@@ -371,11 +367,7 @@ export async function resolveAndValidateTarget(
             category &&
             !(options.allowLoopback && (category === "ipv4_loopback" || category === "ipv6_loopback"))
         ) {
-            throw new SSRFBlockError(
-                `Hostname "${hostname}" resolved to restricted IP "${ip}" (${category})`,
-                category,
-                ip
-            );
+            throw new SSRFBlockError(`SSRF_BLOCKED (${category})`, category, ip);
         }
     }
 
@@ -407,9 +399,14 @@ function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
             const family = net.isIPv6(chosen) ? 6 : 4;
             callback(null, chosen, family);
         } catch (error) {
-            const err = new Error(
-                `SSRF_BLOCKED: ${error instanceof Error ? error.message : String(error)}`
-            ) as NodeJS.ErrnoException;
+            if (error instanceof SSRFBlockError) {
+                const blockedErr = Object.assign(
+                    new SSRFBlockError(`SSRF_BLOCKED (${error.category})`, error.category, error.blockedIp),
+                    { code: "ENOTFOUND" }
+                );
+                return callback(blockedErr, "", 4);
+            }
+            const err = new Error("SSRF_BLOCKED (hostname_reserved)") as NodeJS.ErrnoException;
             err.code = "ENOTFOUND";
             callback(err, "", 4);
         }
@@ -507,18 +504,14 @@ export async function executeSSRFRequest(
             const parsed = new URL(currentUrlStr);
 
             if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-                throw new SSRFBlockError(`Protocol "${parsed.protocol}" is not allowed`, "hostname_reserved");
+                throw new SSRFBlockError("SSRF_BLOCKED (hostname_reserved)", "hostname_reserved");
             }
 
             const isHttps = parsed.protocol === "https:";
             const defaultPort = isHttps ? 443 : 80;
             const port = parsed.port ? parseInt(parsed.port, 10) : defaultPort;
             if (!allowedPortsSet.has(port)) {
-                throw new SSRFBlockError(
-                    `PORT_BLOCKED: Port ${port} is not in allowed outbound ports [${[...allowedPortsSet].join(", ")}]`,
-                    "hostname_reserved",
-                    parsed.hostname
-                );
+                throw new SSRFBlockError("PORT_BLOCKED (hostname_reserved)", "hostname_reserved");
             }
 
             // 1. DNS Pre-Resolution & Validation (throws immediately if ANY IP is blocked)
@@ -684,11 +677,7 @@ export async function executeSSRFRequest(
                     parsed.protocol === "https:" &&
                     redirectUrl.protocol === "http:"
                 ) {
-                    throw new SSRFBlockError(
-                        `SCHEME_DOWNGRADE: Blocked redirect downgrade from https: to http: (${redirectUrl.origin})`,
-                        "hostname_reserved",
-                        redirectUrl.hostname
-                    );
+                    throw new SSRFBlockError("SCHEME_DOWNGRADE (hostname_reserved)", "hostname_reserved");
                 }
                 if (redirectUrl.origin !== parsed.origin) {
                     for (const k of Object.keys(currentHeaders)) {

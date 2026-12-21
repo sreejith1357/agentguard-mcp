@@ -36,7 +36,7 @@ async function checkSSRF(hostname: string): Promise<SSRFCheckResult> {
         return {
             blocked: true,
             category: stringCategory,
-            reason: `Hostname/IP "${hostname}" is in a private/reserved range (${stringCategory})`,
+            reason: `SSRF_BLOCKED (${stringCategory})`,
         };
     }
 

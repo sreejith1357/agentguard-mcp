@@ -1499,4 +1499,157 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             await new Promise<void>((r) => slowSrv.close(() => r()));
         }
     });
+
+    it("includes only the SSRF block category and never resolved IP or hostname in SSRF/health_check/webhook error messages", async () => {
+        const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+        const { healthCheckTool } = await import("../src/tools/healthCheck.js");
+        const { createWebhookAsync, validateWebhookUrl, deliverWebhookWithRetry, listWebhookDeliveries } =
+            await import("../src/utils/webhookDispatcher.js");
+        const { createTenant } = await import("../src/utils/apiKeyStore.js");
+        const { encryptWebhookSecret } = await import("../src/utils/webhookCrypto.js");
+        const schemaMod: any = await import("../src/db/schema.js");
+        const db = schemaMod.default;
+
+        const targetHost = "secret-internal.corp.example";
+        const privateIp = "10.42.99.7";
+        const origResolve4 = dns.resolve4;
+        const origResolve6 = dns.resolve6;
+
+        try {
+            dns.resolve4 = async () => [privateIp];
+            dns.resolve6 = async () => [];
+
+            // 1. Direct resolveAndValidateTarget
+            await assert.rejects(
+                () => resolveAndValidateTarget(targetHost),
+                (err: any) => {
+                    assert.ok(err instanceof SSRFBlockError);
+                    assert.equal(err.category, "ipv4_private");
+                    assert.match(err.message, /ipv4_private/);
+                    assert.equal(
+                        err.message.includes(privateIp),
+                        false,
+                        `SSRF error leaked IP: ${err.message}`
+                    );
+                    assert.equal(
+                        err.message.includes(targetHost),
+                        false,
+                        `SSRF error leaked hostname: ${err.message}`
+                    );
+                    return true;
+                }
+            );
+
+            // 2. health_check tool invocation
+            const mcp = new McpServer({ name: "test", version: "1.0.0" });
+            healthCheckTool(mcp);
+            const registeredTool = (mcp as any)._registeredTools["health_check"];
+            const toolRes = await registeredTool.handler(
+                {
+                    url: `http://${targetHost}/status`,
+                    expected_status: 200,
+                    timeout_ms: 1000,
+                    include_headers: false,
+                },
+                {}
+            );
+            const body = JSON.parse(toolRes.content[0].text);
+            assert.equal(body.healthy, false);
+            assert.equal(body.blocked_category, "ipv4_private");
+            assert.match(body.message, /ipv4_private/);
+            assert.equal(
+                body.message.includes(privateIp),
+                false,
+                `health_check message leaked IP: ${body.message}`
+            );
+            assert.equal(
+                body.message.includes(targetHost),
+                false,
+                `health_check message leaked hostname: ${body.message}`
+            );
+
+            // 3. Webhook static validation, creation, and delivery error_message
+            assert.throws(
+                () => validateWebhookUrl("http://localhost/hook"),
+                (err: any) => {
+                    assert.ok(err instanceof SSRFBlockError);
+                    assert.match(err.message, /hostname_reserved/);
+                    assert.equal(
+                        err.message.includes("localhost"),
+                        false,
+                        `Webhook error leaked host: ${err.message}`
+                    );
+                    return true;
+                }
+            );
+
+            const tid = `ssrf-redact-${Date.now()}`;
+            createTenant({ tenant_id: tid, name: "Redaction Test", plan: "pro" });
+            await assert.rejects(
+                () => createWebhookAsync({ tenant_id: tid, url: `https://${targetHost}/hook` }),
+                (err: any) => {
+                    assert.ok(err instanceof SSRFBlockError);
+                    assert.match(err.message, /ipv4_private/);
+                    assert.equal(
+                        err.message.includes(privateIp),
+                        false,
+                        `Webhook error leaked IP: ${err.message}`
+                    );
+                    assert.equal(
+                        err.message.includes(targetHost),
+                        false,
+                        `Webhook error leaked hostname: ${err.message}`
+                    );
+                    return true;
+                }
+            );
+
+            const whId = `wh_redact_${Date.now()}`;
+            const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+            process.env.AGENTGUARD_WEBHOOK_KEK = "redact-test-kek-0001";
+            try {
+                db.prepare(
+                    `INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at)
+                     VALUES (?, ?, ?, ?, ?, 1, ?)`
+                ).run(
+                    whId,
+                    tid,
+                    `https://${targetHost}/hook`,
+                    encryptWebhookSecret("whsec_test_123", whId),
+                    JSON.stringify(["circuit.tripped"]),
+                    new Date().toISOString()
+                );
+
+                const ok = await deliverWebhookWithRetry(
+                    {
+                        id: whId,
+                        tenant_id: tid,
+                        url: `https://${targetHost}/hook`,
+                        secret: encryptWebhookSecret("whsec_test_123", whId),
+                        events: ["circuit.tripped"],
+                        is_active: true,
+                        created_at: new Date().toISOString(),
+                    },
+                    "circuit.tripped",
+                    { test: true },
+                    { maxRetries: 1, retryDelaysMs: [10] }
+                );
+                assert.equal(ok, false);
+                const deliveries = listWebhookDeliveries(tid, 5).filter((d) => d.webhook_id === whId);
+                assert.equal(deliveries.length, 1);
+                const dMsg = deliveries[0].error_message || "";
+                assert.match(dMsg, /ipv4_private/);
+                assert.equal(dMsg.includes(privateIp), false, `Delivery error leaked IP: ${dMsg}`);
+                assert.equal(dMsg.includes(targetHost), false, `Delivery error leaked hostname: ${dMsg}`);
+            } finally {
+                db.prepare("DELETE FROM webhook_deliveries WHERE webhook_id = ?").run(whId);
+                db.prepare("DELETE FROM webhooks WHERE id = ?").run(whId);
+                if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
+                else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            }
+        } finally {
+            dns.resolve4 = origResolve4;
+            dns.resolve6 = origResolve6;
+        }
+    });
 });

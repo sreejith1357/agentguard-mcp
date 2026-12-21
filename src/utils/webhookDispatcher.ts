@@ -73,21 +73,13 @@ export function validateWebhookUrl(urlStr: string, allowedPorts?: number[]): URL
 
     const blockedCategory = getSSRFBlockCategory(parsed.hostname);
     if (blockedCategory) {
-        throw new SSRFBlockError(
-            `Webhook URL host "${parsed.hostname}" is in a private/reserved range (${blockedCategory})`,
-            blockedCategory,
-            parsed.hostname
-        );
+        throw new SSRFBlockError(`SSRF_BLOCKED (${blockedCategory})`, blockedCategory);
     }
 
     const port = parsed.port ? parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
     const allowedSet = getAllowedOutboundPorts(allowedPorts);
     if (!allowedSet.has(port)) {
-        throw new SSRFBlockError(
-            `PORT_BLOCKED: Webhook port ${port} is not in allowed outbound ports [${[...allowedSet].join(", ")}]`,
-            "hostname_reserved",
-            parsed.hostname
-        );
+        throw new SSRFBlockError("PORT_BLOCKED (hostname_reserved)", "hostname_reserved");
     }
 
     return parsed;
