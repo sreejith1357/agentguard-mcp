@@ -336,6 +336,7 @@ export interface ControlPlaneMaintenanceResult {
     deleted_webhook_deliveries: number;
     deleted_rate_buckets: number;
     vacuum_executed: boolean;
+    skipped?: boolean;
     timestamp: string;
 }
 

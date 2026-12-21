@@ -365,6 +365,12 @@ describe("PostgreSQL Repository Implementation", () => {
                     audits.push({ id: values[0], action: values[1], tenant_id: values[2] });
                     return { rows: [], rowCount: 1 };
                 }
+                if (text.includes("pg_try_advisory_lock")) {
+                    return { rows: [{ locked: true } as any], rowCount: 1 };
+                }
+                if (text.includes("pg_advisory_unlock")) {
+                    return { rows: [{ pg_advisory_unlock: true } as any], rowCount: 1 };
+                }
                 if (text.includes("DELETE FROM call_logs") && text.includes("called_at < $1")) {
                     return { rows: [], rowCount: callLogs.length };
                 }
@@ -658,6 +664,12 @@ describe("PostgreSQL Repository Implementation", () => {
                         rows: cur !== undefined ? [{ count: cur } as any] : [],
                         rowCount: cur !== undefined ? 1 : 0,
                     };
+                }
+                if (text.includes("pg_try_advisory_lock")) {
+                    return { rows: [{ locked: true } as any], rowCount: 1 };
+                }
+                if (text.includes("pg_advisory_unlock")) {
+                    return { rows: [{ pg_advisory_unlock: true } as any], rowCount: 1 };
                 }
                 if (text.includes("DELETE FROM tenant_monthly_quotas WHERE ctid IN")) {
                     maintenanceSql.push({ text, values });

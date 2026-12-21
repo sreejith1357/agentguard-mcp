@@ -780,6 +780,58 @@ export class PostgresConnectionPool {
         return this.runInTransactionDirect(fn);
     }
 
+    /**
+     * Attempts a non-blocking session-level PostgreSQL advisory lock on a single checked-out client.
+     * Returns `{ acquired: false }` immediately if another replica holds the lock.
+     */
+    async withSessionAdvisoryLock<T>(
+        key1: number,
+        key2: number,
+        fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>
+    ): Promise<{ acquired: true; result: T } | { acquired: false }> {
+        if (!this.connected) {
+            const ok = await this.connect();
+            if (!ok) {
+                throw new Error(this.lastError || "PostgreSQL connection pool is offline");
+            }
+        }
+
+        if (typeof this.pool.connect === "function") {
+            const client = await this.pool.connect();
+            try {
+                const lockRes = await client.query<{ locked: boolean }>(
+                    "SELECT pg_try_advisory_lock($1, $2) AS locked",
+                    [key1, key2]
+                );
+                if (!lockRes.rows[0]?.locked) {
+                    return { acquired: false };
+                }
+                try {
+                    const result = await fn(client);
+                    return { acquired: true, result };
+                } finally {
+                    await client.query("SELECT pg_advisory_unlock($1, $2)", [key1, key2]).catch(() => {});
+                }
+            } finally {
+                client.release();
+            }
+        }
+
+        const lockRes = await this.pool.query<{ locked: boolean }>(
+            "SELECT pg_try_advisory_lock($1, $2) AS locked",
+            [key1, key2]
+        );
+        if (!lockRes.rows[0]?.locked) {
+            return { acquired: false };
+        }
+        try {
+            const result = await fn(this.pool);
+            return { acquired: true, result };
+        } finally {
+            await this.pool.query("SELECT pg_advisory_unlock($1, $2)", [key1, key2]).catch(() => {});
+        }
+    }
+
     async connect(): Promise<boolean> {
         try {
             await this.pool.query("SELECT 1");
@@ -2684,126 +2736,147 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         rollupCutoffHour?: string;
         quotaCutoffMonth?: string;
     }): Promise<ControlPlaneMaintenanceResult> {
-        const rollupCutoff =
-            cutoffs.rollupCutoffHour ||
-            new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
-        const quotaCutoff = cutoffs.quotaCutoffMonth || computeQuotaCutoffMonth();
-        const batchSize = 5000;
-        const deleteBatched = async (
-            table: string,
-            predicateSql: string,
-            cutoff: string | number
-        ): Promise<number> => {
-            let total = 0;
-            while (true) {
-                const res = await this.pool.query(
-                    `DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM ${table} WHERE ${predicateSql} LIMIT $2)`,
-                    [cutoff, batchSize]
-                );
-                const count = res.rowCount ?? 0;
-                total += count;
-                if (count < batchSize) break;
+        const lockOutcome = await this.pool.withSessionAdvisoryLock(7340219, 3, async (exec) => {
+            const rollupCutoff =
+                cutoffs.rollupCutoffHour ||
+                new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
+            const quotaCutoff = cutoffs.quotaCutoffMonth || computeQuotaCutoffMonth();
+            const batchSize = 5000;
+            const deleteBatched = async (
+                table: string,
+                predicateSql: string,
+                cutoff: string | number
+            ): Promise<number> => {
+                let total = 0;
+                while (true) {
+                    const res = await exec.query(
+                        `DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM ${table} WHERE ${predicateSql} LIMIT $2)`,
+                        [cutoff, batchSize]
+                    );
+                    const count = res.rowCount ?? 0;
+                    total += count;
+                    if (count < batchSize) break;
+                }
+                return total;
+            };
+
+            const lastPrunedRes = await exec.query<{ id: string; created_at: string; entry_hash: string }>(
+                `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < $1 AND entry_hash <> '' ORDER BY chain_seq DESC LIMIT 1`,
+                [cutoffs.auditCutoff]
+            );
+            const lastPrunedAudit = lastPrunedRes.rows[0];
+            if (lastPrunedAudit) {
+                resolveAuditCheckpointKey({ requiredInProduction: true });
             }
-            return total;
-        };
 
-        const lastPrunedRes = await this.pool.query<{ id: string; created_at: string; entry_hash: string }>(
-            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < $1 AND entry_hash <> '' ORDER BY chain_seq DESC LIMIT 1`,
-            [cutoffs.auditCutoff]
-        );
-        const lastPrunedAudit = lastPrunedRes.rows[0];
-        if (lastPrunedAudit) {
-            resolveAuditCheckpointKey({ requiredInProduction: true });
+            const deletedCheckpoints = await deleteBatched(
+                "session_checkpoints",
+                "created_at < $1",
+                cutoffs.sessionCutoff
+            );
+            const deletedObservations = await deleteBatched(
+                "metric_observations",
+                "recorded_at < $1",
+                cutoffs.sessionCutoff
+            );
+            const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
+            const deletedCallLogRollups = await deleteBatched(
+                "call_log_hourly_rollup",
+                "hour < $1",
+                rollupCutoff
+            );
+            const deletedQuotaMonths = await deleteBatched(
+                "tenant_monthly_quotas",
+                "month_key < $1",
+                quotaCutoff
+            );
+            const deletedAuditLogs = await deleteBatched(
+                "admin_audit_logs",
+                "created_at < $1",
+                cutoffs.auditCutoff
+            );
+            const deletedWebhookDeliveries = await deleteBatched(
+                "webhook_deliveries",
+                "delivered_at < $1",
+                cutoffs.sessionCutoff
+            );
+            const deletedRateBuckets = await deleteBatched(
+                "rate_limit_buckets",
+                "window_start < $1",
+                cutoffs.rateBucketCutoffMs
+            );
+
+            if (deletedAuditLogs > 0 && lastPrunedAudit) {
+                const cpRes = await exec.query<AuditChainCheckpoint>(
+                    `SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'`
+                );
+                const existingCp = cpRes.rows[0];
+                const nextCp = buildAuditChainCheckpoint({
+                    prev_checkpoint_hash: existingCp?.checkpoint_hash || AUDIT_CHAIN_GENESIS,
+                    last_pruned_id: lastPrunedAudit.id,
+                    last_pruned_created_at: lastPrunedAudit.created_at,
+                    last_pruned_entry_hash: lastPrunedAudit.entry_hash,
+                    pruned_count: Number(existingCp?.pruned_count || 0) + deletedAuditLogs,
+                });
+                await exec.query(
+                    `INSERT INTO audit_chain_checkpoints (
+                        id, last_pruned_id, last_pruned_created_at, last_pruned_entry_hash,
+                        pruned_count, prev_checkpoint_hash, checkpoint_hash, hmac_signature, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    ON CONFLICT (id) DO UPDATE SET
+                        last_pruned_id = EXCLUDED.last_pruned_id,
+                        last_pruned_created_at = EXCLUDED.last_pruned_created_at,
+                        last_pruned_entry_hash = EXCLUDED.last_pruned_entry_hash,
+                        pruned_count = EXCLUDED.pruned_count,
+                        prev_checkpoint_hash = EXCLUDED.prev_checkpoint_hash,
+                        checkpoint_hash = EXCLUDED.checkpoint_hash,
+                        hmac_signature = EXCLUDED.hmac_signature,
+                        updated_at = EXCLUDED.updated_at`,
+                    [
+                        nextCp.id,
+                        nextCp.last_pruned_id,
+                        nextCp.last_pruned_created_at,
+                        nextCp.last_pruned_entry_hash,
+                        nextCp.pruned_count,
+                        nextCp.prev_checkpoint_hash,
+                        nextCp.checkpoint_hash,
+                        nextCp.hmac_signature,
+                        nextCp.updated_at,
+                    ]
+                );
+            }
+
+            return {
+                deleted_checkpoints: deletedCheckpoints,
+                deleted_observations: deletedObservations,
+                deleted_call_logs: deletedCallLogs,
+                deleted_call_log_rollups: deletedCallLogRollups,
+                deleted_quota_months: deletedQuotaMonths,
+                deleted_audit_logs: deletedAuditLogs,
+                deleted_webhook_deliveries: deletedWebhookDeliveries,
+                deleted_rate_buckets: deletedRateBuckets,
+                vacuum_executed: false, // PostgreSQL autovacuum manages MVCC space automatically
+                skipped: false,
+                timestamp: new Date().toISOString(),
+            };
+        });
+
+        if (!lockOutcome.acquired) {
+            return {
+                deleted_checkpoints: 0,
+                deleted_observations: 0,
+                deleted_call_logs: 0,
+                deleted_call_log_rollups: 0,
+                deleted_quota_months: 0,
+                deleted_audit_logs: 0,
+                deleted_webhook_deliveries: 0,
+                deleted_rate_buckets: 0,
+                vacuum_executed: false,
+                skipped: true,
+                timestamp: new Date().toISOString(),
+            };
         }
 
-        const deletedCheckpoints = await deleteBatched(
-            "session_checkpoints",
-            "created_at < $1",
-            cutoffs.sessionCutoff
-        );
-        const deletedObservations = await deleteBatched(
-            "metric_observations",
-            "recorded_at < $1",
-            cutoffs.sessionCutoff
-        );
-        const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
-        const deletedCallLogRollups = await deleteBatched(
-            "call_log_hourly_rollup",
-            "hour < $1",
-            rollupCutoff
-        );
-        const deletedQuotaMonths = await deleteBatched(
-            "tenant_monthly_quotas",
-            "month_key < $1",
-            quotaCutoff
-        );
-        const deletedAuditLogs = await deleteBatched(
-            "admin_audit_logs",
-            "created_at < $1",
-            cutoffs.auditCutoff
-        );
-        const deletedWebhookDeliveries = await deleteBatched(
-            "webhook_deliveries",
-            "delivered_at < $1",
-            cutoffs.sessionCutoff
-        );
-        const deletedRateBuckets = await deleteBatched(
-            "rate_limit_buckets",
-            "window_start < $1",
-            cutoffs.rateBucketCutoffMs
-        );
-
-        if (deletedAuditLogs > 0 && lastPrunedAudit) {
-            const cpRes = await this.pool.query<AuditChainCheckpoint>(
-                `SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'`
-            );
-            const existingCp = cpRes.rows[0];
-            const nextCp = buildAuditChainCheckpoint({
-                prev_checkpoint_hash: existingCp?.checkpoint_hash || AUDIT_CHAIN_GENESIS,
-                last_pruned_id: lastPrunedAudit.id,
-                last_pruned_created_at: lastPrunedAudit.created_at,
-                last_pruned_entry_hash: lastPrunedAudit.entry_hash,
-                pruned_count: Number(existingCp?.pruned_count || 0) + deletedAuditLogs,
-            });
-            await this.pool.query(
-                `INSERT INTO audit_chain_checkpoints (
-                    id, last_pruned_id, last_pruned_created_at, last_pruned_entry_hash,
-                    pruned_count, prev_checkpoint_hash, checkpoint_hash, hmac_signature, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                ON CONFLICT (id) DO UPDATE SET
-                    last_pruned_id = EXCLUDED.last_pruned_id,
-                    last_pruned_created_at = EXCLUDED.last_pruned_created_at,
-                    last_pruned_entry_hash = EXCLUDED.last_pruned_entry_hash,
-                    pruned_count = EXCLUDED.pruned_count,
-                    prev_checkpoint_hash = EXCLUDED.prev_checkpoint_hash,
-                    checkpoint_hash = EXCLUDED.checkpoint_hash,
-                    hmac_signature = EXCLUDED.hmac_signature,
-                    updated_at = EXCLUDED.updated_at`,
-                [
-                    nextCp.id,
-                    nextCp.last_pruned_id,
-                    nextCp.last_pruned_created_at,
-                    nextCp.last_pruned_entry_hash,
-                    nextCp.pruned_count,
-                    nextCp.prev_checkpoint_hash,
-                    nextCp.checkpoint_hash,
-                    nextCp.hmac_signature,
-                    nextCp.updated_at,
-                ]
-            );
-        }
-
-        return {
-            deleted_checkpoints: deletedCheckpoints,
-            deleted_observations: deletedObservations,
-            deleted_call_logs: deletedCallLogs,
-            deleted_call_log_rollups: deletedCallLogRollups,
-            deleted_quota_months: deletedQuotaMonths,
-            deleted_audit_logs: deletedAuditLogs,
-            deleted_webhook_deliveries: deletedWebhookDeliveries,
-            deleted_rate_buckets: deletedRateBuckets,
-            vacuum_executed: false, // PostgreSQL autovacuum manages MVCC space automatically
-            timestamp: new Date().toISOString(),
-        };
+        return lockOutcome.result;
     }
 }

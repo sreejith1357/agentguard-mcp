@@ -2125,4 +2125,122 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         const upgrading = fs.readFileSync("docs/UPGRADING.md", "utf8");
         assert.match(upgrading, /suspended/i);
     });
+
+    it("serializes in-process maintenance runs with a mutex and uses pg_try_advisory_lock on Postgres so only one replica runs", async () => {
+        const { PostgresConnectionPool, PostgresControlPlaneRepository } =
+            await import("../src/repositories/postgresRepository.js");
+        const { RepositoryFactory } = await import("../src/repositories/factory.js");
+        const { runDatabaseMaintenance } = await import("../src/utils/maintenance.js");
+        const factory = RepositoryFactory.getInstance();
+
+        // 1. In-process mutex: two concurrent runDatabaseMaintenance() calls must never overlap
+        let curActive = 0;
+        let maxActive = 0;
+        let totalExecuted = 0;
+        const origGetCtrl = factory.getControlPlaneRepository.bind(factory);
+        (factory as any).getControlPlaneRepository = () => ({
+            async runMaintenance() {
+                curActive += 1;
+                maxActive = Math.max(maxActive, curActive);
+                totalExecuted += 1;
+                await new Promise((r) => setTimeout(r, 40));
+                curActive -= 1;
+                return {
+                    deleted_checkpoints: 0,
+                    deleted_observations: 0,
+                    deleted_call_logs: 1,
+                    deleted_audit_logs: 0,
+                    deleted_webhook_deliveries: 0,
+                    deleted_rate_buckets: 0,
+                    vacuum_executed: false,
+                    timestamp: new Date().toISOString(),
+                };
+            },
+        });
+        try {
+            const [r1, r2] = await Promise.all([runDatabaseMaintenance(), runDatabaseMaintenance()]);
+            assert.equal(r1.deleted_call_logs, 1);
+            assert.equal(r2.deleted_call_logs, 1);
+            assert.equal(totalExecuted, 2);
+            assert.equal(
+                maxActive,
+                1,
+                `Concurrent in-process maintenance overlapped: maxActive=${maxActive}`
+            );
+        } finally {
+            (factory as any).getControlPlaneRepository = origGetCtrl;
+        }
+
+        // 2. Multi-replica Postgres: pg_try_advisory_lock lets one replica run and others skip immediately
+        let lockHeldBy: string | null = null;
+        let deleteRuns = 0;
+        let tryLockCalls = 0;
+        let unlockCalls = 0;
+
+        function makeReplicaPool(replicaName: string) {
+            const customPool: any = {
+                async connect() {
+                    return {
+                        async query(text: string) {
+                            if (/pg_try_advisory_lock/i.test(text)) {
+                                tryLockCalls += 1;
+                                if (lockHeldBy === null) {
+                                    lockHeldBy = replicaName;
+                                    return { rows: [{ locked: true }], rowCount: 1 };
+                                }
+                                return { rows: [{ locked: false }], rowCount: 1 };
+                            }
+                            if (/pg_advisory_unlock/i.test(text)) {
+                                unlockCalls += 1;
+                                if (lockHeldBy === replicaName) lockHeldBy = null;
+                                return { rows: [{ pg_advisory_unlock: true }], rowCount: 1 };
+                            }
+                            if (/DELETE FROM call_logs/i.test(text)) {
+                                deleteRuns += 1;
+                                await new Promise((r) => setTimeout(r, 60));
+                                return { rows: [], rowCount: 3 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        },
+                        release() {},
+                    };
+                },
+                async query(text: string) {
+                    if (/SELECT 1/.test(text)) return { rows: [{ "?column?": 1 }], rowCount: 1 };
+                    return { rows: [], rowCount: 0 };
+                },
+            };
+            const pool = new PostgresConnectionPool("postgres://mock:5432/db", 5, customPool);
+            (pool as any).connected = true;
+            return pool;
+        }
+
+        const repoA = new PostgresControlPlaneRepository(makeReplicaPool("replica-a"));
+        const repoB = new PostgresControlPlaneRepository(makeReplicaPool("replica-b"));
+        const cutoffs = {
+            sessionCutoff: "2026-01-01T00:00:00.000Z",
+            callLogCutoff: "2026-01-01T00:00:00.000Z",
+            auditCutoff: "2026-01-01T00:00:00.000Z",
+            rateBucketCutoffMs: 0,
+        };
+
+        const [resA, resB] = await Promise.all([
+            repoA.runMaintenance(cutoffs),
+            repoB.runMaintenance(cutoffs),
+        ]);
+        assert.ok(tryLockCalls >= 2, "Expected both Postgres replicas to invoke pg_try_advisory_lock");
+        assert.equal(deleteRuns, 1, `Expected only 1 replica to run maintenance deletes, got ${deleteRuns}`);
+        assert.equal(unlockCalls, 1, "Expected holding replica to release pg_advisory_unlock");
+        assert.equal(lockHeldBy, null, "Expected advisory lock to be released after completion");
+
+        const skippedCount = [resA, resB].filter((r: any) => r.skipped === true).length;
+        const ranCount = [resA, resB].filter((r: any) => !r.skipped && r.deleted_call_logs === 3).length;
+        assert.equal(skippedCount, 1, "Expected second replica to skip maintenance");
+        assert.equal(ranCount, 1, "Expected first replica to execute maintenance");
+
+        // Subsequent run after unlock succeeds again
+        const resAfter = (await repoB.runMaintenance(cutoffs)) as any;
+        assert.equal(Boolean(resAfter.skipped), false);
+        assert.equal(resAfter.deleted_call_logs, 3);
+    });
 });
