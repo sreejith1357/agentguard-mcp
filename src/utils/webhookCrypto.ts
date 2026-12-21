@@ -82,7 +82,7 @@ export function encryptWebhookSecret(plaintext: string): string {
     }
     const key = resolveWebhookKek();
     if (!key) {
-        if (process.env.NODE_ENV === "production") {
+        if (process.env.NODE_ENV === "production" && process.env.AGENTGUARD_ALLOW_INSECURE !== "true") {
             throw new Error(
                 "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) must be configured in production to encrypt webhook secrets at rest"
             );

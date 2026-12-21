@@ -120,6 +120,43 @@ export const StartupEnvSchema = z
         }
     });
 
+export function warnUnprotectedSecurityKeys(
+    env: NodeJS.ProcessEnv = process.env,
+    warn: (message: string) => void = console.warn
+): void {
+    const hasKek = Boolean((env.AGENTGUARD_WEBHOOK_KEK || env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim());
+    const hasAuditKey = Boolean((env.AGENTGUARD_AUDIT_KEY || "").trim());
+    const isProd = env.NODE_ENV === "production";
+    const allowInsecure = env.AGENTGUARD_ALLOW_INSECURE === "true";
+
+    if (isProd) {
+        if (allowInsecure) {
+            if (!hasKek) {
+                warn(
+                    "[AgentGuard] WARNING: AGENTGUARD_ALLOW_INSECURE=true is active — AGENTGUARD_WEBHOOK_KEK is not set; webhook secrets are unprotected at rest."
+                );
+            }
+            if (!hasAuditKey) {
+                warn(
+                    "[AgentGuard] WARNING: AGENTGUARD_ALLOW_INSECURE=true is active — AGENTGUARD_AUDIT_KEY is not set; audit pruning checkpoints are unsigned."
+                );
+            }
+        }
+        return;
+    }
+
+    if (!hasKek) {
+        warn(
+            "[AgentGuard] WARNING: Unprotected webhook secrets — AGENTGUARD_WEBHOOK_KEK is not set; webhook secrets are stored unencrypted outside production."
+        );
+    }
+    if (!hasAuditKey) {
+        warn(
+            "[AgentGuard] WARNING: Unprotected audit checkpoint signing — AGENTGUARD_AUDIT_KEY is not set; audit pruning checkpoints use non-production fallback or remain unsigned."
+        );
+    }
+}
+
 /**
  * Validate critical startup environment variables with Zod before opening databases or sockets.
  */
@@ -131,6 +168,22 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
             .join("; ");
         throw new Error(`Invalid startup configuration: ${details}`);
     }
+
+    if (env.NODE_ENV === "production" && env.AGENTGUARD_ALLOW_INSECURE !== "true") {
+        const missingKeys: string[] = [];
+        if (!(env.AGENTGUARD_WEBHOOK_KEK || env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim()) {
+            missingKeys.push("AGENTGUARD_WEBHOOK_KEK");
+        }
+        if (!(env.AGENTGUARD_AUDIT_KEY || "").trim()) {
+            missingKeys.push("AGENTGUARD_AUDIT_KEY");
+        }
+        if (missingKeys.length > 0) {
+            throw new Error(
+                `Invalid startup configuration: Missing required production security keys (${missingKeys.join(", ")}). Configure them or set AGENTGUARD_ALLOW_INSECURE=true to override.`
+            );
+        }
+    }
+
     return {
         STORAGE_BACKEND: parsed.data.STORAGE_BACKEND,
         PORT: parsed.data.PORT,

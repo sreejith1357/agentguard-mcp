@@ -23,7 +23,7 @@ export interface AuditChainCheckpoint {
 export function resolveAuditCheckpointKey(options: { requiredInProduction?: boolean } = {}): string {
     const auditKey = (process.env.AGENTGUARD_AUDIT_KEY || "").trim();
     if (process.env.NODE_ENV === "production") {
-        if (!auditKey && options.requiredInProduction) {
+        if (!auditKey && options.requiredInProduction && process.env.AGENTGUARD_ALLOW_INSECURE !== "true") {
             throw new Error(
                 "AGENTGUARD_AUDIT_KEY must be configured in production to sign or verify audit checkpoints"
             );

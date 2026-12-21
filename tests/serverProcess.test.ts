@@ -253,6 +253,8 @@ describe("Real Server Process Release Verification", () => {
         const proc = spawn(process.execPath, ["dist/index.js"], {
             env: {
                 ...process.env,
+                DOTENV_CONFIG_PATH: "/dev/null",
+                NODE_ENV: "development",
                 HOST: "127.0.0.1",
                 PORT: String(port),
                 AGENTGUARD_DB_PATH: dbFile,

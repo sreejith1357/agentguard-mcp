@@ -904,4 +904,157 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             })
         );
     });
+
+    it("enforces production KEK/audit keys with AGENTGUARD_ALLOW_INSECURE opt-out, verifies Dockerfile NODE_ENV=production, and warns in non-production", async () => {
+        const net = await import("node:net");
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync, spawn } = await import("node:child_process");
+        const valMod: any = await import("../src/utils/validation.js");
+
+        const dockerfile = fs.readFileSync("Dockerfile", "utf8");
+        assert.match(dockerfile, /^ENV\s+NODE_ENV=production$/m);
+
+        // Missing KEK & audit key in production must fail fast unless AGENTGUARD_ALLOW_INSECURE=true
+        assert.throws(
+            () => valMod.validateStartupEnv({ NODE_ENV: "production" }),
+            /AGENTGUARD_WEBHOOK_KEK.*AGENTGUARD_AUDIT_KEY.*AGENTGUARD_ALLOW_INSECURE/s
+        );
+        assert.throws(
+            () => valMod.validateStartupEnv({ NODE_ENV: "production", AGENTGUARD_WEBHOOK_KEK: "k" }),
+            /AGENTGUARD_AUDIT_KEY/
+        );
+        assert.doesNotThrow(() =>
+            valMod.validateStartupEnv({ NODE_ENV: "production", AGENTGUARD_ALLOW_INSECURE: "true" })
+        );
+
+        assert.equal(typeof valMod.warnUnprotectedSecurityKeys, "function", "warnUnprotectedSecurityKeys must exist");
+        const warnsBoth: string[] = [];
+        valMod.warnUnprotectedSecurityKeys({ NODE_ENV: "development" }, (msg: string) => warnsBoth.push(msg));
+        assert.match(warnsBoth.join("\n"), /AGENTGUARD_WEBHOOK_KEK/);
+        assert.match(warnsBoth.join("\n"), /AGENTGUARD_AUDIT_KEY/);
+
+        const warnsAuditOnly: string[] = [];
+        valMod.warnUnprotectedSecurityKeys(
+            { NODE_ENV: "development", AGENTGUARD_WEBHOOK_KEK: "kek_set" },
+            (msg: string) => warnsAuditOnly.push(msg)
+        );
+        assert.doesNotMatch(warnsAuditOnly.join("\n"), /AGENTGUARD_WEBHOOK_KEK/);
+        assert.match(warnsAuditOnly.join("\n"), /AGENTGUARD_AUDIT_KEY/);
+
+        // Real built dist/index.js process checks
+        const getFreePort = () =>
+            new Promise<number>((resolve, reject) => {
+                const s = net.createServer();
+                s.listen(0, "127.0.0.1", () => {
+                    const p = (s.address() as any).port;
+                    s.close((e) => (e ? reject(e) : resolve(p)));
+                });
+            });
+        const stopChild = async (child: ReturnType<typeof spawn>) => {
+            if (child.exitCode !== null || child.signalCode !== null) return;
+            await new Promise<void>((resolve) => {
+                const timer = setTimeout(() => {
+                    try {
+                        child.kill("SIGKILL");
+                    } catch { /* ignore */ }
+                    resolve();
+                }, 2000);
+                child.once("exit", () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+                child.kill("SIGTERM");
+            });
+        };
+        const devPort = await getFreePort();
+        const prodPort = await getFreePort();
+        const tmpDb = path.join(os.tmpdir(), `ag-insecure-test-${Date.now()}.db`);
+        try {
+            let prodFailed = false;
+            try {
+                execFileSync(process.execPath, ["dist/index.js"], {
+                    env: {
+                        PATH: process.env.PATH,
+                        NODE_ENV: "production",
+                        HOST: "127.0.0.1",
+                        PORT: String(devPort),
+                        AGENTGUARD_DB_PATH: tmpDb,
+                        AGENTGUARD_ADMIN_KEY: "adm_secret_123456",
+                        AGENTGUARD_API_KEY: "api_secret_123456",
+                    },
+                    encoding: "utf8",
+                    stdio: "pipe",
+                });
+            } catch (err: any) {
+                prodFailed = err.status !== 0;
+                assert.match(`${err.stdout || ""}${err.stderr || ""}`, /AGENTGUARD_WEBHOOK_KEK/);
+                assert.match(`${err.stdout || ""}${err.stderr || ""}`, /AGENTGUARD_AUDIT_KEY/);
+            }
+            assert.equal(prodFailed, true, "Production startup without KEK/audit key must fail");
+
+            // Non-production startup without keys logs explicit warning for each unprotected item
+            const devChild = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    PATH: process.env.PATH,
+                    NODE_ENV: "development",
+                    HOST: "127.0.0.1",
+                    PORT: String(devPort),
+                    AGENTGUARD_DB_PATH: tmpDb,
+                    AGENTGUARD_DEV_MODE: "true",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            let devLogs = "";
+            devChild.stdout.on("data", (d) => { devLogs += d.toString(); });
+            devChild.stderr.on("data", (d) => { devLogs += d.toString(); });
+            const deadline = Date.now() + 8000;
+            while (
+                Date.now() < deadline &&
+                devChild.exitCode === null &&
+                (!devLogs.includes("AGENTGUARD_WEBHOOK_KEK") ||
+                    !devLogs.includes("AGENTGUARD_AUDIT_KEY") ||
+                    !devLogs.includes("Health check"))
+            ) {
+                await new Promise((r) => setTimeout(r, 100));
+            }
+            await stopChild(devChild);
+            assert.match(devLogs, /AGENTGUARD_WEBHOOK_KEK/);
+            assert.match(devLogs, /AGENTGUARD_AUDIT_KEY/);
+
+            // Production startup with AGENTGUARD_ALLOW_INSECURE=true starts and warns cleanly
+            const insecureProd = spawn(process.execPath, ["dist/index.js"], {
+                env: {
+                    PATH: process.env.PATH,
+                    NODE_ENV: "production",
+                    AGENTGUARD_ALLOW_INSECURE: "true",
+                    HOST: "127.0.0.1",
+                    PORT: String(prodPort),
+                    AGENTGUARD_DB_PATH: tmpDb,
+                    AGENTGUARD_ADMIN_KEY: "adm_secret_123456",
+                    AGENTGUARD_API_KEY: "api_secret_123456",
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            let prodAllowLogs = "";
+            insecureProd.stdout.on("data", (d) => { prodAllowLogs += d.toString(); });
+            insecureProd.stderr.on("data", (d) => { prodAllowLogs += d.toString(); });
+            const deadline2 = Date.now() + 8000;
+            let readyOk = false;
+            while (Date.now() < deadline2 && insecureProd.exitCode === null && !readyOk) {
+                try {
+                    const r = await fetch(`http://127.0.0.1:${prodPort}/readyz`);
+                    if (r.status === 200) readyOk = true;
+                } catch { /* wait */ }
+                if (!readyOk) await new Promise((r) => setTimeout(r, 100));
+            }
+            await stopChild(insecureProd);
+            assert.equal(readyOk, true, `Production server with AGENTGUARD_ALLOW_INSECURE=true must become ready (logs: ${prodAllowLogs})`);
+            assert.match(prodAllowLogs, /AGENTGUARD_ALLOW_INSECURE=true/);
+            assert.match(prodAllowLogs, /AGENTGUARD_WEBHOOK_KEK/);
+            assert.match(prodAllowLogs, /AGENTGUARD_AUDIT_KEY/);
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
 });

@@ -143,6 +143,8 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 const cpProc = spawn(process.execPath, ["dist/index.js"], {
                     env: {
                         ...process.env,
+                        DOTENV_CONFIG_PATH: "/dev/null",
+                        NODE_ENV: "development",
                         HOST: "127.0.0.1",
                         PORT: String(cpPort),
                         AGENTGUARD_DB_PATH: legacyNoneDb,
@@ -151,8 +153,16 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     },
                     stdio: ["ignore", "pipe", "pipe"],
                 });
+                const cpClosed = new Promise<number | null>((resolve) => {
+                    if (cpProc.exitCode !== null || cpProc.signalCode !== null) {
+                        resolve(cpProc.exitCode);
+                        return;
+                    }
+                    cpProc.once("close", (code) => resolve(code));
+                });
                 try {
                     await new Promise((r) => setTimeout(r, 450));
+                    assert.equal(cpProc.exitCode, null, "Expected cpProc server to remain running");
                     const extWriter = new Database(legacyNoneDb);
                     extWriter.exec("INSERT INTO legacy_keep (val) VALUES ('wal-frame-1'), ('wal-frame-2')");
                     extWriter.close();
@@ -163,8 +173,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     reader.close();
                     assert.equal(checkRow.c, 3);
                 } finally {
-                    cpProc.kill("SIGTERM");
-                    await new Promise((r) => cpProc.on("close", r));
+                    if (cpProc.exitCode === null && cpProc.signalCode === null) {
+                        cpProc.kill("SIGTERM");
+                    }
+                    await cpClosed;
                 }
             } finally {
                 cleanupDbFiles(legacyNoneDb);
@@ -894,6 +906,8 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             const srv = spawn(process.execPath, ["dist/index.js"], {
                 env: {
                     ...process.env,
+                    DOTENV_CONFIG_PATH: "/dev/null",
+                    NODE_ENV: "development",
                     HOST: "127.0.0.1",
                     PORT: String(port),
                     AGENTGUARD_DB_PATH: sigDb,

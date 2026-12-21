@@ -78,7 +78,7 @@ import {
 } from "./utils/webhookDispatcher.js";
 import { logAdminActionAsync, listAdminAuditLogsAsync } from "./utils/auditLogger.js";
 import { attachMcpCallTelemetry, enforceHttpMcpGovernance, isToolAllowedByScopes } from "./middleware/requestLogger.js";
-import { parseEnvInt, validateStartupEnv } from "./utils/validation.js";
+import { parseEnvInt, validateStartupEnv, warnUnprotectedSecurityKeys } from "./utils/validation.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
 export const SERVER_VERSION = "4.0.0";
@@ -1520,6 +1520,7 @@ async function ensureStartupTenantSeeded(tenantId: string): Promise<void> {
 async function startStdioMode(): Promise<void> {
     registerProcessErrorHooks();
     validateStartupEnv(process.env);
+    warnUnprotectedSecurityKeys(process.env);
     assertDistinctAuthKeys();
     await RepositoryFactory.getInstance().initialize();
     await ensureStartupTenantSeeded("default-tenant");
@@ -1536,6 +1537,7 @@ async function startStdioMode(): Promise<void> {
 async function startHttpMode(): Promise<void> {
     registerProcessErrorHooks();
     const startupEnv = validateStartupEnv(process.env);
+    warnUnprotectedSecurityKeys(process.env);
     assertDistinctAuthKeys();
     setRequireExplicitTenantContext(true);
     const repoFactory = RepositoryFactory.getInstance();
