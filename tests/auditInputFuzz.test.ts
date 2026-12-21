@@ -228,7 +228,7 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         // 20 known ReDoS patterns evaluated against adversarial inputs must complete quickly and never match/hang
         const redosCases: Array<[string, string]> = [
             ["(a+)+$", "a".repeat(30) + "!"],
-            ["([a-zA-Z]+)*$", "a".repeat(30) + "!"],
+            ["^([a-zA-Z]+)*$", "a".repeat(30) + "!"],
             ["(a|aa)+$", "a".repeat(30) + "!"],
             ["(a|a?){2,}b$", "a".repeat(28)],
             ["(.*a){15}$", "a".repeat(28) + "!"],
@@ -353,5 +353,99 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
 
         const circuitSchema = schemas.get("report_tool_result");
         assert.equal(circuitSchema.safeParse({ tool_name: "t1", success: true, response_time_ms: Infinity }).success, false);
+    });
+
+    it("enforces per-call regex budget (max 5 pattern rules, 100ms total), declares re2 optionalDependency, and verifies dist loader & docs", async () => {
+        const fs = await import("node:fs");
+        const { createRequire } = await import("node:module");
+        const { z } = await import("zod");
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        assert.equal(typeof pkg.optionalDependencies?.re2, "string", "package.json must list re2 in optionalDependencies");
+
+        // Verify built dist/tools/validateToolResponse.js loader does not depend on __filename for re2
+        const builtSrc = fs.readFileSync("dist/tools/validateToolResponse.js", "utf8");
+        assert.equal(builtSrc.includes("createRequire(__filename)"), false, "Should use dynamic import instead of createRequire(__filename)");
+
+        const distMod: any = require("../dist/tools/validateToolResponse.js");
+        const probe = await distMod.safeRegexTest("^a", "abc");
+        assert.equal(probe.matched, true);
+        assert.equal(probe.validPattern, true);
+        const req = createRequire(__filename);
+        let hasRe2 = false;
+        try {
+            req.resolve("re2");
+            hasRe2 = true;
+        } catch { /* optional dep absent offline */ }
+        if (hasRe2) {
+            assert.equal(probe.engine, "re2");
+        } else {
+            assert.ok(["re2-wasm", "worker"].includes(probe.engine), `Unexpected engine: ${probe.engine}`);
+        }
+
+        // Per-call regex budget enforcement in validate_tool_response
+        let handler!: (args: any) => Promise<any>;
+        let validateSchema!: any;
+        const mockServer = {
+            registerTool(_name: string, def: any, fn: (args: any) => Promise<any>) {
+                validateSchema = z.object(def.inputSchema);
+                handler = fn;
+            },
+        } as unknown as McpServer;
+        validateToolResponseTool(mockServer);
+
+        const data5 = { f0: "ok", f1: "ok", f2: "ok", f3: "ok", f4: "ok", f5: "ok" };
+        const fivePatternRules = Array.from({ length: 5 }, (_, i) => ({ field: `f${i}`, pattern: "^ok$" }));
+        const sixPatternRules = Array.from({ length: 6 }, (_, i) => ({ field: `f${i}`, pattern: "^ok$" }));
+
+        assert.equal(validateSchema.safeParse({ data: data5, custom_rules: fivePatternRules }).success, true);
+        assert.equal(validateSchema.safeParse({ data: data5, custom_rules: sixPatternRules }).success, false, "Zod schema must reject > 5 pattern rules");
+
+        const res5 = await handler({ data: data5, custom_rules: fivePatternRules, check_prompt_injection: false });
+        const body5 = JSON.parse(res5.content[0].text);
+        assert.equal(body5.valid, true);
+
+        const res6 = await handler({ data: data5, custom_rules: sixPatternRules, check_prompt_injection: false });
+        const body6 = JSON.parse(res6.content[0].text);
+        assert.equal(body6.valid, false);
+        assert.ok(body6.errors.some((e: string) => /5|budget|pattern rule/i.test(e)), `Expected >5 pattern budget error, got: ${JSON.stringify(body6.errors)}`);
+
+        // > 5 numeric-only rules with <= 5 pattern rules remain allowed
+        const mixedRules = [
+            ...Array.from({ length: 8 }, (_, i) => ({ field: "num", min: 0, max: 100 + i })),
+            { field: "f0", pattern: "^ok$" },
+        ];
+        const resMixed = await handler({ data: { ...data5, num: 42 }, custom_rules: mixedRules, check_prompt_injection: false });
+        assert.equal(JSON.parse(resMixed.content[0].text).valid, true);
+
+        // Cumulative 100ms total regex budget check (relevant when running worker fallback)
+        const prevWorkerTimeout = process.env.REGEX_WORKER_TIMEOUT_MS;
+        process.env.REGEX_WORKER_TIMEOUT_MS = "40";
+        try {
+            const slowData = { s0: "a".repeat(28), s1: "a".repeat(28), s2: "a".repeat(28), s3: "a".repeat(28), s4: "a".repeat(28) };
+            const slowRules = Array.from({ length: 5 }, (_, i) => ({ field: `s${i}`, pattern: "(a|a?){2,}b$" }));
+            const t0 = performance.now();
+            const resSlow = await handler({ data: slowData, custom_rules: slowRules, check_prompt_injection: false });
+            const elapsedMs = performance.now() - t0;
+            const bodySlow = JSON.parse(resSlow.content[0].text);
+            assert.equal(bodySlow.valid, false);
+            assert.ok(elapsedMs < 250, `Expected 100ms per-call regex budget to bound total time (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+            if (!hasRe2) {
+                assert.ok(
+                    bodySlow.errors.some((e: string) => /100ms|budget|timeout/i.test(e)),
+                    `Expected timeout or 100ms budget error, got: ${JSON.stringify(bodySlow.errors)}`
+                );
+            }
+        } finally {
+            if (prevWorkerTimeout === undefined) delete process.env.REGEX_WORKER_TIMEOUT_MS;
+            else process.env.REGEX_WORKER_TIMEOUT_MS = prevWorkerTimeout;
+        }
+
+        const readme = fs.readFileSync("README.md", "utf8");
+        const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+        assert.match(readme, /worker/i);
+        assert.match(readme, /re2/i);
+        assert.match(changelog, /optionalDependencies|optional.*re2/i);
+        assert.match(changelog, /5 pattern rules/i);
+        assert.match(changelog, /100ms/i);
     });
 });

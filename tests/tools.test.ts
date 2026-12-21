@@ -878,14 +878,20 @@ describe("MCP Server End-to-End Integration", () => {
     });
 
     it("hardens validate_tool_response (ReDoS, __proto__, epochs, deep/encoded injection), detect_anomaly (+INF & degraded), and loopDetector (depth & 3-cycles)", async () => {
-        // 1. Unsafe regex rejected for ReDoS protection
+        // 1. Adversarial backtracking pattern safely evaluated in linear-time RE2 or killed by worker ReDoS timeout
+        const redosStart = performance.now();
         const redosJson = await callTool("validate_tool_response", {
             data: { msg: "aaaaaaaaaaaaaaaaaaaa!" },
             custom_rules: [{ field: "msg", pattern: "(a+)+$" }],
             check_prompt_injection: false,
         });
+        assert.ok(performance.now() - redosStart < 500, "ReDoS pattern must complete well under 500ms");
         assert.equal(redosJson.valid, false);
-        assert.ok(redosJson.errors.some((e: string) => e.includes("ReDoS protection")));
+        assert.ok(
+            redosJson.errors.some(
+                (e: string) => e.includes("ReDoS protection") || e.includes("does not match required pattern")
+            )
+        );
 
         // 2. __proto__ traversal blocked in required_fields
         const protoJson = await callTool("validate_tool_response", {

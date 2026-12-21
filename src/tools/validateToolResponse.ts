@@ -12,7 +12,6 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Worker } from "node:worker_threads";
-import { createRequire } from "node:module";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
 import { scanForPromptInjection } from "../utils/injectionDetector.js";
@@ -28,6 +27,8 @@ import type {
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const MAX_REGEX_PATTERN_LEN = 256;
 export const MAX_REGEX_INPUT_LEN = 16_384;
+export const MAX_REGEX_RULES_PER_CALL = 5;
+export const MAX_REGEX_BUDGET_MS_PER_CALL = 100;
 const MAX_REGEX_WORKER_POOL = 4;
 
 export interface RegexEvalResult {
@@ -49,9 +50,8 @@ async function resolveLinearRegexEngine(): Promise<{ kind: "re2" | "re2-wasm"; c
     }
 
     try {
-        const req = createRequire(__filename);
-        const mod = req("re2");
-        const ctor = (mod?.default ?? mod) as Re2Ctor | undefined;
+        const mod = (await import("re2" as string)) as { default?: Re2Ctor } | Re2Ctor;
+        const ctor = (typeof mod === "function" ? mod : mod?.default) as Re2Ctor | undefined;
         if (typeof ctor === "function") {
             cachedRe2Engine = { kind: "re2", ctor };
             return cachedRe2Engine;
@@ -513,6 +513,17 @@ async function validateCustomRules(
     const warnings: string[] = [];
     const results: Record<string, FieldValidationResult> = {};
 
+    const patternRuleCount = rules.filter((r) => r.pattern !== undefined).length;
+    const ruleCountExceeded = patternRuleCount > MAX_REGEX_RULES_PER_CALL;
+    if (ruleCountExceeded) {
+        const reason = `Per-call regex rule budget exceeded: ${patternRuleCount} pattern rules provided (max ${MAX_REGEX_RULES_PER_CALL})`;
+        errors.push(reason);
+        results["security:regex_budget"] = { passed: false, reason };
+    }
+
+    const configuredTimeoutMs = parseEnvInt("REGEX_WORKER_TIMEOUT_MS", 25, 5, 2000);
+    let totalRegexElapsedMs = 0;
+
     for (const rule of rules) {
         const value = getNestedField(data, rule.field);
 
@@ -554,8 +565,24 @@ async function validateCustomRules(
         }
 
         if (rule.pattern !== undefined) {
+            if (ruleCountExceeded) {
+                continue;
+            }
+            const remainingBudgetMs = MAX_REGEX_BUDGET_MS_PER_CALL - totalRegexElapsedMs;
+            if (remainingBudgetMs <= 0) {
+                const budgetMsg = `Per-call regex time budget (${MAX_REGEX_BUDGET_MS_PER_CALL}ms) exceeded before evaluating "${rule.field}"`;
+                results[`rule:${rule.field}:pattern`] = {
+                    passed: false,
+                    reason: budgetMsg,
+                };
+                errors.push(budgetMsg);
+                continue;
+            }
             const strValue = String(value).slice(0, MAX_REGEX_INPUT_LEN);
-            const evalRes = await safeRegexTest(rule.pattern, strValue);
+            const perRuleTimeoutMs = Math.min(configuredTimeoutMs, Math.max(5, Math.ceil(remainingBudgetMs)));
+            const stepStart = performance.now();
+            const evalRes = await safeRegexTest(rule.pattern, strValue, perRuleTimeoutMs);
+            totalRegexElapsedMs += performance.now() - stepStart;
             if (!evalRes.validPattern) {
                 results[`rule:${rule.field}:pattern`] = {
                     passed: false,
@@ -630,9 +657,13 @@ export function validateToolResponseTool(server: McpServer): void {
                 custom_rules: z
                     .array(CustomRuleSchema)
                     .max(50)
+                    .refine(
+                        (rules) => rules.filter((r) => r.pattern !== undefined).length <= MAX_REGEX_RULES_PER_CALL,
+                        { message: `custom_rules may include at most ${MAX_REGEX_RULES_PER_CALL} pattern rules per call` }
+                    )
                     .optional()
                     .default([])
-                    .describe("Per-field sanity rules: numeric bounds and safe regex patterns (max 50 rules)"),
+                    .describe("Per-field sanity rules: numeric bounds (max 50 rules) and regex patterns (max 5 pattern rules / 100ms total regex budget per call)"),
                 check_prompt_injection: z
                     .boolean()
                     .optional()
