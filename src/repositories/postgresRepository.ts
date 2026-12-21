@@ -526,7 +526,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             `);
             await exec.query(`
                 INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'suspended', '${new Date().toISOString()}'
                 FROM call_logs
                 WHERE tenant_id IS NOT NULL AND tenant_id <> ''
                 ON CONFLICT (tenant_id) DO NOTHING
@@ -570,7 +570,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour)`);
             await exec.query(`
                 INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'suspended', '${new Date().toISOString()}'
                 FROM call_logs
                 WHERE tenant_id IS NOT NULL AND tenant_id <> ''
                 ON CONFLICT (tenant_id) DO NOTHING

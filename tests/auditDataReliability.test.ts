@@ -1073,7 +1073,8 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 response_time_ms REAL,
                 error_code TEXT,
                 called_at TEXT NOT NULL,
-                month_key TEXT NOT NULL
+                month_key TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
         `);
         seedDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 100, 'active', ?)").run("q-legacy", "Legacy Q", now);
@@ -1708,5 +1709,74 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         const cfgRef = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
         assert.match(cfgRef, /MAX_CIRCUITS_PER_TENANT.*1000/);
         assert.match(cfgRef, /MAX_BASELINES_PER_TENANT.*1000/);
+    });
+
+    it("migrations 3.2.6 and 3.2.8 create orphaned call_logs tenants as suspended (never active) in SQLite and PostgreSQL", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const fs = await import("node:fs");
+        const { execFileSync } = await import("node:child_process");
+
+        const tmpDb = path.join(os.tmpdir(), `agentguard-orphan-mig-${Date.now()}.db`);
+        const seedDb = new Database(tmpDb);
+        const now = new Date().toISOString();
+        const monthKey = now.slice(0, 7);
+        seedDb.exec(`
+            CREATE TABLE tenants (
+                tenant_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                plan TEXT NOT NULL DEFAULT 'free',
+                monthly_quota INTEGER NOT NULL DEFAULT 1000,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                env TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                response_time_ms REAL,
+                error_code TEXT,
+                called_at TEXT NOT NULL,
+                month_key TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+        `);
+        seedDb.pragma("foreign_keys = OFF");
+        seedDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, 'Known', 'free', 100, 'active', ?)").run("known-t", now);
+        seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)").run("known-t", now, monthKey);
+        seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)").run("orphan-t", now, monthKey);
+        seedDb.close();
+
+        const script = `
+            import assert from "node:assert/strict";
+            const schemaMod = await import("./src/db/schema.js");
+            const db = schemaMod.default?.prepare ? schemaMod.default : schemaMod.default.default;
+            schemaMod.initializeDatabase();
+            const orphanRow = db.prepare("SELECT status FROM tenants WHERE tenant_id = 'orphan-t'").get();
+            const knownRow = db.prepare("SELECT status FROM tenants WHERE tenant_id = 'known-t'").get();
+            assert.equal(knownRow?.status, "active");
+            assert.equal(orphanRow?.status, "suspended", "Orphaned call_logs tenant must be created suspended, not active");
+        `;
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+
+        // Check PostgreSQL migrations 3.2.6 and 3.2.8 SQL strings do not insert 'active' tenants
+        const pgRepoSrc = fs.readFileSync("src/repositories/postgresRepository.ts", "utf8");
+        assert.equal(pgRepoSrc.includes("3.2.6_tenant_monthly_quotas"), true);
+        assert.equal(pgRepoSrc.includes("3.2.8_call_log_hourly_rollup"), true);
+        assert.equal(/INSERT INTO tenants[^;]+call_logs[\s\S]{0,200}'active'/i.test(pgRepoSrc), false);
+        assert.match(pgRepoSrc, /INSERT INTO tenants[\s\S]{0,250}'suspended'[\s\S]{0,250}FROM call_logs/i);
+
+        const upgrading = fs.readFileSync("docs/UPGRADING.md", "utf8");
+        assert.match(upgrading, /suspended/i);
     });
 });

@@ -826,7 +826,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             `);
             database.exec(`
                 INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'suspended', '${new Date().toISOString()}'
                 FROM call_logs
                 WHERE tenant_id IS NOT NULL AND tenant_id != '';
             `);
@@ -870,7 +870,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             `);
             database.exec(`
                 INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
-                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'active', '${new Date().toISOString()}'
+                SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'suspended', '${new Date().toISOString()}'
                 FROM call_logs
                 WHERE tenant_id IS NOT NULL AND tenant_id != '';
             `);
