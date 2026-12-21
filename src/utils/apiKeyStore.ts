@@ -42,12 +42,56 @@ export const PLAN_QUOTAS: Record<string, number> = {
     team: 5000000,
 };
 
-// Simple in-memory cache for ultra-fast verification hot paths (default 5s revocation window)
+// Bounded LRU in-memory cache for verification hot paths (default 5s revocation window, 10k max keys)
 const keyCache = new Map<string, { data: ValidatedKeyContext | null; expiresAt: number }>();
 function getKeyCacheTtlMs(): number {
     return parseEnvInt("API_KEY_CACHE_TTL_MS", 5000, 0, 60000);
 }
+function getKeyCacheMaxEntries(): number {
+    return parseEnvInt("API_KEY_CACHE_MAX", 10_000, 1, 1_000_000);
+}
 let tenantQuotaCacheEpoch = 0;
+
+function setKeyCacheEntry(
+    keyHash: string,
+    entry: { data: ValidatedKeyContext | null; expiresAt: number }
+): void {
+    const maxEntries = getKeyCacheMaxEntries();
+    if (keyCache.has(keyHash)) {
+        keyCache.delete(keyHash);
+    } else {
+        while (keyCache.size >= maxEntries) {
+            const oldestKey = keyCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            keyCache.delete(oldestKey);
+        }
+    }
+    keyCache.set(keyHash, entry);
+}
+
+export function sweepExpiredApiKeyCache(now: number = Date.now()): number {
+    let removed = 0;
+    for (const [hash, entry] of keyCache.entries()) {
+        const keyExp = entry.data?.expires_at ? new Date(entry.data.expires_at).getTime() : Infinity;
+        if (entry.expiresAt <= now || keyExp <= now) {
+            keyCache.delete(hash);
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+const keyCacheSweepTimer = setInterval(() => {
+    sweepExpiredApiKeyCache();
+}, 60_000);
+keyCacheSweepTimer.unref();
+
+export function getApiKeyCacheStats(): { size: number; maxEntries: number } {
+    return {
+        size: keyCache.size,
+        maxEntries: getKeyCacheMaxEntries(),
+    };
+}
 
 export function getTenantQuotaCacheEpoch(): number {
     return tenantQuotaCacheEpoch;
@@ -79,12 +123,12 @@ function parseScopes(raw: string | null | undefined): string[] | null {
 function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: string, now: number): ValidatedKeyContext | null {
     const ttlMs = getKeyCacheTtlMs();
     if (!row) {
-        keyCache.set(keyHash, { data: null, expiresAt: now + ttlMs });
+        setKeyCacheEntry(keyHash, { data: null, expiresAt: now + ttlMs });
         return null;
     }
 
     if (row.expires_at && new Date(row.expires_at).getTime() <= now) {
-        keyCache.set(keyHash, { data: null, expiresAt: now + ttlMs });
+        setKeyCacheEntry(keyHash, { data: null, expiresAt: now + ttlMs });
         return null;
     }
 
@@ -101,20 +145,27 @@ function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: str
         scopes: parseScopes(row.scopes_json),
     };
 
-    keyCache.set(keyHash, { data: context, expiresAt: now + ttlMs });
+    setKeyCacheEntry(keyHash, { data: context, expiresAt: now + ttlMs });
     return context;
 }
 
 function getCachedKey(keyHash: string, now: number): { hit: boolean; value: ValidatedKeyContext | null } {
     const cached = keyCache.get(keyHash);
-    if (cached && cached.expiresAt > now) {
-        if (cached.data?.expires_at && new Date(cached.data.expires_at).getTime() <= now) {
-            keyCache.delete(keyHash);
-            return { hit: true, value: null };
-        }
-        return { hit: true, value: cached.data };
+    if (!cached) {
+        return { hit: false, value: null };
     }
-    return { hit: false, value: null };
+    if (cached.expiresAt <= now) {
+        keyCache.delete(keyHash);
+        return { hit: false, value: null };
+    }
+    if (cached.data?.expires_at && new Date(cached.data.expires_at).getTime() <= now) {
+        keyCache.delete(keyHash);
+        return { hit: true, value: null };
+    }
+    // LRU promotion on cache hit
+    keyCache.delete(keyHash);
+    keyCache.set(keyHash, cached);
+    return { hit: true, value: cached.data };
 }
 
 /**

@@ -896,4 +896,57 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             t.mock.timers.reset();
         }
     });
+
+    it("caps apiKeyStore keyCache at 10,000 LRU entries, sweeps expired entries on 60s interval, and still verifies valid keys after 50,000 random probes", async (t) => {
+        const apiKeyMod: any = await import("../src/utils/apiKeyStore.js");
+        const {
+            createTenant,
+            createApiKey,
+            verifyApiKey,
+            clearApiKeyCache,
+            getApiKeyCacheStats,
+            sweepExpiredApiKeyCache,
+        } = apiKeyMod;
+
+        assert.equal(typeof getApiKeyCacheStats, "function", "getApiKeyCacheStats must exist");
+        assert.equal(typeof sweepExpiredApiKeyCache, "function", "sweepExpiredApiKeyCache must exist");
+
+        const tid = `lru-tenant-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "LRU Test", plan: "free" });
+        const valid = createApiKey({ tenant_id: tid, name: "Valid Key" });
+        clearApiKeyCache();
+
+        assert.equal(verifyApiKey(valid.key)?.tenant_id, tid);
+
+        // Flood with 50,000 random non-existent keys
+        for (let i = 0; i < 50_000; i++) {
+            assert.equal(verifyApiKey(`ag_live_random_${i}_${i.toString(16)}`), null);
+        }
+
+        const stats = getApiKeyCacheStats();
+        assert.equal(stats.maxEntries, 10_000);
+        assert.equal(stats.size <= 10_000, true, `keyCache grew beyond 10,000 cap: ${stats.size}`);
+
+        // Valid key still verifies cleanly after eviction (reloads from DB if evicted)
+        const verifiedAfter = verifyApiKey(valid.key);
+        assert.equal(verifiedAfter?.tenant_id, tid);
+        assert.equal(verifiedAfter?.key_id, valid.id);
+
+        // 60s periodic sweep clears expired cache entries
+        clearApiKeyCache();
+        t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+        try {
+            assert.equal(verifyApiKey(valid.key)?.tenant_id, tid);
+            assert.equal(verifyApiKey("ag_live_nonexistent_sweep_1"), null);
+            assert.equal(getApiKeyCacheStats().size, 2);
+
+            // Advance 61s (> 5s cache TTL) and run sweep
+            t.mock.timers.tick(61_000);
+            const evicted = sweepExpiredApiKeyCache(Date.now());
+            assert.equal(evicted, 2);
+            assert.equal(getApiKeyCacheStats().size, 0);
+        } finally {
+            t.mock.timers.reset();
+        }
+    });
 });
