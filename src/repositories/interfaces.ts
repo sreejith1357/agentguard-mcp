@@ -219,6 +219,12 @@ export interface ICausalTraceRepository {
         projectId?: string
     ): Promise<CheckpointEntry[]> | CheckpointEntry[];
     countRecords(sessionId: string, tenantId?: string, projectId?: string): Promise<number>;
+    checkpointExists?(
+        sessionId: string,
+        checkpointId: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<boolean> | boolean;
     getStats(
         tenantId?: string,
         projectId?: string

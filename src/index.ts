@@ -28,7 +28,7 @@ import { adaptiveBaselineTools } from "./tools/adaptiveBaseline.js";
 import { isSqliteOpened, runWalCheckpoint } from "./db/schema.js";
 import db from "./db/schema.js";
 import { RepositoryFactory } from "./repositories/factory.js";
-import { getStorageStats } from "./utils/storage.js";
+import { getStorageStats, getMaxCheckpointsPerSession, getMaxCheckpointsPerTenant } from "./utils/storage.js";
 import {
     getAllCircuitsAsync,
     getAllCircuitsAcrossTenantsAsync,
@@ -1459,7 +1459,8 @@ app.get("/admin/health", async (_req: Request, res: Response) => {
         storage: {
             total_sessions: storage.total_sessions,
             total_checkpoints: storage.total_checkpoints,
-            checkpoint_limit_per_session: parseEnvInt("MAX_CHECKPOINTS", 10000, 1),
+            checkpoint_limit_per_session: getMaxCheckpointsPerSession(),
+            checkpoint_limit_per_tenant: getMaxCheckpointsPerTenant(),
         },
         usage: usageSummary,
         storage_mode: dbHealth.backend,

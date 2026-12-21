@@ -36,9 +36,8 @@ import {
 } from "./interfaces.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
 import {
-    CheckpointLimitError,
-    MAX_CHECKPOINTS,
     getMaxCheckpointsPerSession,
+    getMaxCheckpointsPerTenant,
     recordSessionEviction,
 } from "../utils/storage.js";
 import {
@@ -777,6 +776,9 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     private stmtDeleteWholeSession = db.prepare<[string, string, string]>(
         `DELETE FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ?`
     );
+    private stmtCheckpointExists = db.prepare<[string, string, string, string], { found: number }>(
+        `SELECT 1 AS found FROM session_checkpoints WHERE checkpoint_id = ? AND tenant_id = ? AND project_id = ? AND session_id = ? LIMIT 1`
+    );
 
     private evictOldestFromSession(tid: string, pid: string, sessionId: string, keepCount: number): number {
         const evictedRows = this.stmtSelectEvictedSession.all(tid, pid, sessionId, keepCount);
@@ -823,13 +825,10 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
         const sessionCap = getMaxCheckpointsPerSession();
-        const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
+        const tenantCap = getMaxCheckpointsPerTenant();
 
         const insertTx = db.transaction(() => {
             const countRow = this.stmtCount.get(tid, pid, sessionId) as { count: number };
-            if (countRow.count >= MAX_CHECKPOINTS) {
-                throw new CheckpointLimitError(sessionId, MAX_CHECKPOINTS);
-            }
 
             this.stmtInsert.run(
                 checkpointId,
@@ -1003,6 +1002,16 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const row = this.stmtCount.get(tid, pid, sessionId) as { count: number };
         return row?.count ?? 0;
+    }
+
+    checkpointExists(
+        sessionId: string,
+        checkpointId: string,
+        tenantId?: string,
+        projectId?: string
+    ): boolean {
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
+        return Boolean(this.stmtCheckpointExists.get(checkpointId, tid, pid, sessionId));
     }
 
     async getStats(

@@ -19,7 +19,6 @@ import {
     sessionExists,
     getStorageStats,
     cleanupOldSessions,
-    CheckpointLimitError,
 } from "../src/utils/storage.js";
 import { runDatabaseMaintenance } from "../src/utils/maintenance.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
@@ -56,7 +55,7 @@ describe("Unified SQLite Storage & CTE Lineage", () => {
                 assert.equal(await sessionExists(testSession), true);
             }));
 
-        it("enforces MAX_CHECKPOINTS cap inside transaction", async () =>
+        it("persists checkpoints inside transaction", async () =>
             tenantContextStorage.run(TEST_TENANT, async () => {
                 const capSession = `cap-session-${Date.now()}`;
 

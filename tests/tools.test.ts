@@ -1148,4 +1148,119 @@ describe("MCP Server End-to-End Integration", () => {
         );
         assert.equal(typeof callLoggerMod.getCallLogFailuresTotal, "function");
     });
+
+    it("enforces same-scope parent_checkpoint_id (PARENT_NOT_FOUND), sanitizes buildErrorResponse DB/SQL/path leaks, unifies checkpoint caps, and fixes /admin/health caps", async () => {
+        const fs = await import("node:fs");
+        const { buildErrorResponse } = await import("../src/utils/response.js");
+        const storageMod: any = await import("../src/utils/storage.js");
+
+        // 1. Stale MAX_CHECKPOINTS / CheckpointLimitError removed
+        assert.equal(storageMod.MAX_CHECKPOINTS, undefined, "Stale MAX_CHECKPOINTS export must be removed");
+        assert.equal(
+            storageMod.CheckpointLimitError,
+            undefined,
+            "Stale CheckpointLimitError export must be removed"
+        );
+        const logCpSrc = fs.readFileSync("src/tools/logCheckpoint.ts", "utf8");
+        assert.equal(
+            logCpSrc.includes("MAX_CHECKPOINTS"),
+            false,
+            "Remove stale MAX_CHECKPOINTS from logCheckpoint.ts"
+        );
+
+        // 2. /admin/health reports real MAX_CHECKPOINTS_PER_SESSION (500) and MAX_CHECKPOINTS_PER_TENANT (3000)
+        const healthRes = await fetch(`${baseUrl}/admin/health`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(healthRes.status, 200);
+        const healthJson = (await healthRes.json()) as any;
+        assert.equal(healthJson.storage.checkpoint_limit_per_session, 500);
+        assert.equal(healthJson.storage.checkpoint_limit_per_tenant, 3000);
+
+        // 3. parent_checkpoint_id must exist in the exact same tenant/project/session
+        const sess1 = `parent-scope-1-${Date.now()}`;
+        const sess2 = `parent-scope-2-${Date.now()}`;
+        const missingParentRes = await callTool("log_checkpoint", {
+            session_id: sess1,
+            checkpoint_type: "decision",
+            content: "Child without existing parent",
+            parent_checkpoint_id: "11111111-1111-4111-8111-111111111111",
+        });
+        assert.equal(missingParentRes.logged, false);
+        assert.equal(missingParentRes.error, "PARENT_NOT_FOUND");
+
+        const root1 = await callTool("log_checkpoint", {
+            session_id: sess1,
+            checkpoint_type: "reasoning",
+            content: "Root in sess1",
+        });
+        assert.equal(root1.logged, true);
+
+        // Parent from sess1 cannot be referenced from sess2
+        const crossSess = await callTool("log_checkpoint", {
+            session_id: sess2,
+            checkpoint_type: "decision",
+            content: "Cross-session parent attempt",
+            parent_checkpoint_id: root1.checkpoint_id,
+        });
+        assert.equal(crossSess.logged, false);
+        assert.equal(crossSess.error, "PARENT_NOT_FOUND");
+
+        // Parent from another tenant cannot be referenced either
+        const otherTenantId = `other-tenant-parent-${Date.now()}`;
+        createTenant({ tenant_id: otherTenantId, name: "Other Parent Tenant", plan: "pro" });
+        const otherKey = createApiKey({ tenant_id: otherTenantId, name: "Other Tenant" });
+        const crossTenant = await callTool(
+            "log_checkpoint",
+            {
+                session_id: sess1,
+                checkpoint_type: "decision",
+                content: "Cross-tenant parent attempt",
+                parent_checkpoint_id: root1.checkpoint_id,
+            },
+            otherKey.key
+        );
+        assert.equal(crossTenant.logged, false);
+        assert.equal(crossTenant.error, "PARENT_NOT_FOUND");
+
+        // Valid parent in same tenant/project/session succeeds
+        const validChild = await callTool("log_checkpoint", {
+            session_id: sess1,
+            checkpoint_type: "decision",
+            content: "Valid same-scope child",
+            parent_checkpoint_id: root1.checkpoint_id,
+        });
+        assert.equal(validChild.logged, true);
+        assert.equal(validChild.parent_checkpoint_id, root1.checkpoint_id);
+
+        // 4. buildErrorResponse & forced DB failure in log_checkpoint never return raw SQL/file-path text
+        const leakedErr = new Error(
+            "SQLITE_CANTOPEN: unable to open /var/lib/secret/agentguard.db on SELECT * FROM session_checkpoints"
+        );
+        const sanitizedDirect = JSON.parse(buildErrorResponse("log_checkpoint", leakedErr).content[0].text);
+        assert.equal(sanitizedDirect.message.includes("/var/lib/secret"), false);
+        assert.equal(sanitizedDirect.message.includes("SELECT"), false);
+        assert.equal(sanitizedDirect.message.includes("session_checkpoints"), false);
+        assert.equal(sanitizedDirect.message.includes("SQLITE_CANTOPEN"), false);
+
+        const traceRepo = RepositoryFactory.getInstance().getCausalTraceRepository();
+        const origAppend = traceRepo.append.bind(traceRepo);
+        traceRepo.append = async () => {
+            throw leakedErr;
+        };
+        try {
+            const dbFailRes = await callTool("log_checkpoint", {
+                session_id: sess1,
+                checkpoint_type: "error",
+                content: "Trigger DB failure",
+            });
+            const serialized = JSON.stringify(dbFailRes);
+            assert.equal(serialized.includes("/var/lib/secret"), false);
+            assert.equal(serialized.includes("SELECT * FROM"), false);
+            assert.equal(serialized.includes("session_checkpoints"), false);
+            assert.equal(serialized.includes("SQLITE_CANTOPEN"), false);
+        } finally {
+            traceRepo.append = origAppend;
+        }
+    });
 });

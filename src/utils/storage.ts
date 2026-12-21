@@ -12,11 +12,12 @@ import { getCausalTraceRepository, getControlPlaneRepository } from "../reposito
 import { resolveTenantScope } from "./auth.js";
 import { parseEnvInt } from "./validation.js";
 
-const _parsed = parseInt(process.env.MAX_CHECKPOINTS ?? "", 10);
-export const MAX_CHECKPOINTS: number = Number.isFinite(_parsed) && _parsed > 0 ? _parsed : 10_000;
-
 export function getMaxCheckpointsPerSession(): number {
     return parseEnvInt("MAX_CHECKPOINTS_PER_SESSION", 500, 1);
+}
+
+export function getMaxCheckpointsPerTenant(): number {
+    return parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
 }
 
 const EVICTED_SESSION_CACHE_MAX = 10_000;
@@ -44,24 +45,9 @@ export function wasSessionEvicted(sessionId: string, tenantId?: string, projectI
     return evictedSessionKeys.has(sessionEvictionKey(tenant_id, project_id, sessionId));
 }
 
-export class CheckpointLimitError extends Error {
-    readonly sessionId: string;
-    readonly limit: number;
-
-    constructor(sessionId: string, limit: number) {
-        super(
-            `Session "${sessionId}" has reached the maximum of ${limit} checkpoints. ` +
-                `Increase MAX_CHECKPOINTS or archive old sessions.`
-        );
-        this.name = "CheckpointLimitError";
-        this.sessionId = sessionId;
-        this.limit = limit;
-    }
-}
-
 /**
  * Atomically insert a checkpoint into storage scoped by tenant.
- * Enforces MAX_CHECKPOINTS limit.
+ * Enforces rolling MAX_CHECKPOINTS_PER_SESSION and MAX_CHECKPOINTS_PER_TENANT eviction caps.
  */
 export async function append<T extends object>(
     sessionId: string,
@@ -70,6 +56,23 @@ export async function append<T extends object>(
     projectId?: string
 ): Promise<void> {
     return getCausalTraceRepository().append(sessionId, record, tenantId, projectId);
+}
+
+/**
+ * Checks whether a parent checkpoint exists in the exact scoped `(tenant_id, project_id, session_id)`.
+ */
+export async function parentCheckpointExistsInSessionAsync(
+    sessionId: string,
+    parentCheckpointId: string,
+    tenantId?: string,
+    projectId?: string
+): Promise<boolean> {
+    const repo = getCausalTraceRepository();
+    if (typeof repo.checkpointExists === "function") {
+        return await repo.checkpointExists(sessionId, parentCheckpointId, tenantId, projectId);
+    }
+    const existing = await repo.readAll<CheckpointEntry>(sessionId, tenantId, projectId);
+    return existing.some((entry) => entry.id === parentCheckpointId);
 }
 
 /**

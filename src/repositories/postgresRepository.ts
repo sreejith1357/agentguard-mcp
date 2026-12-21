@@ -49,9 +49,8 @@ import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { resolveTenantScope } from "../utils/auth.js";
 import {
-    CheckpointLimitError,
-    MAX_CHECKPOINTS,
     getMaxCheckpointsPerSession,
+    getMaxCheckpointsPerTenant,
     recordSessionEviction,
 } from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
@@ -1676,6 +1675,22 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         return Number(res.rows[0]?.count ?? 0);
     }
 
+    async checkpointExists(
+        sessionId: string,
+        checkpointId: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<boolean> {
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
+        const res = await this.pool.query(
+            `SELECT 1 FROM session_checkpoints
+             WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3 AND checkpoint_id = $4
+             LIMIT 1`,
+            [tid, pid, sessionId, checkpointId]
+        );
+        return res.rows.length > 0;
+    }
+
     async getStats(
         tenantId?: string,
         projectId?: string
@@ -1776,12 +1791,8 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
 
         const count = await this.countRecords(sessionId, tid, pid);
-        if (count >= MAX_CHECKPOINTS) {
-            throw new CheckpointLimitError(sessionId, MAX_CHECKPOINTS);
-        }
-
         const sessionCap = getMaxCheckpointsPerSession();
-        const tenantCap = parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
+        const tenantCap = getMaxCheckpointsPerTenant();
         await this.pool.runInTransaction(async (exec) => {
             await exec.query(
                 `INSERT INTO session_checkpoints (
@@ -2026,6 +2037,22 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             [tid, pid, sessionId]
         );
         return Number(res.rows[0]?.count ?? 0);
+    }
+
+    async checkpointExists(
+        sessionId: string,
+        checkpointId: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<boolean> {
+        const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
+        const res = await this.pool.query(
+            `SELECT 1 FROM session_checkpoints
+             WHERE tenant_id = $1 AND project_id = $2 AND session_id = $3 AND checkpoint_id = $4
+             LIMIT 1`,
+            [tid, pid, sessionId, checkpointId]
+        );
+        return res.rows.length > 0;
     }
 
     async getStats(

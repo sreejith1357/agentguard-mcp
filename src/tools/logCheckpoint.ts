@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import { append, querySessionHistoryAsync, CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
+import { append, parentCheckpointExistsInSessionAsync, querySessionHistoryAsync } from "../utils/storage.js";
 import { detectExecutionLoop } from "../utils/loopDetector.js";
 import { getTenantContext } from "../utils/auth.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
@@ -197,6 +197,24 @@ export function logCheckpointTool(server: McpServer): void {
                     });
                 }
 
+                if (parent_checkpoint_id !== undefined) {
+                    const parentExists = await parentCheckpointExistsInSessionAsync(
+                        session_id,
+                        parent_checkpoint_id
+                    );
+                    if (!parentExists) {
+                        return buildResponse({
+                            logged: false,
+                            error: "PARENT_NOT_FOUND",
+                            parent_checkpoint_id,
+                            session_id,
+                            message:
+                                "Referenced parent_checkpoint_id does not exist in the current tenant, project, and session.",
+                            timestamp: new Date().toISOString(),
+                        });
+                    }
+                }
+
                 const checkpointId = crypto.randomUUID();
                 const now = new Date().toISOString();
 
@@ -282,17 +300,6 @@ export function logCheckpointTool(server: McpServer): void {
 
                 return buildResponse(result);
             } catch (error) {
-                if (error instanceof CheckpointLimitError) {
-                    return buildResponse({
-                        logged: false,
-                        error: "CHECKPOINT_LIMIT_REACHED",
-                        session_id: error.sessionId,
-                        limit: error.limit,
-                        message: error.message,
-                        hint: `Set MAX_CHECKPOINTS env var above ${MAX_CHECKPOINTS} to increase the limit, or use a new session_id to start fresh.`,
-                        timestamp: new Date().toISOString(),
-                    });
-                }
                 return buildErrorResponse("log_checkpoint", error);
             }
         }

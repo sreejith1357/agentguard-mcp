@@ -92,7 +92,6 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `WEBHOOK_MAX_CONCURRENCY_PER_TENANT` | `5` | Integer `[1, 100]` | Maximum concurrent outbound webhook deliveries per tenant. |
 | `WEBHOOK_QUEUE_MAX_SIZE` | `1000` | Integer `[1, 100000]` | Bounded in-memory webhook dispatch queue capacity; overflow events are dropped and counted. |
 | `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |
-| `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Hard safety upper bound on stored checkpoints per session (`CheckpointLimitError` if explicitly lowered below `MAX_CHECKPOINTS_PER_SESSION`). |
 | `MAX_CHECKPOINTS_PER_SESSION` | `500` | Integer `>= 1` | Rolling per-session cap in `session_checkpoints`; oldest checkpoints in that session are evicted cleanly on insert (causing `analyze_causality` to set `lineage_truncated: true` without erroring). |
 | `MAX_CHECKPOINTS_PER_TENANT` | `3000` | Integer `>= 1` | Rolling per-tenant row cap across all sessions in `session_checkpoints`; drops the oldest whole sessions first before falling back to intra-session trim if a single active session exceeds the tenant cap. |
 | `SESSION_TTL_DAYS` | `7` | Integer `>= 1` | Retention window in days for `session_checkpoints`, `metric_observations`, and `webhook_deliveries` maintenance pruning. |
