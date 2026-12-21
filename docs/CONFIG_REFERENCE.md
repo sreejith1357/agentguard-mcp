@@ -87,6 +87,8 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 | `QUOTA_RETENTION_MONTHS` | `13` | Integer `>= 1` | Months of `tenant_monthly_quotas` history retained during maintenance (rows older than `13` months are pruned). **Quota accounting:** admitted `tools/call` executions consume `1` unit per `tools/call` item (including JSON-RPC batches and calls whose tool execution returns an error); rejected `401` (invalid/suspended tenant), `403` scope errors, `429` RPM limits, and `429` quota-exceeded calls consume `0` units. |
 | `ALLOWED_HTTP_PORTS` | `"80,443"` | Comma-separated ports `[1, 65535]` | Allowed destination ports in `ssrfGuard.ts` for `health_check` and webhooks. |
 | `SSRF_ALLOWED_PORTS` | *(unset)* | Comma-separated ports `[1, 65535]` | Fallback alias if `ALLOWED_HTTP_PORTS` is unset. |
+| `WEBHOOK_MAX_CONCURRENCY_PER_TENANT` | `5` | Integer `[1, 100]` | Maximum concurrent outbound webhook deliveries per tenant. |
+| `WEBHOOK_QUEUE_MAX_SIZE` | `1000` | Integer `[1, 100000]` | Bounded in-memory webhook dispatch queue capacity; overflow events are dropped and counted. |
 | `REGEX_WORKER_TIMEOUT_MS` | `25` | Integer `[5, 2000]` | Hard execution timeout in ms for custom user regexes in `validate_tool_response`. |
 | `MAX_CHECKPOINTS` | `10000` | Integer `>= 1` | Hard safety upper bound on stored checkpoints per session (`CheckpointLimitError` if explicitly lowered below `MAX_CHECKPOINTS_PER_SESSION`). |
 | `MAX_CHECKPOINTS_PER_SESSION` | `500` | Integer `>= 1` | Rolling per-session cap in `session_checkpoints`; oldest checkpoints in that session are evicted cleanly on insert (causing `analyze_causality` to set `lineage_truncated: true` without erroring). |

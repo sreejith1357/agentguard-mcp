@@ -1057,4 +1057,103 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             else process.env.NODE_ENV = prevNodeEnv;
         }
     });
+
+    it("enforces per-tenant webhook dispatch concurrency cap (default 5) and bounded queue (default 1000) with overflow drop counting", async () => {
+        const webhookDisp: any = await import("../src/utils/webhookDispatcher.js");
+        const { createTenant } = await import("../src/utils/apiKeyStore.js");
+        const schemaMod: any = await import("../src/db/schema.js");
+        const { encryptWebhookSecret } = await import("../src/utils/webhookCrypto.js");
+        assert.equal(typeof webhookDisp.getWebhookDispatchStats, "function", "Expected getWebhookDispatchStats export");
+
+        const defaults = webhookDisp.getWebhookDispatchStats();
+        assert.equal(defaults.per_tenant_concurrency_max, 5);
+        assert.equal(defaults.queue_max, 1000);
+
+        let curInFlight = 0;
+        let maxInFlight = 0;
+        let totalReceived = 0;
+        const slowSrv = http.createServer((_req, res) => {
+            curInFlight += 1;
+            if (curInFlight > maxInFlight) maxInFlight = curInFlight;
+            totalReceived += 1;
+            setTimeout(() => {
+                curInFlight -= 1;
+                res.writeHead(200);
+                res.end("ok");
+            }, 60);
+        });
+        await new Promise<void>((r) => slowSrv.listen(0, "127.0.0.1", r));
+        const port = (slowSrv.address() as any).port;
+
+        const prevConc = process.env.WEBHOOK_MAX_CONCURRENCY_PER_TENANT;
+        const prevQueue = process.env.WEBHOOK_QUEUE_MAX_SIZE;
+        const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+        process.env.AGENTGUARD_WEBHOOK_KEK = crypto.randomBytes(32).toString("hex");
+
+        const db = schemaMod.default;
+        const tid = `wh-cap-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "WH Cap Tenant", plan: "pro" });
+        const whId = `wh_cap_${Date.now()}`;
+        const storedSecret = encryptWebhookSecret("whsec_cap_secret_1234", whId);
+        db.prepare(
+            "INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
+        ).run(whId, tid, `http://127.0.0.1:${port}/hook`, storedSecret, '["circuit.tripped"]', new Date().toISOString());
+
+        try {
+            webhookDisp.resetWebhookDispatchStats();
+            delete process.env.WEBHOOK_MAX_CONCURRENCY_PER_TENANT;
+            delete process.env.WEBHOOK_QUEUE_MAX_SIZE;
+
+            // 1. Fire 12 concurrent events for one tenant -> default cap 5 in-flight max
+            for (let i = 0; i < 12; i++) {
+                webhookDisp.dispatchWebhookEvent(
+                    { tenant_id: tid, event: "circuit.tripped", payload: { i } },
+                    { maxRetries: 1, allowLoopback: true, allowedPorts: [port] }
+                );
+            }
+            const waitDeadline = Date.now() + 4000;
+            while (
+                Date.now() < waitDeadline &&
+                (totalReceived < 12 || webhookDisp.getWebhookDispatchStats().in_flight_total > 0)
+            ) {
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            assert.equal(totalReceived, 12, `Expected all 12 queued webhooks to deliver cleanly, got ${totalReceived}`);
+            assert.ok(maxInFlight <= 5, `Expected max in-flight per tenant <= 5, observed ${maxInFlight}`);
+
+            // 2. Bounded queue overflow drops excess dispatches and tracks counts
+            webhookDisp.resetWebhookDispatchStats();
+            totalReceived = 0;
+            maxInFlight = 0;
+            process.env.WEBHOOK_MAX_CONCURRENCY_PER_TENANT = "1";
+            process.env.WEBHOOK_QUEUE_MAX_SIZE = "4";
+
+            for (let i = 0; i < 10; i++) {
+                webhookDisp.dispatchWebhookEvent(
+                    { tenant_id: tid, event: "circuit.tripped", payload: { burst: i } },
+                    { maxRetries: 1, allowLoopback: true, allowedPorts: [port] }
+                );
+            }
+            const statsImmediate = webhookDisp.getWebhookDispatchStats();
+            assert.equal(statsImmediate.dropped_total, 6, `Expected 6 overflow drops from queue_max=4, got ${statsImmediate.dropped_total}`);
+            assert.equal(statsImmediate.dropped_by_tenant[tid], 6);
+
+            const waitDeadline2 = Date.now() + 3000;
+            while (Date.now() < waitDeadline2 && totalReceived < 4) {
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            await new Promise((r) => setTimeout(r, 100));
+            assert.equal(totalReceived, 4, `Expected exactly 4 queued webhooks delivered, got ${totalReceived}`);
+            assert.equal(maxInFlight, 1);
+        } finally {
+            db.prepare("DELETE FROM webhooks WHERE id = ?").run(whId);
+            if (prevConc === undefined) delete process.env.WEBHOOK_MAX_CONCURRENCY_PER_TENANT;
+            else process.env.WEBHOOK_MAX_CONCURRENCY_PER_TENANT = prevConc;
+            if (prevQueue === undefined) delete process.env.WEBHOOK_QUEUE_MAX_SIZE;
+            else process.env.WEBHOOK_QUEUE_MAX_SIZE = prevQueue;
+            if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            await new Promise<void>((r) => slowSrv.close(() => r()));
+        }
+    });
 });

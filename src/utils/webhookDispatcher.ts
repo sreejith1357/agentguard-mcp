@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
 import { encryptWebhookSecret, decryptWebhookSecret } from "./webhookCrypto.js";
+import { parseEnvInt } from "./validation.js";
 import {
     getSSRFBlockCategory,
     getAllowedOutboundPorts,
@@ -441,25 +442,179 @@ export async function deliverWebhookWithRetry(
     return false;
 }
 
+interface QueuedWebhookDispatch {
+    tenant_id: string;
+    event: WebhookEvent;
+    payload: Record<string, unknown>;
+    options: WebhookDispatchOptions;
+}
+
+const MAX_DROP_TRACKED_TENANTS = 10_000;
+const webhookDispatchQueue: QueuedWebhookDispatch[] = [];
+const tenantInFlight = new Map<string, number>();
+const tenantSlotWaiters = new Map<string, Array<() => void>>();
+const droppedByTenant = new Map<string, number>();
+let totalInFlight = 0;
+let droppedTotal = 0;
+let drainScheduled = false;
+
+function getWebhookMaxConcurrencyPerTenant(): number {
+    return parseEnvInt("WEBHOOK_MAX_CONCURRENCY_PER_TENANT", 5, 1, 100);
+}
+
+function getWebhookQueueMaxSize(): number {
+    return parseEnvInt("WEBHOOK_QUEUE_MAX_SIZE", 1000, 1, 100_000);
+}
+
+function recordWebhookDrop(tenantId: string): void {
+    droppedTotal += 1;
+    if (droppedByTenant.size >= MAX_DROP_TRACKED_TENANTS && !droppedByTenant.has(tenantId)) {
+        const oldest = droppedByTenant.keys().next().value;
+        if (oldest !== undefined) droppedByTenant.delete(oldest);
+    }
+    droppedByTenant.set(tenantId, (droppedByTenant.get(tenantId) ?? 0) + 1);
+}
+
+function releaseTenantSlot(tenantId: string): void {
+    totalInFlight = Math.max(0, totalInFlight - 1);
+    const cur = tenantInFlight.get(tenantId) ?? 0;
+    if (cur <= 1) {
+        tenantInFlight.delete(tenantId);
+    } else {
+        tenantInFlight.set(tenantId, cur - 1);
+    }
+    const waiters = tenantSlotWaiters.get(tenantId);
+    if (waiters && waiters.length > 0) {
+        const next = waiters.shift()!;
+        if (waiters.length === 0) tenantSlotWaiters.delete(tenantId);
+        tenantInFlight.set(tenantId, (tenantInFlight.get(tenantId) ?? 0) + 1);
+        totalInFlight += 1;
+        next();
+        return;
+    }
+    if (webhookDispatchQueue.length > 0) {
+        scheduleWebhookDrain();
+    }
+}
+
+async function acquireTenantSlot(tenantId: string, cap: number): Promise<void> {
+    const cur = tenantInFlight.get(tenantId) ?? 0;
+    if (cur < cap) {
+        tenantInFlight.set(tenantId, cur + 1);
+        totalInFlight += 1;
+        return;
+    }
+    await new Promise<void>((resolve) => {
+        const list = tenantSlotWaiters.get(tenantId) ?? [];
+        list.push(resolve);
+        tenantSlotWaiters.set(tenantId, list);
+    });
+}
+
+async function runQueuedWebhookDispatch(item: QueuedWebhookDispatch, cap: number): Promise<void> {
+    try {
+        const webhooks = (await listWebhooksAsync(item.tenant_id, true)).filter(
+            (wh) => wh.is_active && wh.events.includes(item.event)
+        );
+        if (webhooks.length === 0) return;
+
+        // Use the task's held slot for the first matching webhook; fan-out acquires bounded tenant slots
+        const [first, ...rest] = webhooks;
+        await Promise.allSettled([
+            deliverWebhookWithRetry(first, item.event, item.payload, item.options),
+            ...rest.map(async (wh) => {
+                await acquireTenantSlot(item.tenant_id, cap);
+                try {
+                    await deliverWebhookWithRetry(wh, item.event, item.payload, item.options);
+                } finally {
+                    releaseTenantSlot(item.tenant_id);
+                }
+            }),
+        ]);
+    } catch (err) {
+        console.error("Webhook dispatch error:", err);
+    } finally {
+        releaseTenantSlot(item.tenant_id);
+    }
+}
+
+function drainWebhookQueue(): void {
+    const cap = getWebhookMaxConcurrencyPerTenant();
+    let idx = 0;
+    while (idx < webhookDispatchQueue.length) {
+        const item = webhookDispatchQueue[idx];
+        const cur = tenantInFlight.get(item.tenant_id) ?? 0;
+        if (cur >= cap) {
+            idx += 1;
+            continue;
+        }
+        webhookDispatchQueue.splice(idx, 1);
+        tenantInFlight.set(item.tenant_id, cur + 1);
+        totalInFlight += 1;
+        void runQueuedWebhookDispatch(item, cap);
+    }
+}
+
+function scheduleWebhookDrain(): void {
+    if (drainScheduled) return;
+    drainScheduled = true;
+    setImmediate(() => {
+        drainScheduled = false;
+        drainWebhookQueue();
+    });
+}
+
+export function getWebhookDispatchStats(): {
+    queue_depth: number;
+    queue_max: number;
+    per_tenant_concurrency_max: number;
+    in_flight_total: number;
+    in_flight_by_tenant: Record<string, number>;
+    dropped_total: number;
+    dropped_by_tenant: Record<string, number>;
+} {
+    return {
+        queue_depth: webhookDispatchQueue.length,
+        queue_max: getWebhookQueueMaxSize(),
+        per_tenant_concurrency_max: getWebhookMaxConcurrencyPerTenant(),
+        in_flight_total: totalInFlight,
+        in_flight_by_tenant: Object.fromEntries(tenantInFlight.entries()),
+        dropped_total: droppedTotal,
+        dropped_by_tenant: Object.fromEntries(droppedByTenant.entries()),
+    };
+}
+
+export function resetWebhookDispatchStats(): void {
+    webhookDispatchQueue.length = 0;
+    tenantInFlight.clear();
+    tenantSlotWaiters.clear();
+    droppedByTenant.clear();
+    totalInFlight = 0;
+    droppedTotal = 0;
+    drainScheduled = false;
+}
+
 /**
- * Dispatches an event payload to all matching active webhooks asynchronously in parallel.
+ * Enqueues an event payload for bounded async delivery across matching active webhooks
+ * (default per-tenant concurrency cap: 5; default bounded queue: 1,000, dropping overflow).
  */
 export function dispatchWebhookEvent(
     params: { tenant_id: string; event: WebhookEvent; payload: Record<string, any> },
     options: WebhookDispatchOptions = {}
 ): void {
-    setImmediate(async () => {
-        try {
-            const webhooks = (await listWebhooksAsync(params.tenant_id, true)).filter(
-                (wh) => wh.is_active && wh.events.includes(params.event)
-            );
-            if (webhooks.length === 0) return;
-
-            await Promise.allSettled(
-                webhooks.map((wh) => deliverWebhookWithRetry(wh, params.event, params.payload, options))
-            );
-        } catch (err) {
-            console.error("Webhook dispatch error:", err);
-        }
+    const maxQueue = getWebhookQueueMaxSize();
+    if (webhookDispatchQueue.length >= maxQueue) {
+        recordWebhookDrop(params.tenant_id);
+        console.warn(
+            `[AgentGuard] Webhook dispatch queue full (${webhookDispatchQueue.length}/${maxQueue}); dropped event '${params.event}' for tenant '${params.tenant_id}' (total dropped: ${droppedTotal}).`
+        );
+        return;
+    }
+    webhookDispatchQueue.push({
+        tenant_id: params.tenant_id,
+        event: params.event,
+        payload: params.payload,
+        options,
     });
+    scheduleWebhookDrain();
 }
