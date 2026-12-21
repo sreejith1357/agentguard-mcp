@@ -1317,4 +1317,181 @@ describe("MCP Server End-to-End Integration", () => {
         const closedState = await callTool("get_circuit_state", { tool_name: literalName }, keyInfo.key);
         assert.equal(closedState.state, "CLOSED");
     });
+
+    it("pins @modelcontextprotocol/sdk version and verifies pooled McpServer reset clears client state across reuses", async () => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const { createRequire } = await import("node:module");
+        const req = createRequire(import.meta.url);
+        const sdkEntry = req.resolve("@modelcontextprotocol/sdk/server/mcp.js");
+        let sdkRoot = path.dirname(sdkEntry);
+        let sdkPkg: { name?: string; version?: string } = {};
+        while (sdkRoot !== path.dirname(sdkRoot)) {
+            const candidate = path.join(sdkRoot, "package.json");
+            if (fs.existsSync(candidate)) {
+                const parsedPkg = JSON.parse(fs.readFileSync(candidate, "utf8")) as {
+                    name?: string;
+                    version?: string;
+                };
+                if (parsedPkg.name === "@modelcontextprotocol/sdk") {
+                    sdkPkg = parsedPkg;
+                    break;
+                }
+            }
+            sdkRoot = path.dirname(sdkRoot);
+        }
+
+        // Fail loudly on @modelcontextprotocol/sdk upgrade so releaseMcpServer internal reset keys are re-verified.
+        const PINNED_SDK_VERSION = "1.32.2";
+        assert.equal(
+            sdkPkg.version,
+            PINNED_SDK_VERSION,
+            `@modelcontextprotocol/sdk changed from ${PINNED_SDK_VERSION} to ${sdkPkg.version}; re-verify releaseMcpServer private field reset in src/index.ts before updating pin`
+        );
+
+        // 1. Live HTTP /mcp pool reuse: two sequential distinct client initialize + tools/call cycles must reuse pooled McpServer
+        const metricsBeforeRes = await fetch(`${baseUrl}/admin/metrics`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(metricsBeforeRes.status, 200);
+        const metricsBeforeText = await metricsBeforeRes.text();
+        const reusesBefore = Number(
+            metricsBeforeText.match(/^agentguard_mcp_server_reuses_total\s+(\d+)/m)?.[1] ?? "0"
+        );
+
+        const initAlpha = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 9001,
+                method: "initialize",
+                params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: { roots: { listChanged: true } },
+                    clientInfo: { name: "pool-client-alpha", version: "1.0.0" },
+                },
+            }),
+        });
+        assert.equal(initAlpha.status, 200);
+        await initAlpha.text();
+
+        const initBeta = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 9002,
+                method: "initialize",
+                params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "pool-client-beta", version: "2.0.0" },
+                },
+            }),
+        });
+        assert.equal(initBeta.status, 200);
+        await initBeta.text();
+
+        const metricsAfterRes = await fetch(`${baseUrl}/admin/metrics`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(metricsAfterRes.status, 200);
+        const metricsAfterText = await metricsAfterRes.text();
+        const reusesAfter = Number(
+            metricsAfterText.match(/^agentguard_mcp_server_reuses_total\s+(\d+)/m)?.[1] ?? "0"
+        );
+        assert.ok(
+            reusesAfter >= reusesBefore + 1,
+            `Expected pooled McpServer reuse counter to increase (${reusesBefore} -> ${reusesAfter})`
+        );
+
+        // 2. Direct SDK internal field check mirroring releaseMcpServer() across close + reconnect
+        const { createMcpServer } = await import("../src/index.js");
+        const { StreamableHTTPServerTransport } =
+            await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+        const pooledServer = createMcpServer();
+        const inner = pooledServer.server as unknown as {
+            _transport?: unknown;
+            _clientCapabilities?: unknown;
+            _clientVersion?: unknown;
+        };
+
+        const runOneShot = async (
+            srv: ReturnType<typeof createMcpServer>,
+            payload: Record<string, unknown>
+        ): Promise<{ statusCode: number; body: string }> => {
+            const t = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+            await srv.connect(t);
+            const appSrv = http.createServer(async (req, res) => {
+                const chunks: Buffer[] = [];
+                req.on("data", (c: Buffer) => chunks.push(c));
+                req.on("end", async () => {
+                    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                    await t.handleRequest(req as any, res as any, parsed);
+                });
+            });
+            await new Promise<void>((r) => appSrv.listen(0, "127.0.0.1", () => r()));
+            try {
+                const addr = appSrv.address() as { port: number };
+                const resp = await fetch(`http://127.0.0.1:${addr.port}/`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                    },
+                    body: JSON.stringify(payload),
+                });
+                const body = await resp.text();
+                return { statusCode: resp.status, body };
+            } finally {
+                await t.close();
+                await srv.close();
+                await new Promise<void>((r) => appSrv.close(() => r()));
+            }
+        };
+
+        const r1 = await runOneShot(pooledServer, {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+                protocolVersion: "2024-11-05",
+                capabilities: { roots: { listChanged: true } },
+                clientInfo: { name: "client-one", version: "1.1.0" },
+            },
+        });
+        assert.equal(r1.statusCode, 200);
+        assert.equal(inner._transport, undefined, "Expected SDK close() to clear _transport");
+        assert.equal(pooledServer.server.getClientVersion()?.name, "client-one");
+        assert.ok(pooledServer.server.getClientCapabilities()?.roots);
+
+        // Apply exact releaseMcpServer reset & ensure getters see cleared state before reuse
+        inner._clientCapabilities = undefined;
+        inner._clientVersion = undefined;
+        assert.equal(pooledServer.server.getClientVersion(), undefined);
+        assert.equal(pooledServer.server.getClientCapabilities(), undefined);
+
+        const r2 = await runOneShot(pooledServer, {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "initialize",
+            params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "client-two", version: "2.2.0" },
+            },
+        });
+        assert.equal(r2.statusCode, 200);
+        assert.equal(pooledServer.server.getClientVersion()?.name, "client-two");
+        assert.equal(pooledServer.server.getClientCapabilities()?.roots, undefined);
+    });
 });
