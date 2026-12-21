@@ -265,6 +265,48 @@ class TestWebhookSignatureVerification(unittest.TestCase):
                 now_seconds=now_sec + 60,
             )
         )
+        forged_v1_header = f"t={now_sec},v1={sig_legacy_v1}"
+        self.assertTrue(
+            verify_webhook_signature(
+                body,
+                forged_v1_header,
+                secret,
+                tolerance_seconds=300,
+                now_seconds=now_sec,
+            )
+        )
+        self.assertFalse(
+            verify_webhook_signature(
+                body,
+                forged_v1_header,
+                secret,
+                tolerance_seconds=300,
+                now_seconds=now_sec,
+                require_v2=True,
+            )
+        )
+        self.assertFalse(
+            verify_webhook_signature(
+                body,
+                dual_header,
+                secret,
+                signature_version="v1",
+                tolerance_seconds=300,
+                now_seconds=now_sec,
+                require_v2=True,
+            )
+        )
+        self.assertTrue(
+            verify_webhook_signature(
+                body,
+                dual_header,
+                secret,
+                signature_version="v2",
+                tolerance_seconds=300,
+                now_seconds=now_sec,
+                require_v2=True,
+            )
+        )
 
     def test_plain_text_proxy_403_raises_agentguard_error(self):
         client = AgentGuardClient(base_url="http://localhost:3000", api_key="ag_live_test", max_retries=0)

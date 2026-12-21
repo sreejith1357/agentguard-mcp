@@ -292,11 +292,15 @@ export function verifyWebhookSignature(
     secret: string,
     toleranceSeconds: number = 300,
     nowSeconds: number = Math.floor(Date.now() / 1000),
-    signatureVersionHeader?: string
+    signatureVersionHeader?: string,
+    requireV2: boolean = false
 ): boolean {
     if (!signatureHeader || !secret) return false;
     const reqVersion = signatureVersionHeader?.trim().toLowerCase();
     if (reqVersion && reqVersion !== "v1" && reqVersion !== "v2") {
+        return false;
+    }
+    if (requireV2 && reqVersion === "v1") {
         return false;
     }
 
@@ -323,13 +327,13 @@ export function verifyWebhookSignature(
         return Number.isFinite(tNum) && Math.abs(nowSeconds - tNum) <= toleranceSeconds;
     })();
 
-    // Prefer v2 (required when X-AgentGuard-Signature-Version is v2)
-    if (parts.v2 && reqVersion !== "v1") {
+    // Prefer v2 (required when requireV2 is true or X-AgentGuard-Signature-Version is v2)
+    if (parts.v2 && (requireV2 || reqVersion !== "v1")) {
         if (!timestampValid) return false;
         const expectedV2 = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
         return compareHex(parts.v2, expectedV2);
     }
-    if (reqVersion === "v2") {
+    if (requireV2 || reqVersion === "v2") {
         return false;
     }
 
@@ -358,9 +362,11 @@ export async function deliverWebhookWithRetry(
 ): Promise<boolean> {
     const maxRetries = options.maxRetries ?? 3;
     const retryDelaysMs = options.retryDelaysMs ?? [1000, 4000, 16000];
+    const eventId = crypto.randomUUID();
     const timestampSec = Math.floor(Date.now() / 1000);
     const timestampIso = new Date(timestampSec * 1000).toISOString();
     const body = JSON.stringify({
+        event_id: eventId,
         event,
         tenant_id: wh.tenant_id,
         timestamp: timestampIso,
@@ -384,6 +390,7 @@ export async function deliverWebhookWithRetry(
                     "Content-Type": "application/json",
                     "User-Agent": "AgentGuard-MCP-Webhook/4.0.0",
                     "X-AgentGuard-Event": event,
+                    "X-AgentGuard-Event-Id": eventId,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
                     "X-AgentGuard-Signature-Version": "v2",
                     "X-AgentGuard-Signature": signatureHeader,

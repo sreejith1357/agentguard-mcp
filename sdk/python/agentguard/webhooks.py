@@ -18,18 +18,23 @@ def verify_webhook_signature(
     signature_version: Optional[str] = None,
     tolerance_seconds: int = 300,
     now_seconds: Optional[int] = None,
+    require_v2: bool = False,
 ) -> bool:
     """
     Verify an incoming AgentGuard webhook signature (`X-AgentGuard-Signature`).
 
     - v2 (`X-AgentGuard-Signature-Version: v2`, `t=<unix>,v2=<hex>`): HMAC-SHA256 over ``f"{t}.{body}"``.
-    - v1 (`t=<unix>,v1=<hex>` or legacy `v1=<hex>`): accepted when `signature_version` is omitted or ``"v1"``.
+    - v1 (`t=<unix>,v1=<hex>` or legacy `v1=<hex>`): accepted only when ``require_v2`` is False and
+      ``signature_version`` is omitted or ``"v1"``. Enable ``require_v2=True`` in production once
+      migrated to block legacy v1 signature replay with forged timestamps.
     """
     if not signature_header or not secret:
         return False
 
     req_version = signature_version.strip().lower() if signature_version else None
     if req_version is not None and req_version not in ("v1", "v2"):
+        return False
+    if require_v2 and req_version == "v1":
         return False
 
     body_text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
@@ -49,14 +54,14 @@ def verify_webhook_signature(
 
     secret_bytes = secret.encode("utf-8")
 
-    if "v2" in parts and req_version != "v1":
+    if "v2" in parts and (require_v2 or req_version != "v1"):
         sig_v2 = parts["v2"]
         if not timestamp_valid or not _HEX_64_RE.match(sig_v2):
             return False
         expected_v2 = hmac.new(secret_bytes, f"{t_str}.{body_text}".encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig_v2.lower(), expected_v2)
 
-    if req_version == "v2":
+    if require_v2 or req_version == "v2":
         return False
 
     sig_v1 = parts.get("v1", "")

@@ -817,4 +817,78 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             await new Promise<void>((r) => hookSrv.close(() => r()));
         }
     });
+
+    it("enforces requireV2 against captured v1 + forged timestamp and includes unique event_id body field + X-AgentGuard-Event-Id header", async () => {
+        const webhookDisp: any = await import("../src/utils/webhookDispatcher.js");
+        const secret = "whsec_require_v2_test_secret_123456";
+        const body = JSON.stringify({ event: "circuit.tripped", data: { tool: "search" } });
+        const capturedSec = 1_690_000_000;
+        const forgedNowSec = 1_700_000_000;
+        const capturedV1 = crypto.createHmac("sha256", secret).update(body).digest("hex");
+        const validV2 = crypto.createHmac("sha256", secret).update(`${forgedNowSec}.${body}`).digest("hex");
+
+        // Captured v1 signature paired with a forged fresh timestamp is accepted by legacy v1 fallback
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v1=${capturedV1}`, secret, 300, forgedNowSec, undefined, false),
+            true
+        );
+        // With requireV2 = true, captured v1 with forged `t` MUST be rejected!
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v1=${capturedV1}`, secret, 300, forgedNowSec, undefined, true),
+            false
+        );
+        // With requireV2 = true, valid v2 at forgedNowSec succeeds (and version="v1" downgrade is rejected)
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`, secret, 300, forgedNowSec, "v2", true),
+            true
+        );
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`, secret, 300, forgedNowSec, "v1", true),
+            false
+        );
+        assert.equal(capturedSec < forgedNowSec, true);
+
+        // Deliver two webhook events and inspect unique event_id + X-AgentGuard-Event-Id header
+        const seenDeliveries: Array<{ headerId: string; bodyEventId: string }> = [];
+        const srv = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                seenDeliveries.push({
+                    headerId: String(req.headers["x-agentguard-event-id"] || ""),
+                    bodyEventId: String(parsed.event_id || ""),
+                });
+                res.writeHead(200);
+                res.end("ok");
+            });
+        });
+        await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+        const port = (srv.address() as any).port;
+        const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+        process.env.AGENTGUARD_WEBHOOK_KEK = crypto.randomBytes(32).toString("hex");
+        try {
+            const wh = {
+                id: "wh_evt_id_test",
+                tenant_id: "default-tenant",
+                url: `http://127.0.0.1:${port}/hook`,
+                secret: "whsec_evt_id_test_1234",
+                events: ["circuit.tripped"],
+                is_active: true,
+                created_at: new Date().toISOString(),
+            };
+            assert.equal(await webhookDisp.deliverWebhookWithRetry(wh, "circuit.tripped", { tool: "t1" }, { allowLoopback: true, allowedPorts: [port] }), true);
+            assert.equal(await webhookDisp.deliverWebhookWithRetry(wh, "circuit.tripped", { tool: "t2" }, { allowLoopback: true, allowedPorts: [port] }), true);
+            assert.equal(seenDeliveries.length, 2);
+            for (const d of seenDeliveries) {
+                assert.match(d.headerId, /^[0-9a-f-]{36}$/i);
+                assert.equal(d.headerId, d.bodyEventId);
+            }
+            assert.notEqual(seenDeliveries[0].headerId, seenDeliveries[1].headerId);
+        } finally {
+            if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            await new Promise<void>((r) => srv.close(() => r()));
+        }
+    });
 });

@@ -50,9 +50,9 @@ In `NODE_ENV=production`, the server now **fails closed** if key environment var
 - **HTTP Validation**: Repeated query params, JSON nesting depth `> 64`, `NaN`/`Infinity` numerics, non-matching `X-Request-ID` headers (`^[A-Za-z0-9._-]{1,64}$`), and non-local dev `Host`/`Origin` are rejected or normalized with structured JSON error bodies.
 
 ### Step 4: Dual Webhook Signing (`v2` + Legacy `v1`) Rollout
-1. **Default Dual Delivery**: AgentGuard emits `X-AgentGuard-Signature-Version: v2` and `X-AgentGuard-Signature: t=<unix_sec>,v2=<hex_v2>,v1=<hex_v1>` (`v2` = HMAC-SHA256 over `${t}.${rawBody}`, `v1` = HMAC-SHA256 over `rawBody`). Legacy `v1` receivers and upgraded `v2` receivers both verify during rollout.
-2. **Upgrade Receivers**: Upgrade your Python (`agentguard-mcp-sdk`) or Node receivers (`verify_webhook_signature` / `verifyWebhookSignature`) to accept `v2` timestamps and `${t}.${rawBody}` signing.
-3. **Disable Legacy `v1`**: Once all webhook consumers verify `v2`, set `WEBHOOK_SIGNATURE_V1=false` to emit `v2` signatures exclusively.
+1. **Default Dual Delivery**: AgentGuard includes a unique UUID `event_id` in the JSON body (`X-AgentGuard-Event-Id` header) for deduplication and emits `X-AgentGuard-Signature-Version: v2` with `X-AgentGuard-Signature: t=<unix_sec>,v2=<hex_v2>,v1=<hex_v1>` (`v2` = HMAC-SHA256 over `${t}.${rawBody}`, `v1` = HMAC-SHA256 over `rawBody`). Legacy `v1` receivers and upgraded `v2` receivers both verify during rollout.
+2. **Upgrade & Enforce Receivers (`requireV2` / `require_v2=True`)**: Upgrade your Python (`agentguard-mcp-sdk`) or Node receivers (`verify_webhook_signature` / `verifyWebhookSignature`) to accept `v2` timestamps and `${t}.${rawBody}` signing. Because body-only `v1` signatures do not bind `t`, always enable `requireV2 = true` (Node) or `require_v2=True` (Python) once upgraded to reject captured `v1` signatures paired with forged `t` values.
+3. **Disable Legacy `v1`**: Once all webhook consumers verify `v2` with `requireV2`/`require_v2=True`, set `WEBHOOK_SIGNATURE_V1=false` to emit `v2` signatures exclusively.
 
 ### Step 5: Webhook Key Rotation (Zero Downtime)
 To rotate `AGENTGUARD_WEBHOOK_KEK`:
