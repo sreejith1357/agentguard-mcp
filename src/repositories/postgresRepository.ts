@@ -618,6 +618,15 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_chain_seq ON admin_audit_logs(chain_seq DESC)`);
         },
     },
+    {
+        version: "3.3.2_reencrypt_webhook_secrets_aad",
+        description: "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
+        async up(exec) {
+            if (hasWebhookEncryptionKey()) {
+                await migrateWebhookSecretsPostgres(exec);
+            }
+        },
+    },
 ];
 
 export class PostgresConnectionPool {

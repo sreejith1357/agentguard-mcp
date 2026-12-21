@@ -5,6 +5,7 @@
  */
 
 import { z } from "zod";
+import { parseStrict32ByteWebhookKek } from "./webhookCrypto.js";
 
 export const MAX_SAFE_VALUE = 1e15;
 
@@ -170,16 +171,29 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
     }
 
     if (env.NODE_ENV === "production" && env.AGENTGUARD_ALLOW_INSECURE !== "true") {
+        const rawKek = (env.AGENTGUARD_WEBHOOK_KEK || env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim();
+        const rawAuditKey = (env.AGENTGUARD_AUDIT_KEY || "").trim();
         const missingKeys: string[] = [];
-        if (!(env.AGENTGUARD_WEBHOOK_KEK || env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim()) {
+        if (!rawKek) {
             missingKeys.push("AGENTGUARD_WEBHOOK_KEK");
         }
-        if (!(env.AGENTGUARD_AUDIT_KEY || "").trim()) {
+        if (!rawAuditKey) {
             missingKeys.push("AGENTGUARD_AUDIT_KEY");
         }
         if (missingKeys.length > 0) {
             throw new Error(
                 `Invalid startup configuration: Missing required production security keys (${missingKeys.join(", ")}). Configure them or set AGENTGUARD_ALLOW_INSECURE=true to override.`
+            );
+        }
+        if (!parseStrict32ByteWebhookKek(rawKek)) {
+            throw new Error(
+                "Invalid startup configuration: AGENTGUARD_WEBHOOK_KEK must be a 32-byte hex or base64 key in production; arbitrary passphrases are rejected."
+            );
+        }
+        const prevKek = (env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK || "").trim();
+        if (prevKek && !parseStrict32ByteWebhookKek(prevKek)) {
+            throw new Error(
+                "Invalid startup configuration: AGENTGUARD_WEBHOOK_PREVIOUS_KEK must be a 32-byte hex or base64 key in production."
             );
         }
     }

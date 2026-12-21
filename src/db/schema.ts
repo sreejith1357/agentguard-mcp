@@ -916,6 +916,15 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             `);
         },
     },
+    {
+        version: "3.3.2_reencrypt_webhook_secrets_aad",
+        description: "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
+        up(database) {
+            if (hasWebhookEncryptionKey()) {
+                migrateWebhookSecretsSqlite(database);
+            }
+        },
+    },
 ];
 
 export function initializeDatabase(force: boolean = false): void {

@@ -622,9 +622,9 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             const db = schemaMod.default;
             const rawRow = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(created.id) as { secret: string };
-            assert.ok(rawRow.secret.startsWith("enc:v1:"), `Expected encrypted secret in DB, got: ${rawRow.secret}`);
+            assert.ok(rawRow.secret.startsWith("enc:v2:"), `Expected AAD-bound enc:v2 encrypted secret in DB, got: ${rawRow.secret}`);
             assert.notEqual(rawRow.secret, created.secret);
-            assert.equal(webhookCrypto.decryptWebhookSecret(rawRow.secret), created.secret);
+            assert.equal(webhookCrypto.decryptWebhookSecret(rawRow.secret, created.id), created.secret);
 
             // Listing without secrets masks decrypted secret; listing with secrets decrypts it
             const masked = listWebhooks(tid, false).find((w) => w.id === created.id)!;
@@ -710,14 +710,14 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             const migratedRaw = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string };
             assert.equal(migratedRaw.secret, firstCiphertext, "Second migration must not double-encrypt or rewrite ciphertext");
-            assert.ok(migratedRaw.secret.startsWith("enc:v1:"));
-            assert.equal(webhookCrypto.decryptWebhookSecret(migratedRaw.secret), legacySecret);
+            assert.ok(migratedRaw.secret.startsWith("enc:v2:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(migratedRaw.secret, legacyId), legacySecret);
 
             // Fail closed on missing KEK for decryptWebhookSecret, migrateWebhookSecrets*, and rotation
             delete process.env.AGENTGUARD_WEBHOOK_KEK;
             delete process.env.AGENTGUARD_WEBHOOK_SECRET_KEY;
             assert.throws(
-                () => webhookCrypto.decryptWebhookSecret(migratedRaw.secret),
+                () => webhookCrypto.decryptWebhookSecret(migratedRaw.secret, legacyId),
                 /AGENTGUARD_WEBHOOK_KEK.*required to decrypt/i
             );
             assert.throws(
@@ -740,7 +740,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             const plainA = "whsec_rotate_a_123456";
             const plainB = "whsec_rotate_b_legacy_plain";
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
-            const encA = webhookCrypto.encryptWebhookSecret(plainA);
+            const encA = webhookCrypto.encryptWebhookSecret(plainA, "wh_rot_1");
             rotDb.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_rot_1", encA);
             rotDb.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_rot_2", plainB);
 
@@ -751,7 +751,7 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             );
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
             assert.equal(
-                webhookCrypto.decryptWebhookSecret((rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret),
+                webhookCrypto.decryptWebhookSecret((rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret, "wh_rot_1"),
                 plainA
             );
 
@@ -761,18 +761,18 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             const rotatedRaw = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret;
             const rotatedPlainB = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_2'").get() as { secret: string }).secret;
             assert.notEqual(rotatedRaw, encA);
-            assert.ok(rotatedPlainB.startsWith("enc:v1:"));
+            assert.ok(rotatedPlainB.startsWith("enc:v2:"));
 
             // Old KEK alone cannot decrypt rotated secret
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
-            assert.throws(() => webhookCrypto.decryptWebhookSecret(rotatedRaw));
+            assert.throws(() => webhookCrypto.decryptWebhookSecret(rotatedRaw, "wh_rot_1"));
 
             // Primary KEK_2 decrypts both rotated rows directly, and PREVIOUS_KEK fallback decrypts KEK_1 snapshots
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
-            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedRaw), plainA);
-            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedPlainB), plainB);
+            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedRaw, "wh_rot_1"), plainA);
+            assert.equal(webhookCrypto.decryptWebhookSecret(rotatedPlainB, "wh_rot_2"), plainB);
             process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK = testKek;
-            assert.equal(webhookCrypto.decryptWebhookSecret(encA), plainA);
+            assert.equal(webhookCrypto.decryptWebhookSecret(encA, "wh_rot_1"), plainA);
             delete process.env.AGENTGUARD_WEBHOOK_PREVIOUS_KEK;
             rotDb.close();
             db.prepare("DELETE FROM webhooks WHERE id IN (?, ?)").run(created.id, legacyId);
@@ -781,8 +781,8 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             let pgSecret = "whsec_pg_plain_123";
             const mockPgExec = {
                 async query(text: string, values?: unknown[]) {
-                    if (text.includes("WHERE secret NOT LIKE 'enc:v1:%'")) {
-                        return pgSecret.startsWith("enc:v1:")
+                    if (text.includes("WHERE secret NOT LIKE")) {
+                        return pgSecret.startsWith("enc:v2:")
                             ? { rows: [], rowCount: 0 }
                             : { rows: [{ id: "wh_pg_1", secret: pgSecret }], rowCount: 1 };
                     }
@@ -799,12 +799,12 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
             assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 1);
             assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 0, "Postgres migration must be idempotent");
-            assert.ok(pgSecret.startsWith("enc:v1:"));
-            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret), "whsec_pg_plain_123");
+            assert.ok(pgSecret.startsWith("enc:v2:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret, "wh_pg_1"), "whsec_pg_plain_123");
 
             assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(mockPgExec, testKek2, testKek), 1);
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
-            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret), "whsec_pg_plain_123");
+            assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret, "wh_pg_1"), "whsec_pg_plain_123");
 
             // Re-running rotateWebhookSecretsPostgres with the same newKek2 must be idempotent (skip already-rotated rows, return 0)
             assert.equal(
@@ -814,15 +814,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             );
 
             // Transactional rollback & partial-rotation idempotency on pool executor with .connect()
-            const rows = new Map<string, string>([
-                ["wh_tx_1", webhookCrypto.encryptWebhookSecret("plain-tx-1")],
-                ["wh_tx_2", "enc:v1:invalid:invalid:invalid"],
-            ]);
-            // Note wh_tx_1 is currently under testKek2; prepare a testKek row + already-testKek2 row
+            const rows = new Map<string, string>();
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
-            const encOld = webhookCrypto.encryptWebhookSecret("secret-old-key");
+            const encOld = webhookCrypto.encryptWebhookSecret("secret-old-key", "wh_tx_1");
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
-            const encAlreadyNew = webhookCrypto.encryptWebhookSecret("secret-already-new-key");
+            const encAlreadyNew = webhookCrypto.encryptWebhookSecret("secret-already-new-key", "wh_tx_2");
             rows.set("wh_tx_1", encOld);
             rows.set("wh_tx_2", encAlreadyNew);
 
@@ -830,8 +826,8 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             let txSnapshot: Map<string, string> | null = null;
             const txPool = {
                 async query(text: string, values?: unknown[]) {
-                    if (text.includes("WHERE secret NOT LIKE 'enc:v1:%'")) {
-                        const out = [...rows.entries()].filter(([, s]) => !s.startsWith("enc:v1:")).map(([id, secret]) => ({ id, secret }));
+                    if (text.includes("WHERE secret NOT LIKE")) {
+                        const out = [...rows.entries()].filter(([, s]) => !s.startsWith("enc:v2:")).map(([id, secret]) => ({ id, secret }));
                         return { rows: out, rowCount: out.length };
                     }
                     if (text.includes("SELECT id, secret FROM webhooks")) {
@@ -968,6 +964,97 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
             else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
             await new Promise<void>((r) => srv.close(() => r()));
+        }
+    });
+
+    it("enforces 32-byte KEK in production (rejects passphrases), uses scrypt with fixed salt in dev, binds AAD to webhook id, and migrates enc:v1 to enc:v2", async () => {
+        const webhookCrypto: any = await import("../src/utils/webhookCrypto.js");
+        const valMod: any = await import("../src/utils/validation.js");
+        const DatabaseMod = (await import("better-sqlite3")).default;
+        const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+        const prevNodeEnv = process.env.NODE_ENV;
+        const hexKey = crypto.randomBytes(32).toString("hex");
+        const b64Key = crypto.randomBytes(32).toString("base64");
+
+        try {
+            // 1. Production rejects arbitrary passphrases and accepts 32-byte hex or base64
+            process.env.NODE_ENV = "production";
+            process.env.AGENTGUARD_WEBHOOK_KEK = "weak-passphrase-not-32-bytes";
+            assert.throws(
+                () => webhookCrypto.encryptWebhookSecret("whsec_secret_1", "wh_aad_1"),
+                /32-byte|hex|base64|passphrase/i
+            );
+            assert.throws(
+                () =>
+                    valMod.validateStartupEnv({
+                        NODE_ENV: "production",
+                        AGENTGUARD_WEBHOOK_KEK: "weak-passphrase-not-32-bytes",
+                        AGENTGUARD_AUDIT_KEY: "audit-key-ok",
+                    }),
+                /32-byte|hex|base64|passphrase/i
+            );
+
+            // Production accepts 32-byte base64 and hex KEKs cleanly
+            process.env.AGENTGUARD_WEBHOOK_KEK = b64Key;
+            const ctB64 = webhookCrypto.encryptWebhookSecret("whsec_b64_ok", "wh_b64_1");
+            assert.ok(ctB64.startsWith("enc:v2:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(ctB64, "wh_b64_1"), "whsec_b64_ok");
+
+            process.env.AGENTGUARD_WEBHOOK_KEK = hexKey;
+            const ctHex = webhookCrypto.encryptWebhookSecret("whsec_hex_ok", "wh_hex_1");
+            assert.equal(webhookCrypto.decryptWebhookSecret(ctHex, "wh_hex_1"), "whsec_hex_ok");
+
+            // 2. AAD binding: ciphertext for wh_hex_1 fails when decrypted for wh_other or without id
+            assert.throws(
+                () => webhookCrypto.decryptWebhookSecret(ctHex, "wh_other"),
+                /authenticate|AAD|unable/i
+            );
+            assert.throws(
+                () => webhookCrypto.decryptWebhookSecret(ctHex),
+                /webhookId|AAD|required|authenticate/i
+            );
+
+            // 3. Non-production passphrase derives key via scryptSync with fixed app salt (matches explicit scryptSync)
+            process.env.NODE_ENV = "development";
+            const passphrase = "local-dev-passphrase";
+            process.env.AGENTGUARD_WEBHOOK_KEK = passphrase;
+            const devCt = webhookCrypto.encryptWebhookSecret("whsec_dev_scrypt", "wh_dev_1");
+            assert.ok(devCt.startsWith("enc:v2:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(devCt, "wh_dev_1"), "whsec_dev_scrypt");
+            // Verify scrypt (not plain sha256) was used by decrypting manually with scryptSync
+            const parts = devCt.slice("enc:v2:".length).split(":");
+            const scryptDerived = crypto.scryptSync(passphrase, "agentguard-mcp:webhook-kek:v1", 32, { N: 16384, r: 8, p: 1 });
+            const decipher = crypto.createDecipheriv("aes-256-gcm", scryptDerived, Buffer.from(parts[0], "base64url"));
+            decipher.setAAD(Buffer.from("wh_dev_1", "utf8"));
+            decipher.setAuthTag(Buffer.from(parts[1], "base64url"));
+            const manualPlain = Buffer.concat([decipher.update(Buffer.from(parts[2], "base64url")), decipher.final()]).toString("utf8");
+            assert.equal(manualPlain, "whsec_dev_scrypt");
+
+            // 4. Re-encryption migration upgrades legacy enc:v1 (no AAD) and plaintext -> AAD-bound enc:v2
+            process.env.AGENTGUARD_WEBHOOK_KEK = hexKey;
+            const legacyV1Cipher = webhookCrypto.encryptWebhookSecret("whsec_legacy_v1_secret");
+            assert.ok(legacyV1Cipher.startsWith("enc:v1:"));
+            const dbMem = new DatabaseMod(":memory:");
+            dbMem.exec("CREATE TABLE webhooks (id TEXT PRIMARY KEY, secret TEXT NOT NULL)");
+            dbMem.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_mig_v1", legacyV1Cipher);
+            dbMem.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_mig_plain", "whsec_plain_secret");
+
+            assert.equal(webhookCrypto.migrateWebhookSecretsSqlite(dbMem), 2);
+            const rowV1 = (dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_v1'").get() as { secret: string }).secret;
+            const rowPlain = (dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_plain'").get() as { secret: string }).secret;
+            assert.ok(rowV1.startsWith("enc:v2:"));
+            assert.ok(rowPlain.startsWith("enc:v2:"));
+            assert.equal(webhookCrypto.decryptWebhookSecret(rowV1, "wh_mig_v1"), "whsec_legacy_v1_secret");
+            assert.equal(webhookCrypto.decryptWebhookSecret(rowPlain, "wh_mig_plain"), "whsec_plain_secret");
+            assert.throws(() => webhookCrypto.decryptWebhookSecret(rowV1, "wh_mig_plain"));
+            // Idempotent second pass skips already-v2 rows
+            assert.equal(webhookCrypto.migrateWebhookSecretsSqlite(dbMem), 0);
+            dbMem.close();
+        } finally {
+            if (prevKek === undefined) delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            else process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = prevNodeEnv;
         }
     });
 });

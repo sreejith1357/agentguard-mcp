@@ -107,7 +107,7 @@ function validateWebhookEvents(events?: string[]): WebhookEvent[] {
 }
 
 function mapWebhookRow(r: ControlPlaneWebhookRow, includeSecrets: boolean): WebhookRecord {
-    const decryptedSecret = decryptWebhookSecret(String(r.secret));
+    const decryptedSecret = decryptWebhookSecret(String(r.secret), r.id);
     return {
         id: r.id,
         tenant_id: r.tenant_id,
@@ -125,7 +125,7 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
 
     const id = `wh_${crypto.randomBytes(8).toString("hex")}`;
     const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
-    const storedSecret = encryptWebhookSecret(secret);
+    const storedSecret = encryptWebhookSecret(secret, id);
     const createdAt = new Date().toISOString();
 
     const res = getControlPlaneRepository().insertWebhook({
@@ -156,7 +156,7 @@ export async function createWebhookAsync(params: { tenant_id: string; url: strin
 
     const id = `wh_${crypto.randomBytes(8).toString("hex")}`;
     const secret = `whsec_${crypto.randomBytes(24).toString("hex")}`;
-    const storedSecret = encryptWebhookSecret(secret);
+    const storedSecret = encryptWebhookSecret(secret, id);
     const createdAt = new Date().toISOString();
 
     await getControlPlaneRepository().insertWebhook({
@@ -372,7 +372,7 @@ export async function deliverWebhookWithRetry(
         timestamp: timestampIso,
         data: payload,
     });
-    const signingSecret = decryptWebhookSecret(wh.secret);
+    const signingSecret = decryptWebhookSecret(wh.secret, wh.id);
     const includeLegacyV1 = (process.env.WEBHOOK_SIGNATURE_V1 || "true").trim().toLowerCase() !== "false";
     const signatureV2 = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
     const signatureV1 = includeLegacyV1
