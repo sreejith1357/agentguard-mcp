@@ -1659,4 +1659,53 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             await new Promise<void>((r) => srv.close(() => r()));
         }
     });
+
+    it("refuses production startup if AGENTGUARD_ADMIN_KEY is shorter than 32 chars or is a common default", async () => {
+        const valMod: any = await import("../src/utils/validation.js");
+        const validKek = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        const validAudit = "valid-audit-signing-secret-0123456789";
+
+        // 1. Short keys (<32 chars) rejected in production
+        assert.throws(
+            () =>
+                valMod.validateStartupEnv({
+                    NODE_ENV: "production",
+                    AGENTGUARD_WEBHOOK_KEK: validKek,
+                    AGENTGUARD_AUDIT_KEY: validAudit,
+                    AGENTGUARD_ADMIN_KEY: "short-admin-key-31-characters!!", // 31 chars
+                }),
+            /AGENTGUARD_ADMIN_KEY.*32/i
+        );
+
+        // 2. Common defaults (>=32 chars too) rejected in production
+        for (const badDefault of [
+            "changeme-changeme-changeme-changeme",
+            "passwordpasswordpasswordpassword",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "your-admin-key-replace-before-prod-use",
+            "agentguard_default_admin_key_placeholder",
+        ]) {
+            assert.throws(
+                () =>
+                    valMod.validateStartupEnv({
+                        NODE_ENV: "production",
+                        AGENTGUARD_WEBHOOK_KEK: validKek,
+                        AGENTGUARD_AUDIT_KEY: validAudit,
+                        AGENTGUARD_ADMIN_KEY: badDefault,
+                    }),
+                /AGENTGUARD_ADMIN_KEY.*(?:default|weak|placeholder|32)/i,
+                `Expected weak default admin key '${badDefault}' to be rejected`
+            );
+        }
+
+        // 3. Strong >=32 char key passes
+        assert.doesNotThrow(() =>
+            valMod.validateStartupEnv({
+                NODE_ENV: "production",
+                AGENTGUARD_WEBHOOK_KEK: validKek,
+                AGENTGUARD_AUDIT_KEY: validAudit,
+                AGENTGUARD_ADMIN_KEY: "9f8e7d6c5b4a39281726354453627180abcdef1234567890",
+            })
+        );
+    });
 });

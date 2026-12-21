@@ -10,7 +10,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 
 | Variable | Default | Valid Values / Range | Description |
 | --- | --- | --- | --- |
-| `AGENTGUARD_ADMIN_KEY` | *(unset)* | Non-empty string (must differ from `AGENTGUARD_API_KEY`) | Master secret for `/admin/*`, `/admin/health`, and `X-Admin-Key` / `Authorization: Bearer`. Server refuses startup if equal to `AGENTGUARD_API_KEY`. |
+| `AGENTGUARD_ADMIN_KEY` | *(unset)* | Non-empty secret (`>= 32` chars in prod, distinct from `AGENTGUARD_API_KEY`) | Master secret for `/admin/*`, `/admin/health`, and `X-Admin-Key` / `Authorization: Bearer`. Production startup refuses keys shorter than 32 chars, common defaults/placeholders, or keys matching `AGENTGUARD_API_KEY`. |
 | `AGENTGUARD_AUDIT_KEY` | *(required in `NODE_ENV=production`)* | Non-empty secret string | HMAC-SHA256 key used to sign and verify audit retention-pruning checkpoints (`audit_chain_checkpoints`). Non-production logs a startup warning if unset; production refuses startup unless `AGENTGUARD_ALLOW_INSECURE=true`. |
 | `AGENTGUARD_ALLOW_INSECURE` | `"false"` | `"true"` \| `"false"` | Explicit production opt-out allowing `NODE_ENV=production` startup without `AGENTGUARD_WEBHOOK_KEK` or `AGENTGUARD_AUDIT_KEY` (logs warnings naming each unprotected item). |
 | `AGENTGUARD_AUDIT_PREVIOUS_KEY` | *(unset)* | Non-empty secret string | Optional previous audit key accepted during verification and `npm run audit:rotate` checkpoint re-signing across rolling key rotation. |

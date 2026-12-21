@@ -168,6 +168,68 @@ export function warnUnprotectedSecurityKeys(
     }
 }
 
+const MIN_PRODUCTION_ADMIN_KEY_LENGTH = 32;
+
+const COMMON_DEFAULT_ADMIN_KEYS = new Set([
+    "admin",
+    "administrator",
+    "password",
+    "secret",
+    "changeme",
+    "change-me",
+    "change_me",
+    "default",
+    "agentguard",
+    "agentguard-admin",
+    "agentguard-admin-key",
+    "dev-admin-key",
+    "test-admin-key",
+    "super-secret-admin-key",
+    "your-super-secret-admin-key",
+    "your-admin-key",
+    "your_admin_key",
+    "replace-me",
+    "placeholder",
+]);
+
+function isWeakOrDefaultAdminKey(key: string): boolean {
+    const trimmed = key.trim();
+    if (trimmed.length < MIN_PRODUCTION_ADMIN_KEY_LENGTH) {
+        return true;
+    }
+    const normalized = trimmed.toLowerCase();
+    if (COMMON_DEFAULT_ADMIN_KEYS.has(normalized)) {
+        return true;
+    }
+    // Single repeated character (e.g. "aaaa..." or "0000...")
+    if (/^(.)\1+$/.test(normalized)) {
+        return true;
+    }
+    // Repeated common default words/digits (e.g. "passwordpasswordpasswordpassword")
+    if (
+        /^(?:admin|password|secret|changeme|default|agentguard|test|root|0123456789|1234)[-_]*$/.test(
+            normalized
+        )
+    ) {
+        return true;
+    }
+    if (
+        /^(?:admin|password|secret|changeme|default|agentguard|test|root)[-_]*(?:admin|password|secret|changeme|default|agentguard|test|root|1234)+$/.test(
+            normalized.replace(/[-_]/g, "")
+        )
+    ) {
+        return true;
+    }
+    if (
+        /(?:changeme|change-me|placeholder|replace-with|your-admin-key|your_admin_key|example-key)/i.test(
+            normalized
+        )
+    ) {
+        return true;
+    }
+    return false;
+}
+
 /**
  * Validate critical startup environment variables with Zod before opening databases or sockets.
  */
@@ -204,6 +266,12 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
         if (prevKek && !parseStrict32ByteWebhookKek(prevKek)) {
             throw new Error(
                 "Invalid startup configuration: AGENTGUARD_WEBHOOK_PREVIOUS_KEK must be a 32-byte hex or base64 key in production."
+            );
+        }
+        const rawAdminKey = (env.AGENTGUARD_ADMIN_KEY || "").trim();
+        if (rawAdminKey && isWeakOrDefaultAdminKey(rawAdminKey)) {
+            throw new Error(
+                `Invalid startup configuration: AGENTGUARD_ADMIN_KEY must be at least ${MIN_PRODUCTION_ADMIN_KEY_LENGTH} characters and must not be a common default or placeholder in production.`
             );
         }
     }
