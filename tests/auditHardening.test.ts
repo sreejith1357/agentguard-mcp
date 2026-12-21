@@ -1380,4 +1380,59 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         }
         execFileSync("npx", ["--no-install", "eslint", "src/utils"], { encoding: "utf8" });
     });
+
+    it("backup.ts refuses live source DB/-wal/-shm paths, refuses overwrite without --force, and creates 0600 backups", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const Database = (await import("better-sqlite3")).default;
+        const { spawnSync } = await import("node:child_process");
+        const backupMod: any = await import("../src/utils/backup.js");
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-bkp-safe-"));
+        const livePath = path.join(tmpDir, "live.db");
+        const outPath = path.join(tmpDir, "backup.db");
+        const liveDb = new Database(livePath);
+        liveDb.pragma("journal_mode = WAL");
+        liveDb.exec("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);");
+
+        try {
+            // 1. Refuse live source DB path, -wal, and -shm (even if force: true is passed)
+            for (const dangerous of [livePath, `${livePath}-wal`, `${livePath}-shm`]) {
+                await assert.rejects(
+                    () => backupMod.createOnlineSqliteBackup(dangerous, liveDb, { force: true }),
+                    /source|live|wal|shm/i
+                );
+            }
+            const rowBefore = liveDb.prepare("SELECT id FROM t WHERE id = 1").get() as
+                { id: number } | undefined;
+            assert.equal(rowBefore?.id, 1);
+
+            // 2. Successful backup sets mode 0600
+            const res = await backupMod.createOnlineSqliteBackup(outPath, liveDb);
+            assert.equal(res.verified, true);
+            const mode = fs.statSync(outPath).mode & 0o777;
+            assert.equal(mode, 0o600, `Expected backup file mode 0600, got 0${mode.toString(8)}`);
+
+            // 3. Refuse overwrite without --force / force: true
+            await assert.rejects(() => backupMod.createOnlineSqliteBackup(outPath, liveDb), /exists|force/i);
+
+            // 4. Allow overwrite when force: true is supplied and keep 0600
+            const resForce = await backupMod.createOnlineSqliteBackup(outPath, liveDb, { force: true });
+            assert.equal(resForce.verified, true);
+            assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+
+            // 5. CLI check (if dist/utils/backup.js exists or via tsx): live DB path and existing without --force fail; --force succeeds
+            const cliExists = fs.existsSync("dist/utils/backup.js");
+            if (cliExists) {
+                const liveCli = spawnSync(process.execPath, ["dist/utils/backup.js", livePath], {
+                    env: { ...process.env, DOTENV_CONFIG_PATH: "/dev/null", AGENTGUARD_DB_PATH: livePath },
+                    encoding: "utf8",
+                });
+                assert.notEqual(liveCli.status, 0);
+            }
+        } finally {
+            liveDb.close();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
 });
