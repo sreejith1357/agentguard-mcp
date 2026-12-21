@@ -177,32 +177,69 @@ export function migrateWebhookSecretsSqlite(db: {
     return plaintextRows.length;
 }
 
-/**
- * Encrypts all unencrypted `webhooks.secret` rows in PostgreSQL.
- * Fails closed if no KEK env var is configured.
- */
-export async function migrateWebhookSecretsPostgres(exec: {
+type PgSimpleExecutor = {
     query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
-}): Promise<number> {
+};
+
+type PgSecretExecutor = PgSimpleExecutor & {
+    connect?: () => Promise<PgSimpleExecutor & { release: () => void }>;
+    runInTransactionDirect?: <T>(fn: (exec: PgSimpleExecutor) => Promise<T>) => Promise<T>;
+    runInTransaction?: <T>(fn: (exec: PgSimpleExecutor) => Promise<T>) => Promise<T>;
+};
+
+async function runPostgresSecretWork<T>(
+    exec: PgSecretExecutor,
+    fn: (txExec: PgSimpleExecutor) => Promise<T>
+): Promise<T> {
+    if (typeof exec.runInTransactionDirect === "function") {
+        return exec.runInTransactionDirect(fn);
+    }
+    if (typeof exec.runInTransaction === "function") {
+        return exec.runInTransaction(fn);
+    }
+    if (typeof exec.connect === "function") {
+        const client = await exec.connect();
+        try {
+            await client.query("BEGIN");
+            const result = await fn(client);
+            await client.query("COMMIT");
+            return result;
+        } catch (err) {
+            await client.query("ROLLBACK").catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
+    }
+    return fn(exec);
+}
+
+/**
+ * Encrypts all unencrypted `webhooks.secret` rows in PostgreSQL inside a transaction.
+ * Fails closed if no KEK env var is configured. Idempotent on already-encrypted rows.
+ */
+export async function migrateWebhookSecretsPostgres(exec: PgSecretExecutor): Promise<number> {
     if (!hasWebhookEncryptionKey()) {
         throw new Error(
             "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) is required to migrate webhook secrets"
         );
     }
-    const res = await exec.query(
-        "SELECT id, secret FROM webhooks WHERE secret NOT LIKE 'enc:v1:%'"
-    );
-    const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
-    let updated = 0;
-    for (const row of rows) {
-        if (!row.secret || isEncryptedWebhookSecret(row.secret)) continue;
-        const encrypted = encryptWebhookSecret(row.secret);
-        if (encrypted !== row.secret) {
-            await exec.query("UPDATE webhooks SET secret = $1 WHERE id = $2", [encrypted, row.id]);
-            updated++;
+    return runPostgresSecretWork(exec, async (txExec) => {
+        const res = await txExec.query(
+            "SELECT id, secret FROM webhooks WHERE secret NOT LIKE 'enc:v1:%'"
+        );
+        const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
+        let updated = 0;
+        for (const row of rows) {
+            if (!row.secret || isEncryptedWebhookSecret(row.secret)) continue;
+            const encrypted = encryptWebhookSecret(row.secret);
+            if (encrypted !== row.secret) {
+                await txExec.query("UPDATE webhooks SET secret = $1 WHERE id = $2", [encrypted, row.id]);
+                updated++;
+            }
         }
-    }
-    return updated;
+        return updated;
+    });
 }
 
 /**
@@ -224,11 +261,24 @@ export function rotateWebhookSecretsSqlite(
     const rows = db.prepare("SELECT id, secret FROM webhooks").all() as Array<{ id: string; secret: string }>;
     if (rows.length === 0) return 0;
 
-    // Prepare all re-encrypted values before writing any row (fail closed on bad old KEK)
-    const updates = rows.map((r) => ({
-        id: r.id,
-        nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
-    }));
+    const newKey = deriveWebhookKek(newKekRaw);
+    const updates: Array<{ id: string; nextSecret: string }> = [];
+    for (const r of rows) {
+        if (!r.secret) continue;
+        if (isEncryptedWebhookSecret(r.secret)) {
+            try {
+                decryptWithKeyBuffer(r.secret, newKey);
+                continue;
+            } catch {
+                /* needs rotation from old KEK */
+            }
+        }
+        updates.push({
+            id: r.id,
+            nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
+        });
+    }
+    if (updates.length === 0) return 0;
 
     const updStmt = db.prepare("UPDATE webhooks SET secret = ? WHERE id = ?");
     const apply = () => {
@@ -245,26 +295,44 @@ export function rotateWebhookSecretsSqlite(
 }
 
 /**
- * Rotates all `webhooks.secret` rows in PostgreSQL from `oldKekRaw` to `newKekRaw`.
+ * Atomically rotates `webhooks.secret` rows in PostgreSQL from `oldKekRaw` to `newKekRaw`
+ * inside a transaction, skipping rows already encrypted with `newKekRaw` (idempotent).
  */
 export async function rotateWebhookSecretsPostgres(
-    exec: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> },
+    exec: PgSecretExecutor,
     newKekRaw: string,
     oldKekRaw?: string
 ): Promise<number> {
     if (!newKekRaw || !newKekRaw.trim()) {
         throw new Error("New KEK is required for webhook secret key rotation");
     }
-    const res = await exec.query("SELECT id, secret FROM webhooks");
-    const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
-    if (rows.length === 0) return 0;
+    const newKey = deriveWebhookKek(newKekRaw);
+    return runPostgresSecretWork(exec, async (txExec) => {
+        const res = await txExec.query("SELECT id, secret FROM webhooks");
+        const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
+        if (rows.length === 0) return 0;
 
-    const updates = rows.map((r) => ({
-        id: r.id,
-        nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
-    }));
-    for (const u of updates) {
-        await exec.query("UPDATE webhooks SET secret = $1 WHERE id = $2", [u.nextSecret, u.id]);
-    }
-    return updates.length;
+        const updates: Array<{ id: string; nextSecret: string }> = [];
+        for (const r of rows) {
+            if (!r.secret) continue;
+            if (isEncryptedWebhookSecret(r.secret)) {
+                try {
+                    decryptWithKeyBuffer(r.secret, newKey);
+                    continue;
+                } catch {
+                    /* needs rotation from old KEK */
+                }
+            }
+            updates.push({
+                id: r.id,
+                nextSecret: rotateWebhookSecret(r.secret, newKekRaw, oldKekRaw),
+            });
+        }
+        if (updates.length === 0) return 0;
+
+        for (const u of updates) {
+            await txExec.query("UPDATE webhooks SET secret = $1 WHERE id = $2", [u.nextSecret, u.id]);
+        }
+        return updates.length;
+    });
 }

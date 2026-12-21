@@ -694,7 +694,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup", "3.2.9_quota_month_index", "3.3.0_per_tenant_caps_indexes"]);
+        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup", "3.2.9_quota_month_index", "3.3.0_per_tenant_caps_indexes", "3.3.1_pg_audit_chain_seq"]);
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
@@ -1378,5 +1378,195 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         } finally {
             for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
         }
+    });
+
+    it("serializes concurrent PostgreSQL migration runners and 20 parallel audit chain appends via pg_advisory_xact_lock", async () => {
+        const migrationsMod: any = await import("../src/db/migrations.js");
+        const verifyMod: any = await import("../src/utils/verifyAuditLog.js");
+
+        // Lock-aware in-memory Postgres simulator modeling per-transaction advisory locks + BIGSERIAL chain_seq
+        const advisoryWaiters = new Map<string, Array<() => void>>();
+        const activeLocks = new Set<string>();
+        const acquireLock = async (key: string, heldByTx: Set<string>) => {
+            if (heldByTx.has(key)) return;
+            while (activeLocks.has(key)) {
+                await new Promise<void>((resolve) => {
+                    const list = advisoryWaiters.get(key) ?? [];
+                    list.push(resolve);
+                    advisoryWaiters.set(key, list);
+                });
+            }
+            activeLocks.add(key);
+            heldByTx.add(key);
+        };
+        const releaseLocks = (heldByTx: Set<string>) => {
+            for (const key of heldByTx) {
+                activeLocks.delete(key);
+                const list = advisoryWaiters.get(key);
+                if (list && list.length > 0) {
+                    const next = list.shift()!;
+                    next();
+                }
+            }
+            heldByTx.clear();
+        };
+
+        const appliedVersions = new Set<string>();
+        let migrationExecutions = 0;
+        let migrationLockObserved = false;
+        let auditLockObserved = false;
+        const auditRows: Array<any> = [];
+        let auditSeq = 0;
+
+        const concurrentPgPool: PgQueryExecutor = {
+            async query(text: string, values?: unknown[]) {
+                const sql = text.trim();
+                if (sql === "SELECT 1") return { rows: [{ ok: 1 }], rowCount: 1 };
+                if (sql.includes("FROM admin_audit_logs") && sql.includes("ORDER BY")) {
+                    const sorted = [...auditRows].sort((a, b) => a.chain_seq - b.chain_seq);
+                    return { rows: sorted, rowCount: sorted.length };
+                }
+                if (sql.includes("FROM audit_chain_checkpoints")) {
+                    return { rows: [], rowCount: 0 };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+            async connect() {
+                const heldLocks = new Set<string>();
+                let inTx = false;
+                let txMigrated: Set<string> | null = null;
+                let txAudits: Array<any> | null = null;
+                return {
+                    async query(text: string, values: unknown[] = []) {
+                        const sql = text.trim();
+                        if (sql === "BEGIN") {
+                            inTx = true;
+                            txMigrated = new Set(appliedVersions);
+                            txAudits = auditRows.map((r) => ({ ...r }));
+                            return { rows: [], rowCount: 0 };
+                        }
+                        if (sql === "COMMIT") {
+                            if (txMigrated) {
+                                appliedVersions.clear();
+                                for (const v of txMigrated) appliedVersions.add(v);
+                            }
+                            if (txAudits) {
+                                auditRows.length = 0;
+                                auditRows.push(...txAudits);
+                            }
+                            inTx = false;
+                            txMigrated = null;
+                            txAudits = null;
+                            releaseLocks(heldLocks);
+                            return { rows: [], rowCount: 0 };
+                        }
+                        if (sql === "ROLLBACK") {
+                            inTx = false;
+                            txMigrated = null;
+                            txAudits = null;
+                            releaseLocks(heldLocks);
+                            return { rows: [], rowCount: 0 };
+                        }
+                        const lockMatch = sql.match(/pg_advisory_xact_lock\(([^)]+)\)/i);
+                        if (lockMatch) {
+                            assert.equal(inTx, true, "pg_advisory_xact_lock must run inside BEGIN/COMMIT");
+                            const key = lockMatch[1].replace(/\s+/g, "");
+                            await acquireLock(key, heldLocks);
+                            // Refresh READ COMMITTED view upon acquiring advisory lock
+                            if (inTx) {
+                                txMigrated = new Set(appliedVersions);
+                                txAudits = auditRows.map((r) => ({ ...r }));
+                            }
+                            if (key.endsWith(",1")) migrationLockObserved = true;
+                            if (key.endsWith(",2")) auditLockObserved = true;
+                            return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
+                        }
+                        const curVersions = inTx && txMigrated ? txMigrated : appliedVersions;
+                        const curAudits = inTx && txAudits ? txAudits : auditRows;
+
+                        if (sql.includes("SELECT version FROM schema_migrations WHERE version = $1")) {
+                            const hit = curVersions.has(String(values[0]));
+                            return { rows: hit ? [{ version: String(values[0]) }] : [], rowCount: hit ? 1 : 0 };
+                        }
+                        if (sql.includes("INSERT INTO schema_migrations")) {
+                            curVersions.add(String(values[0]));
+                            return { rows: [], rowCount: 1 };
+                        }
+                        if (sql.includes("SELECT entry_hash FROM admin_audit_logs")) {
+                            // Deliberately yield to expose lost-update races if advisory lock was missing
+                            await new Promise((r) => setTimeout(r, 2));
+                            const latest = curAudits[curAudits.length - 1];
+                            return { rows: latest ? [{ entry_hash: latest.entry_hash }] : [], rowCount: latest ? 1 : 0 };
+                        }
+                        if (sql.includes("INSERT INTO admin_audit_logs")) {
+                            auditSeq += 1;
+                            curAudits.push({
+                                id: values[0],
+                                action: values[1],
+                                tenant_id: values[2],
+                                details: values[3],
+                                ip_address: values[4],
+                                created_at: values[5],
+                                prev_hash: values[6],
+                                entry_hash: values[7],
+                                chain_seq: auditSeq,
+                            });
+                            return { rows: [], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    },
+                    release() {
+                        releaseLocks(heldLocks);
+                    },
+                };
+            },
+        };
+
+        const connPool = new PostgresConnectionPool("postgres://mock:5432/locktest", 20, concurrentPgPool);
+        const runner = connPool;
+        const slowMigrations = [
+            {
+                version: "001_concurrent",
+                description: "Test concurrent migration lock",
+                async up() {
+                    migrationExecutions += 1;
+                    await new Promise((r) => setTimeout(r, 25));
+                },
+            },
+        ];
+
+        const [resA, resB] = await Promise.all([
+            migrationsMod.runPostgresMigrations(runner, slowMigrations),
+            migrationsMod.runPostgresMigrations(runner, slowMigrations),
+        ]);
+        assert.equal(migrationLockObserved, true, "Expected runPostgresMigrations to acquire pg_advisory_xact_lock");
+        assert.equal(migrationExecutions, 1, "Concurrent migration runners must serialize so migration runs once");
+        assert.equal(resA.applied.length + resB.applied.length, 1);
+
+        // Mark connected without re-running POSTGRES_MIGRATIONS on mock pool, then fire 20 parallel audit writes
+        (connPool as any).connected = true;
+        const repo = new PostgresControlPlaneRepository(connPool);
+        const sameTs = "2026-12-21T05:00:00.000Z";
+        await Promise.all(
+            Array.from({ length: 20 }, (_, i) =>
+                repo.insertAdminAuditLog({
+                    // Reverse lexical UUID order at identical timestamp to verify chain_seq/lock preserves insert order
+                    id: `aud-${String(20 - i).padStart(2, "0")}`,
+                    action: "create_api_key",
+                    tenant_id: `t-${i % 3}`,
+                    details: JSON.stringify({ n: i }),
+                    ip_address: "127.0.0.1",
+                    created_at: sameTs,
+                })
+            )
+        );
+        assert.equal(auditLockObserved, true, "Expected insertAdminAuditLog to acquire pg_advisory_xact_lock");
+        assert.equal(auditRows.length, 20);
+
+        const verifyReport = await verifyMod.verifyPostgresAuditLogChain("postgres://mock", {
+            executor: concurrentPgPool,
+        });
+        assert.equal(verifyReport.valid, true, `Expected valid audit chain after 20 parallel writes: ${verifyReport.reason}`);
+        assert.equal(verifyReport.checked, 20);
     });
 });

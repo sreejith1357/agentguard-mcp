@@ -806,6 +806,85 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
             assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret), "whsec_pg_plain_123");
 
+            // Re-running rotateWebhookSecretsPostgres with the same newKek2 must be idempotent (skip already-rotated rows, return 0)
+            assert.equal(
+                await webhookCrypto.rotateWebhookSecretsPostgres(mockPgExec, testKek2, testKek),
+                0,
+                "Expected rotateWebhookSecretsPostgres to skip rows already encrypted with newKek2"
+            );
+
+            // Transactional rollback & partial-rotation idempotency on pool executor with .connect()
+            const rows = new Map<string, string>([
+                ["wh_tx_1", webhookCrypto.encryptWebhookSecret("plain-tx-1")],
+                ["wh_tx_2", "enc:v1:invalid:invalid:invalid"],
+            ]);
+            // Note wh_tx_1 is currently under testKek2; prepare a testKek row + already-testKek2 row
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
+            const encOld = webhookCrypto.encryptWebhookSecret("secret-old-key");
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
+            const encAlreadyNew = webhookCrypto.encryptWebhookSecret("secret-already-new-key");
+            rows.set("wh_tx_1", encOld);
+            rows.set("wh_tx_2", encAlreadyNew);
+
+            let txLog: string[] = [];
+            let txSnapshot: Map<string, string> | null = null;
+            const txPool = {
+                async query(text: string, values?: unknown[]) {
+                    if (text.includes("WHERE secret NOT LIKE 'enc:v1:%'")) {
+                        const out = [...rows.entries()].filter(([, s]) => !s.startsWith("enc:v1:")).map(([id, secret]) => ({ id, secret }));
+                        return { rows: out, rowCount: out.length };
+                    }
+                    if (text.includes("SELECT id, secret FROM webhooks")) {
+                        const out = [...rows.entries()].map(([id, secret]) => ({ id, secret }));
+                        return { rows: out, rowCount: out.length };
+                    }
+                    if (text.includes("UPDATE webhooks SET secret")) {
+                        rows.set(String(values?.[1]), String(values?.[0]));
+                        return { rows: [], rowCount: 1 };
+                    }
+                    return { rows: [], rowCount: 0 };
+                },
+                async connect() {
+                    return {
+                        async query(text: string, values?: unknown[]) {
+                            const sql = text.trim();
+                            txLog.push(sql);
+                            if (sql === "BEGIN") {
+                                txSnapshot = new Map(rows);
+                                return { rows: [], rowCount: 0 };
+                            }
+                            if (sql === "COMMIT") {
+                                txSnapshot = null;
+                                return { rows: [], rowCount: 0 };
+                            }
+                            if (sql === "ROLLBACK") {
+                                if (txSnapshot) rows.clear();
+                                if (txSnapshot) for (const [k, v] of txSnapshot.entries()) rows.set(k, v);
+                                txSnapshot = null;
+                                return { rows: [], rowCount: 0 };
+                            }
+                            return txPool.query(sql, values);
+                        },
+                        release() {},
+                    };
+                },
+            };
+            // Mixed table (wh_tx_1 under oldKek, wh_tx_2 already under newKek2): rotates only wh_tx_1 (count=1) inside BEGIN/COMMIT
+            assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(txPool, testKek2, testKek), 1);
+            assert.ok(txLog.includes("BEGIN"), "Expected rotateWebhookSecretsPostgres to open transaction");
+            assert.ok(txLog.includes("COMMIT"), "Expected rotateWebhookSecretsPostgres to commit transaction");
+            assert.equal(rows.get("wh_tx_2"), encAlreadyNew, "Expected already-rotated row to remain untouched");
+            assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(txPool, testKek2, testKek), 0);
+
+            // migrateWebhookSecretsPostgres wraps plaintext updates in BEGIN/COMMIT and skips encrypted rows
+            rows.set("wh_tx_3", "plain-tx-3");
+            txLog = [];
+            process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
+            assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(txPool), 1);
+            assert.ok(txLog.includes("BEGIN"), "Expected migrateWebhookSecretsPostgres to open transaction");
+            assert.ok(txLog.includes("COMMIT"), "Expected migrateWebhookSecretsPostgres to commit transaction");
+            assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(txPool), 0);
+
             const runbook = fs.readFileSync("docs/RUNBOOK_BACKUP_RESTORE.md", "utf8");
             assert.match(runbook, /Backup Before Webhook Secret Encryption/i);
         } finally {

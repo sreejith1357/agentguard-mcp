@@ -108,11 +108,15 @@ export function verifySqliteAuditLogChain(options: {
  */
 export async function verifyPostgresAuditLogChain(
     pgUrl: string,
-    options: { requireGenesis?: boolean; checkpointKey?: string } = {}
+    options: {
+        requireGenesis?: boolean;
+        checkpointKey?: string;
+        executor?: { query: <R = any>(text: string, values?: unknown[]) => Promise<{ rows: R[] }> };
+    } = {}
 ): Promise<AuditChainVerificationReport> {
     const requireGenesis = options.requireGenesis !== false;
-    const { Pool } = await import("pg");
-    const pool = new Pool({ connectionString: pgUrl });
+    const ownsPool = !options.executor;
+    const pool = options.executor ?? new (await import("pg")).Pool({ connectionString: pgUrl });
     try {
         let anchorHash = AUDIT_CHAIN_GENESIS;
         let checkpointVerified: boolean | undefined;
@@ -145,7 +149,7 @@ export async function verifyPostgresAuditLogChain(
         const res = await pool.query<ControlPlaneAuditLog>(
             `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash
              FROM admin_audit_logs
-             ORDER BY created_at ASC, id ASC`
+             ORDER BY chain_seq ASC, created_at ASC, id ASC`
         );
         const check = verifyAuditLogChain(res.rows || [], { requireGenesis, expectedAnchorHash: anchorHash });
         return {
@@ -156,7 +160,9 @@ export async function verifyPostgresAuditLogChain(
             requireGenesis,
         };
     } finally {
-        await pool.end();
+        if (ownsPool && "end" in pool && typeof (pool as any).end === "function") {
+            await (pool as any).end();
+        }
     }
 }
 

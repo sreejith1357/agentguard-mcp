@@ -283,10 +283,12 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     ip_address  TEXT,
     created_at  TEXT NOT NULL,
     prev_hash   TEXT NOT NULL DEFAULT '',
-    entry_hash  TEXT NOT NULL DEFAULT ''
+    entry_hash  TEXT NOT NULL DEFAULT '',
+    chain_seq   BIGSERIAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_created ON admin_audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_chain_seq ON admin_audit_logs(chain_seq DESC);
 
 CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
     id                     TEXT PRIMARY KEY,
@@ -606,6 +608,14 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant_id ON call_logs (tenant_id, id)`);
         },
     },
+    {
+        version: "3.3.1_pg_audit_chain_seq",
+        description: "Add monotonic chain_seq BIGSERIAL column to admin_audit_logs for concurrent hash chain ordering",
+        async up(exec) {
+            await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS chain_seq BIGSERIAL`);
+            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_chain_seq ON admin_audit_logs(chain_seq DESC)`);
+        },
+    },
 ];
 
 export class PostgresConnectionPool {
@@ -642,12 +652,12 @@ export class PostgresConnectionPool {
                 query_timeout: parseEnvInt("PG_QUERY_TIMEOUT_MS", 15_000, 500, 300_000),
                 ...(useSsl
                     ? {
-                          ssl: {
-                              rejectUnauthorized:
-                                  process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" &&
-                                  sslMode !== "no-verify",
-                          },
-                      }
+                        ssl: {
+                            rejectUnauthorized:
+                                process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" &&
+                                sslMode !== "no-verify",
+                        },
+                    }
                     : {}),
             };
             const pgPool = new Pool(config);
@@ -687,7 +697,7 @@ export class PostgresConnectionPool {
                 await client.query("COMMIT");
                 return result;
             } catch (err) {
-                await client.query("ROLLBACK").catch(() => {});
+                await client.query("ROLLBACK").catch(() => { });
                 throw err;
             } finally {
                 client.release();
@@ -784,7 +794,7 @@ export class PostgresConnectionPool {
 export class PostgresCircuitBreakerRepository implements ICircuitBreakerRepository {
     private cache = new Map<string, PgTimedCacheEntry<CircuitRow>>();
 
-    constructor(private pool: PostgresConnectionPool) {}
+    constructor(private pool: PostgresConnectionPool) { }
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -1173,7 +1183,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
 export class PostgresBaselineRepository implements IBaselineRepository {
     private cache = new Map<string, PgTimedCacheEntry<BaselineRow>>();
 
-    constructor(private pool: PostgresConnectionPool) {}
+    constructor(private pool: PostgresConnectionPool) { }
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -1556,7 +1566,7 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
 }
 
 export class PostgresCausalTraceRepository implements ICausalTraceRepository {
-    constructor(private pool: PostgresConnectionPool) {}
+    constructor(private pool: PostgresConnectionPool) { }
 
     async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
@@ -1826,7 +1836,7 @@ function computePgPercentile(sorted: number[], p: number): number {
 }
 
 export class PostgresControlPlaneRepository implements IControlPlaneRepository {
-    constructor(private pool: PostgresConnectionPool) {}
+    constructor(private pool: PostgresConnectionPool) { }
 
     async verifyApiKeyByHash(keyHash: string): Promise<ControlPlaneVerifiedKey | null> {
         const res = await this.pool.query<ControlPlaneVerifiedKey>(
@@ -1875,14 +1885,14 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const res =
             tenant_id && tenant_id !== "all"
                 ? await this.pool.query<any>(
-                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                    `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
-                      [tenant_id]
-                  )
+                    [tenant_id]
+                )
                 : await this.pool.query<any>(
-                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                    `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys ORDER BY created_at DESC`
-                  );
+                );
 
         return res.rows.map((r) => ({
             id: r.id,
@@ -2380,13 +2390,14 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     async insertAdminAuditLog(record: ControlPlaneAuditLog): Promise<void> {
         try {
             await this.pool.runInTransaction(async (exec) => {
+                await exec.query(`SELECT pg_advisory_xact_lock(7340219, 2)`);
                 const lastRes = await exec.query<{ entry_hash: string }>(
-                    `SELECT entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`
+                    `SELECT entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY chain_seq DESC LIMIT 1`
                 );
                 const cpRes = !lastRes.rows[0]
                     ? await exec.query<{ last_pruned_entry_hash: string }>(
-                          `SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'`
-                      )
+                        `SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'`
+                    )
                     : null;
                 const prevHash = lastRes.rows[0]?.entry_hash || cpRes?.rows[0]?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);
@@ -2467,7 +2478,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         };
 
         const lastPrunedRes = await this.pool.query<{ id: string; created_at: string; entry_hash: string }>(
-            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < $1 AND entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`,
+            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE created_at < $1 AND entry_hash <> '' ORDER BY chain_seq DESC LIMIT 1`,
             [cutoffs.auditCutoff]
         );
         const lastPrunedAudit = lastPrunedRes.rows[0];

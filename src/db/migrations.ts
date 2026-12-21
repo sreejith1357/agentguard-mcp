@@ -100,36 +100,40 @@ export function runSqliteMigrations(
     return { applied, skipped };
 }
 
+const POSTGRES_MIGRATION_ADVISORY_LOCK_KEY_1 = 7340219;
+const POSTGRES_MIGRATION_ADVISORY_LOCK_KEY_2 = 1;
+
 export async function runPostgresMigrations(
     runner: PostgresTransactionRunner,
     migrations: readonly PostgresMigration[]
 ): Promise<MigrationRunResult> {
-    const execDirect = runner.queryDirect
-        ? runner.queryDirect.bind(runner)
-        : runner.query.bind(runner);
-    await execDirect(`
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version     TEXT PRIMARY KEY,
-            description TEXT NOT NULL,
-            applied_at  TEXT NOT NULL
-        )
-    `);
-
     const runTx = runner.runInTransactionDirect
         ? runner.runInTransactionDirect.bind(runner)
         : runner.runInTransaction.bind(runner);
 
-    const applied: string[] = [];
-    const skipped: string[] = [];
+    return runTx(async (exec) => {
+        await exec.query(
+            `SELECT pg_advisory_xact_lock(${POSTGRES_MIGRATION_ADVISORY_LOCK_KEY_1}, ${POSTGRES_MIGRATION_ADVISORY_LOCK_KEY_2})`
+        );
+        await exec.query(`
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version     TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                applied_at  TEXT NOT NULL
+            )
+        `);
 
-    for (const migration of migrations) {
-        const ran = await runTx(async (exec) => {
+        const applied: string[] = [];
+        const skipped: string[] = [];
+
+        for (const migration of migrations) {
             const check = await exec.query<{ version: string }>(
                 `SELECT version FROM schema_migrations WHERE version = $1`,
                 [migration.version]
             );
             if (check.rows.length > 0) {
-                return false;
+                skipped.push(migration.version);
+                continue;
             }
             await migration.up(exec);
             await exec.query(
@@ -138,15 +142,9 @@ export async function runPostgresMigrations(
                  ON CONFLICT (version) DO NOTHING`,
                 [migration.version, migration.description, new Date().toISOString()]
             );
-            return true;
-        });
-
-        if (ran) {
             applied.push(migration.version);
-        } else {
-            skipped.push(migration.version);
         }
-    }
 
-    return { applied, skipped };
+        return { applied, skipped };
+    });
 }

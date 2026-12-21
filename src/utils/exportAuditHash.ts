@@ -80,7 +80,7 @@ export async function exportPostgresAuditHash(pgUrl: string): Promise<AuditHashE
     const pool = new Pool({ connectionString: pgUrl });
     try {
         const latestRes = await pool.query<{ id: string; created_at: string; entry_hash: string }>(
-            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY created_at DESC, id DESC LIMIT 1`
+            `SELECT id, created_at, entry_hash FROM admin_audit_logs WHERE entry_hash <> '' ORDER BY chain_seq DESC, created_at DESC, id DESC LIMIT 1`
         );
         const countRes = await pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_audit_logs`);
         let checkpoint: AuditChainCheckpoint | undefined;
