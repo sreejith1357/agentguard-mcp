@@ -53,7 +53,11 @@ describe("Real Server Process Release Verification", () => {
     after(() => {
         for (const f of tempFiles) {
             for (const suffix of ["", "-wal", "-shm"]) {
-                try { fs.unlinkSync(`${f}${suffix}`); } catch { /* ignore */ }
+                try {
+                    fs.unlinkSync(`${f}${suffix}`);
+                } catch {
+                    /* ignore */
+                }
             }
         }
     });
@@ -154,7 +158,7 @@ describe("Real Server Process Release Verification", () => {
                 }),
             });
             assert.equal(singleBlocked.status, 403);
-            const singleBody = await singleBlocked.json() as any;
+            const singleBody = (await singleBlocked.json()) as any;
             assert.equal(singleBody.error, "FORBIDDEN_SCOPE");
 
             // 3. Scoped key calling a blocked tool inside a BATCH request must fail (403)
@@ -166,12 +170,22 @@ describe("Real Server Process Release Verification", () => {
                     Authorization: `Bearer ${scopedKey}`,
                 },
                 body: JSON.stringify([
-                    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "stripe" } } },
-                    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "reset_circuit", arguments: { tool_name: "stripe" } } },
+                    {
+                        jsonrpc: "2.0",
+                        id: 2,
+                        method: "tools/call",
+                        params: { name: "get_circuit_state", arguments: { tool_name: "stripe" } },
+                    },
+                    {
+                        jsonrpc: "2.0",
+                        id: 3,
+                        method: "tools/call",
+                        params: { name: "reset_circuit", arguments: { tool_name: "stripe" } },
+                    },
                 ]),
             });
             assert.equal(batchBlocked.status, 403);
-            const batchBody = await batchBlocked.json() as any;
+            const batchBody = (await batchBlocked.json()) as any;
             assert.equal(batchBody.error, "FORBIDDEN_SCOPE");
 
             // 4. Scoped key calling a blocked tool over SSE (/sse + /messages) must fail (403)
@@ -208,7 +222,7 @@ describe("Real Server Process Release Verification", () => {
                 }),
             });
             assert.equal(sseBlocked.status, 403);
-            const sseBlockedBody = await sseBlocked.json() as any;
+            const sseBlockedBody = (await sseBlocked.json()) as any;
             assert.equal(sseBlockedBody.error, "FORBIDDEN_SCOPE");
 
             // Sanity check: allowed tool succeeds on the real server
@@ -236,7 +250,9 @@ describe("Real Server Process Release Verification", () => {
 
         // Verify call_logs didn't record blocked tool executions
         const verifyDb = new Database(dbFile, { readonly: true });
-        const rows = verifyDb.prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?").all("real-tenant") as { tool_name: string }[];
+        const rows = verifyDb
+            .prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?")
+            .all("real-tenant") as { tool_name: string }[];
         verifyDb.close();
         assert.equal(rows.length, 1);
         assert.equal(rows[0].tool_name, "get_circuit_state");
@@ -283,7 +299,10 @@ describe("Real Server Process Release Verification", () => {
                         jsonrpc: "2.0",
                         id,
                         method: "tools/call",
-                        params: { name: "detect_anomaly", arguments: { metric_name: "pool_m", value: 10 + id, sensitivity: "medium" } },
+                        params: {
+                            name: "detect_anomaly",
+                            arguments: { metric_name: "pool_m", value: 10 + id, sensitivity: "medium" },
+                        },
                     }),
                 });
 
@@ -309,7 +328,10 @@ describe("Real Server Process Release Verification", () => {
             assert.ok(reusedMatch, "Expected agentguard_mcp_server_reuses_total metric");
             const creations = Number(createdMatch[1]);
             const reuses = Number(reusedMatch[1]);
-            assert.ok(creations <= 10, `Expected <= 10 pooled McpServer creations for 23 requests, got ${creations}`);
+            assert.ok(
+                creations <= 10,
+                `Expected <= 10 pooled McpServer creations for 23 requests, got ${creations}`
+            );
             assert.ok(reuses >= 13, `Expected >= 13 pooled McpServer reuses, got ${reuses}`);
         } finally {
             proc.kill("SIGTERM");

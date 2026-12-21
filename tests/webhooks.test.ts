@@ -24,35 +24,41 @@ describe("Webhook Security, Signing & Retries", () => {
     let lastSignatureVersion = "";
     let lastBody = "";
 
-    before(() => new Promise<void>((resolve) => {
-        server = http.createServer((req, res) => {
-            const chunks: Buffer[] = [];
-            req.on("data", (c) => chunks.push(c));
-            req.on("end", () => {
-                attempts += 1;
-                lastSignature = String(req.headers["x-agentguard-signature"] || "");
-                lastSignatureVersion = String(req.headers["x-agentguard-signature-version"] || "");
-                lastBody = Buffer.concat(chunks).toString("utf8");
+    before(
+        () =>
+            new Promise<void>((resolve) => {
+                server = http.createServer((req, res) => {
+                    const chunks: Buffer[] = [];
+                    req.on("data", (c) => chunks.push(c));
+                    req.on("end", () => {
+                        attempts += 1;
+                        lastSignature = String(req.headers["x-agentguard-signature"] || "");
+                        lastSignatureVersion = String(req.headers["x-agentguard-signature-version"] || "");
+                        lastBody = Buffer.concat(chunks).toString("utf8");
 
-                // Fail first attempt, succeed second
-                if (attempts === 1) {
-                    res.writeHead(500, { "Content-Type": "application/json" });
-                    res.end(JSON.stringify({ error: "transient" }));
-                } else {
-                    res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(JSON.stringify({ ok: true }));
-                }
-            });
-        });
-        server.listen(0, "127.0.0.1", () => {
-            port = (server.address() as { port: number }).port;
-            resolve();
-        });
-    }));
+                        // Fail first attempt, succeed second
+                        if (attempts === 1) {
+                            res.writeHead(500, { "Content-Type": "application/json" });
+                            res.end(JSON.stringify({ error: "transient" }));
+                        } else {
+                            res.writeHead(200, { "Content-Type": "application/json" });
+                            res.end(JSON.stringify({ ok: true }));
+                        }
+                    });
+                });
+                server.listen(0, "127.0.0.1", () => {
+                    port = (server.address() as { port: number }).port;
+                    resolve();
+                });
+            })
+    );
 
-    after(() => new Promise<void>((resolve) => {
-        server.close(() => resolve());
-    }));
+    after(
+        () =>
+            new Promise<void>((resolve) => {
+                server.close(() => resolve());
+            })
+    );
 
     it("blocks private/loopback/metadata URLs and invalid events on createWebhook", () => {
         const tid = `wh-sec-${Date.now()}`;
@@ -67,7 +73,8 @@ describe("Webhook Security, Signing & Retries", () => {
             (err: any) => err instanceof SSRFBlockError
         );
         assert.throws(
-            () => createWebhook({ tenant_id: tid, url: "https://example.com/hook", events: ["invalid.event"] }),
+            () =>
+                createWebhook({ tenant_id: tid, url: "https://example.com/hook", events: ["invalid.event"] }),
             /Invalid webhook event/
         );
     });
@@ -109,13 +116,21 @@ describe("Webhook Security, Signing & Retries", () => {
         // Verify v2 signature version header + HMAC signature matches `${t}.${body}`
         assert.equal(lastSignatureVersion, "v2");
         const parts = Object.fromEntries(lastSignature.split(",").map((p) => p.split("=")));
-        const expectedSig = crypto.createHmac("sha256", wh.secret).update(`${parts.t}.${lastBody}`).digest("hex");
+        const expectedSig = crypto
+            .createHmac("sha256", wh.secret)
+            .update(`${parts.t}.${lastBody}`)
+            .digest("hex");
         assert.equal(parts.v2, expectedSig);
 
         const deliveries = listWebhookDeliveries("default-tenant", 10).filter((d) => d.webhook_id === wh.id);
         assert.equal(deliveries.length, 2);
-        assert.equal(deliveries.some((d) => d.attempt === 1 && !d.success), true);
-        assert.equal(deliveries.some((d) => d.attempt === 2 && d.success), true);
+        assert.equal(
+            deliveries.some((d) => d.attempt === 1 && !d.success),
+            true
+        );
+        assert.equal(
+            deliveries.some((d) => d.attempt === 2 && d.success),
+            true
+        );
     });
 });
-

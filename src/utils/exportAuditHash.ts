@@ -21,10 +21,12 @@ export interface AuditHashExport {
     exported_at: string;
 }
 
-export function exportSqliteAuditHash(options: {
-    dbPath?: string;
-    dbInstance?: Database.Database;
-} = {}): AuditHashExport {
+export function exportSqliteAuditHash(
+    options: {
+        dbPath?: string;
+        dbInstance?: Database.Database;
+    } = {}
+): AuditHashExport {
     let targetDb: Database.Database;
     let shouldClose = false;
 
@@ -45,11 +47,15 @@ export function exportSqliteAuditHash(options: {
             )
             .get() as { id: string; created_at: string; entry_hash: string } | undefined;
 
-        const countRow = targetDb.prepare("SELECT COUNT(*) AS cnt FROM admin_audit_logs").get() as { cnt: number };
+        const countRow = targetDb.prepare("SELECT COUNT(*) AS cnt FROM admin_audit_logs").get() as {
+            cnt: number;
+        };
 
         let checkpoint: AuditChainCheckpoint | undefined;
         const cpTable = targetDb
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'")
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'"
+            )
             .get() as { name: string } | undefined;
         if (cpTable) {
             checkpoint = targetDb

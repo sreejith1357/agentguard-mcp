@@ -57,12 +57,10 @@ export function adaptiveBaselineTools(server: McpServer): void {
                     .min(2)
                     .max(1000)
                     .optional()
-                    .describe("Optional EMA smoothing window size when initializing a new metric (default: EMA_WINDOW_SIZE env or 20)"),
-                context: z
-                    .string()
-                    .max(300)
-                    .optional()
-                    .describe("Optional context about this observation"),
+                    .describe(
+                        "Optional EMA smoothing window size when initializing a new metric (default: EMA_WINDOW_SIZE env or 20)"
+                    ),
+                context: z.string().max(300).optional().describe("Optional context about this observation"),
             },
         },
         async ({ metric_name, value, window_size: requestedWindowSize, context }) => {
@@ -89,10 +87,10 @@ export function adaptiveBaselineTools(server: McpServer): void {
                     row.status === "degraded"
                         ? `Baseline marked degraded: ${degradation_reason ?? "outlier rate or staleness exceeded threshold"}`
                         : row.status === "learning"
-                        ? `Recorded observation ${row.observation_count}/${MIN_ACTIVE_SAMPLES} (shadow mode). Need ${
-                              MIN_ACTIVE_SAMPLES - row.observation_count
-                          } more for active status.`
-                        : `Baseline is active after ${row.observation_count} observations.`;
+                          ? `Recorded observation ${row.observation_count}/${MIN_ACTIVE_SAMPLES} (shadow mode). Need ${
+                                MIN_ACTIVE_SAMPLES - row.observation_count
+                            } more for active status.`
+                          : `Baseline is active after ${row.observation_count} observations.`;
 
                 return buildResponse({
                     metric_name,
@@ -176,7 +174,7 @@ export function adaptiveBaselineTools(server: McpServer): void {
 
                 const status: BaselineStatus = degradation.degraded
                     ? "degraded"
-                    : baseline.status ?? (effectiveCount >= MIN_ACTIVE_SAMPLES ? "active" : "learning");
+                    : (baseline.status ?? (effectiveCount >= MIN_ACTIVE_SAMPLES ? "active" : "learning"));
 
                 const recent_observations = include_recent_observations
                     ? (await getRecentObservationsAsync(metric_name, 10)).map((obs) => ({
@@ -229,11 +227,7 @@ export function adaptiveBaselineTools(server: McpServer): void {
                 "Administrative tool to wipe poisoned metric data or reset a learned baseline. " +
                 "Allows tenant administrators to clear poisoned metrics and restore baseline to learning state.",
             inputSchema: {
-                metric_name: z
-                    .string()
-                    .min(1)
-                    .max(128)
-                    .describe("The metric key to reset or delete"),
+                metric_name: z.string().min(1).max(128).describe("The metric key to reset or delete"),
                 hard_delete: z
                     .boolean()
                     .optional()

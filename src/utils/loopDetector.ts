@@ -30,7 +30,11 @@ const MAX_CANONICAL_DEPTH = 32;
  * parameter objects hash identically regardless of key insertion order.
  * Bounded by depth and circular-reference tracking to avoid stack overflow.
  */
-export function canonicalJson(value: unknown, depth: number = 0, seen: WeakSet<object> = new WeakSet()): string {
+export function canonicalJson(
+    value: unknown,
+    depth: number = 0,
+    seen: WeakSet<object> = new WeakSet()
+): string {
     if (value === null || typeof value !== "object") {
         return JSON.stringify(value) ?? "null";
     }
@@ -205,4 +209,3 @@ export function detectExecutionLoop(
         recommended_action: "Proceed normally.",
     };
 }
-

@@ -65,7 +65,10 @@ function createToolHarness() {
     };
 }
 
-function finchEwmaReference(values: number[], windowSize: number): { mean: number; variance: number; stddev: number } {
+function finchEwmaReference(
+    values: number[],
+    windowSize: number
+): { mean: number; variance: number; stddev: number } {
     const alpha = 2 / (windowSize + 1);
     let mean = values[0];
     let variance = 0;
@@ -142,10 +145,18 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
         await withTenant(tid, "p1", async () => {
             // 1. Constant baseline -> transient regime shift temporarily degrades, then recovers once sliding window fills with normal points
             for (let i = 0; i < 5; i++) {
-                await tools.call("record_observation", { metric_name: "flat_shift", value: 100, window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "flat_shift",
+                    value: 100,
+                    window_size: 20,
+                });
             }
             for (let i = 0; i < 6; i++) {
-                await tools.call("record_observation", { metric_name: "flat_shift", value: 200, window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "flat_shift",
+                    value: 200,
+                    window_size: 20,
+                });
             }
             const base = (await tools.call("get_learned_baseline", { metric_name: "flat_shift" })).data;
             assert.equal(base.status, "degraded");
@@ -153,27 +164,50 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
 
             // Sustained post-shift observations dilute the sliding outlier window below 30%, restoring healthy status
             for (let i = 0; i < 10; i++) {
-                await tools.call("record_observation", { metric_name: "flat_shift", value: 200, window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "flat_shift",
+                    value: 200,
+                    window_size: 20,
+                });
             }
             const recovered = (await tools.call("get_learned_baseline", { metric_name: "flat_shift" })).data;
-            assert.equal(recovered.status, "learning", "Baseline should recover from degraded once shifted values fill sliding window");
+            assert.equal(
+                recovered.status,
+                "learning",
+                "Baseline should recover from degraded once shifted values fill sliding window"
+            );
             for (let i = 0; i < 35; i++) {
-                await tools.call("record_observation", { metric_name: "flat_shift", value: 200, window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "flat_shift",
+                    value: 200,
+                    window_size: 20,
+                });
             }
-            const detAfter = (await tools.call("detect_anomaly", { metric_name: "flat_shift", value: 200 })).data;
+            const detAfter = (await tools.call("detect_anomaly", { metric_name: "flat_shift", value: 200 }))
+                .data;
             assert.equal(detAfter.error, undefined);
             assert.equal(detAfter.anomaly_detected, false);
 
             // 2. Late outlier burst after 50 clean samples must degrade via sliding window even though cumulative ratio is < 30%
             for (let i = 0; i < 50; i++) {
-                await tools.call("record_observation", { metric_name: "late_poison", value: 100 + (i % 3), window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "late_poison",
+                    value: 100 + (i % 3),
+                    window_size: 20,
+                });
             }
             for (let i = 0; i < 8; i++) {
-                await tools.call("record_observation", { metric_name: "late_poison", value: 10000, window_size: 20 });
+                await tools.call("record_observation", {
+                    metric_name: "late_poison",
+                    value: 10000,
+                    window_size: 20,
+                });
             }
             const poisoned = (await tools.call("get_learned_baseline", { metric_name: "late_poison" })).data;
             assert.equal(poisoned.status, "degraded");
-            const detPoisoned = (await tools.call("detect_anomaly", { metric_name: "late_poison", value: 100 })).data;
+            const detPoisoned = (
+                await tools.call("detect_anomaly", { metric_name: "late_poison", value: 100 })
+            ).data;
             assert.equal(detPoisoned.error, "BASELINE_DEGRADED");
 
             // 3. Fractional [0,1] error rate uses epsilon floor (1e-6) instead of 1.0, detecting spike accurately
@@ -184,12 +218,17 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
                     window_size: 20,
                 });
             }
-            const fracDet = (await tools.call("detect_anomaly", {
-                metric_name: "err_rate_01",
-                value: 0.99,
-                sensitivity: "high",
-            })).data;
-            assert.ok(fracDet.baseline_summary.stddev < 0.01, `Expected sub-0.01 stddev, got ${fracDet.baseline_summary.stddev}`);
+            const fracDet = (
+                await tools.call("detect_anomaly", {
+                    metric_name: "err_rate_01",
+                    value: 0.99,
+                    sensitivity: "high",
+                })
+            ).data;
+            assert.ok(
+                fracDet.baseline_summary.stddev < 0.01,
+                `Expected sub-0.01 stddev, got ${fracDet.baseline_summary.stddev}`
+            );
             assert.equal(fracDet.anomaly_detected, true);
             assert.ok(fracDet.z_score > 100);
         });
@@ -201,40 +240,50 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
 
         await withTenant(tid, "p1", async () => {
             // Tiny single-element baseline [5] sets stddev=0 -> +-INF z-score
-            const singleSame = (await tools.call("detect_anomaly", { metric_name: "m_single", value: 5, baseline: [5] })).data;
+            const singleSame = (
+                await tools.call("detect_anomaly", { metric_name: "m_single", value: 5, baseline: [5] })
+            ).data;
             assert.equal(singleSame.z_score, 0);
             assert.equal(singleSame.anomaly_detected, false);
 
-            const singleDiff = (await tools.call("detect_anomaly", { metric_name: "m_single", value: 5.01, baseline: [5] })).data;
+            const singleDiff = (
+                await tools.call("detect_anomaly", { metric_name: "m_single", value: 5.01, baseline: [5] })
+            ).data;
             assert.equal(singleDiff.z_score, Number.MAX_SAFE_INTEGER);
             assert.match(singleDiff.verdict, /\+INF/);
             assert.equal(singleDiff.anomaly_detected, true);
 
             // Constant manual baseline -> 0 vs +INF z-score
-            const sameZeroVar = (await tools.call("detect_anomaly", {
-                metric_name: "m_const",
-                value: 5,
-                baseline: [5, 5, 5],
-            })).data;
+            const sameZeroVar = (
+                await tools.call("detect_anomaly", {
+                    metric_name: "m_const",
+                    value: 5,
+                    baseline: [5, 5, 5],
+                })
+            ).data;
             assert.equal(sameZeroVar.z_score, 0);
             assert.equal(sameZeroVar.anomaly_detected, false);
 
-            const spikeZeroVar = (await tools.call("detect_anomaly", {
-                metric_name: "m_const",
-                value: 5.5,
-                baseline: [5, 5, 5],
-            })).data;
+            const spikeZeroVar = (
+                await tools.call("detect_anomaly", {
+                    metric_name: "m_const",
+                    value: 5.5,
+                    baseline: [5, 5, 5],
+                })
+            ).data;
             assert.equal(spikeZeroVar.z_score, Number.MAX_SAFE_INTEGER);
             assert.match(spikeZeroVar.verdict, /\+INF/);
             assert.equal(spikeZeroVar.anomaly_detected, true);
 
             // Negative values
-            const neg = (await tools.call("detect_anomaly", {
-                metric_name: "m_neg",
-                value: -100,
-                baseline: [-10, -11, -9, -10, -10.5],
-                sensitivity: "medium",
-            })).data;
+            const neg = (
+                await tools.call("detect_anomaly", {
+                    metric_name: "m_neg",
+                    value: -100,
+                    baseline: [-10, -11, -9, -10, -10.5],
+                    sensitivity: "medium",
+                })
+            ).data;
             assert.equal(neg.anomaly_detected, true);
 
             // MCP Zod boundary rejects NaN and Infinity via safeNumericSchema
@@ -292,7 +341,9 @@ describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
         });
 
         const row = db
-            .prepare("SELECT observation_count FROM metric_baselines WHERE tenant_id = ? AND project_id = ? AND metric_name = ?")
+            .prepare(
+                "SELECT observation_count FROM metric_baselines WHERE tenant_id = ? AND project_id = ? AND metric_name = ?"
+            )
             .get(tid, "p1", "conc_metric") as { observation_count: number };
         assert.equal(row.observation_count, 20);
     });
@@ -405,7 +456,9 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                         error_message: `err-${i}`,
                     });
                 }
-                let st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                let st = (
+                    await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })
+                ).data;
                 assert.equal(st.state, "OPEN");
 
                 // Persistence across simulated restart (clear in-memory cache)
@@ -417,12 +470,14 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
 
                 // Before cooldown (default 60s): stays OPEN
                 t.mock.timers.tick(30_000);
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "OPEN");
 
                 // After cooldown (> 60s): transitions OPEN -> HALF_OPEN
                 t.mock.timers.tick(35_000);
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "HALF_OPEN");
 
                 // Failure in HALF_OPEN immediately re-opens circuit
@@ -431,25 +486,30 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                     success: false,
                     error_message: "probe-fail",
                 });
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "OPEN");
 
                 // Recover to HALF_OPEN, then exceed stale HALF_OPEN timeout (default 120s) -> falls back to OPEN
                 t.mock.timers.tick(65_000);
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "HALF_OPEN");
 
                 t.mock.timers.tick(125_000);
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "OPEN");
 
                 // Final recovery OPEN -> HALF_OPEN -> CLOSED via default SUCCESS_THRESHOLD (1) success
                 t.mock.timers.tick(65_000);
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "HALF_OPEN");
 
                 await tools.call("report_tool_result", { tool_name: "svc_sm", success: true });
-                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true })).data;
+                st = (await tools.call("get_circuit_state", { tool_name: "svc_sm", check_cooldown: true }))
+                    .data;
                 assert.equal(st.state, "CLOSED");
                 assert.equal(st.failure_count, 0);
 
@@ -471,7 +531,14 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                         last_response_time_ms: null,
                         updated_at: new Date().toISOString(),
                     },
-                    { tenant_id: tid, project_id: "p1", name: "svc_multi", success: true, failureThreshold: 5, successThreshold: 2 }
+                    {
+                        tenant_id: tid,
+                        project_id: "p1",
+                        name: "svc_multi",
+                        success: true,
+                        failureThreshold: 5,
+                        successThreshold: 2,
+                    }
                 );
                 assert.equal(halfOpen.currentState, "HALF_OPEN");
                 const closedAfterTwo = computeNextCircuitRow(halfOpen.row, {
@@ -511,9 +578,19 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                 ["HALF_OPEN", "HALF_OPEN", "HALF_OPEN"]
             );
             const leased = results.filter((r) => r.data.probe_leased === true);
-            const waiting = results.filter((r) => r.data.probe_leased === false && r.data.probe_in_flight === true);
-            assert.equal(leased.length, 1, "Expected strictly one caller to acquire the HALF_OPEN probe lease");
-            assert.equal(waiting.length, 2, "Expected concurrent callers to be blocked from stampeding HALF_OPEN");
+            const waiting = results.filter(
+                (r) => r.data.probe_leased === false && r.data.probe_in_flight === true
+            );
+            assert.equal(
+                leased.length,
+                1,
+                "Expected strictly one caller to acquire the HALF_OPEN probe lease"
+            );
+            assert.equal(
+                waiting.length,
+                2,
+                "Expected concurrent callers to be blocked from stampeding HALF_OPEN"
+            );
             assert.match(leased[0].data.recommendation, /call once/i);
             assert.match(waiting[0].data.recommendation, /already in flight/i);
 
@@ -523,15 +600,27 @@ describe("Audit 05: Circuit Breaker State Machine & Concurrency", () => {
                 failure_count: 4,
             });
             await Promise.all([
-                tools.call("reset_circuit", { tool_name: "reset_race_svc", reason: "manual", reset_counters: false }),
+                tools.call("reset_circuit", {
+                    tool_name: "reset_race_svc",
+                    reason: "manual",
+                    reset_counters: false,
+                }),
                 tools.call("report_tool_result", { tool_name: "reset_race_svc", success: false }),
             ]);
             const afterRace = await getCircuitAsync("reset_race_svc");
             assert.equal(afterRace?.state, "CLOSED");
-            assert.equal(afterRace?.failure_count, 1, "Atomic reset_circuit must not lose concurrent failure count after reset");
+            assert.equal(
+                afterRace?.failure_count,
+                1,
+                "Atomic reset_circuit must not lose concurrent failure count after reset"
+            );
 
             const cbMod: any = await import("../src/utils/circuitStore.js");
-            assert.equal(typeof cbMod.resetCircuitAtomicAsync, "function", "Expected resetCircuitAtomicAsync export");
+            assert.equal(
+                typeof cbMod.resetCircuitAtomicAsync,
+                "function",
+                "Expected resetCircuitAtomicAsync export"
+            );
         });
     });
 
@@ -596,8 +685,13 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
             });
 
             // Cross-session leak within same tenant+project must be blocked by CTE c.session_id predicate
-            const crossSessionLineage = await repo.getLineageForFailures("sess-B", [`${TENANT_NS}-cp-same-tenant-leaf`]);
-            assert.equal(crossSessionLineage.some((r: any) => r.session_id === "sess-A"), false);
+            const crossSessionLineage = await repo.getLineageForFailures("sess-B", [
+                `${TENANT_NS}-cp-same-tenant-leaf`,
+            ]);
+            assert.equal(
+                crossSessionLineage.some((r: any) => r.session_id === "sess-A"),
+                false
+            );
             assert.equal(crossSessionLineage.length, 1);
 
             // Cycle termination (2-node cycle created via UPDATE)
@@ -615,15 +709,18 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                 parent_checkpoint_id: `${TENANT_NS}-cyc-1`,
                 created_at: "2026-01-01T00:00:02Z",
             });
-            db.prepare("UPDATE session_checkpoints SET parent_checkpoint_id = ? WHERE checkpoint_id = ? AND tenant_id = ?")
-                .run(`${TENANT_NS}-cyc-2`, `${TENANT_NS}-cyc-1`, tidA);
+            db.prepare(
+                "UPDATE session_checkpoints SET parent_checkpoint_id = ? WHERE checkpoint_id = ? AND tenant_id = ?"
+            ).run(`${TENANT_NS}-cyc-2`, `${TENANT_NS}-cyc-1`, tidA);
 
-            const cycRes = (await tools.call("analyze_causality", {
-                session_id: "sess-cyc",
-                failed_checkpoint_ids: [`${TENANT_NS}-cyc-2`],
-                include_graph: false,
-                include_downstream: false,
-            })).data;
+            const cycRes = (
+                await tools.call("analyze_causality", {
+                    session_id: "sess-cyc",
+                    failed_checkpoint_ids: [`${TENANT_NS}-cyc-2`],
+                    include_graph: false,
+                    include_downstream: false,
+                })
+            ).data;
             assert.match(cycRes.analysis_summary, /Circular parent references detected/i);
         });
 
@@ -637,7 +734,9 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                 parent_checkpoint_id: `${TENANT_NS}-cp-A-root`,
                 created_at: "2026-01-01T00:00:03Z",
             });
-            const isolatedLineage = await repo.getLineageForFailures("sess-shared", [`${TENANT_NS}-cp-B-shared-leaf`]);
+            const isolatedLineage = await repo.getLineageForFailures("sess-shared", [
+                `${TENANT_NS}-cp-B-shared-leaf`,
+            ]);
             assert.equal(isolatedLineage.length, 1);
             assert.equal(isolatedLineage[0].id, `${TENANT_NS}-cp-B-shared-leaf`);
         });
@@ -662,14 +761,19 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
             }
             const lineage = await repo.getLineageForFailures("sess-105", [`${TENANT_NS}-c105-104`]);
             assert.equal(lineage.length, 101);
-            assert.equal(lineage.some((r: any) => r.id === `${TENANT_NS}-c105-0`), false);
+            assert.equal(
+                lineage.some((r: any) => r.id === `${TENANT_NS}-c105-0`),
+                false
+            );
 
-            const analysis = (await tools.call("analyze_causality", {
-                session_id: "sess-105",
-                failed_checkpoint_ids: [`${TENANT_NS}-c105-104`],
-                include_graph: false,
-                include_downstream: false,
-            })).data;
+            const analysis = (
+                await tools.call("analyze_causality", {
+                    session_id: "sess-105",
+                    failed_checkpoint_ids: [`${TENANT_NS}-c105-104`],
+                    include_graph: false,
+                    include_downstream: false,
+                })
+            ).data;
             // Tie-breaks toward deepest known ancestor (c105-4) and signals lineage_truncated explicitly
             assert.equal(analysis.lineage_truncated, true);
             assert.equal(analysis.root_cause_candidate.checkpoint_id, `${TENANT_NS}-c105-4`);
@@ -688,12 +792,14 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                         created_at: new Date(1700001000000 + i * 1000).toISOString(),
                     });
                 }
-                const largeRes = (await tools.call("analyze_causality", {
-                    session_id: "sess-2050",
-                    failed_checkpoint_ids: [`${TENANT_NS}-g2050-2049`],
-                    include_graph: true,
-                    include_downstream: true,
-                })).data;
+                const largeRes = (
+                    await tools.call("analyze_causality", {
+                        session_id: "sess-2050",
+                        failed_checkpoint_ids: [`${TENANT_NS}-g2050-2049`],
+                        include_graph: true,
+                        include_downstream: true,
+                    })
+                ).data;
                 assert.equal(largeRes.graph_truncated, true);
                 assert.equal(largeRes.max_graph_nodes, 2000);
                 assert.equal(Object.keys(largeRes.graph).length, 2000);
@@ -749,20 +855,24 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                 }
                 assert.equal(await repo.countRecords("sess-chain-evict"), 10);
 
-                const leafRes = (await tools.call("analyze_causality", {
-                    session_id: "sess-chain-evict",
-                    failed_checkpoint_ids: [chainIds[14]],
-                })).data;
+                const leafRes = (
+                    await tools.call("analyze_causality", {
+                        session_id: "sess-chain-evict",
+                        failed_checkpoint_ids: [chainIds[14]],
+                    })
+                ).data;
                 assert.equal(leafRes.error, undefined);
                 assert.equal(leafRes.lineage_truncated, true);
                 assert.equal(leafRes.root_cause_candidate.checkpoint_id, chainIds[5]);
                 assert.equal(leafRes.root_cause_candidate.is_root_node, false);
 
                 // Queried failure itself was evicted while newer checkpoints remain in the session
-                const evictedFailRes = (await tools.call("analyze_causality", {
-                    session_id: "sess-chain-evict",
-                    failed_checkpoint_ids: [chainIds[0]],
-                })).data;
+                const evictedFailRes = (
+                    await tools.call("analyze_causality", {
+                        session_id: "sess-chain-evict",
+                        failed_checkpoint_ids: [chainIds[0]],
+                    })
+                ).data;
                 assert.equal(evictedFailRes.error, undefined);
                 assert.equal(evictedFailRes.lineage_truncated, true);
                 assert.equal(evictedFailRes.failed_checkpoints_found, 0);
@@ -800,14 +910,28 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                             created_at: new Date(1700300200000 + i * 1000).toISOString(),
                         });
                     }
-                    assert.equal(await repo.countRecords("sess-oldest"), 0, "Oldest whole session must be dropped intact");
-                    assert.equal(await repo.countRecords("sess-mid"), 5, "Newer session sess-mid must stay intact");
-                    assert.equal(await repo.countRecords("sess-newest"), 5, "Active session sess-newest must stay intact");
+                    assert.equal(
+                        await repo.countRecords("sess-oldest"),
+                        0,
+                        "Oldest whole session must be dropped intact"
+                    );
+                    assert.equal(
+                        await repo.countRecords("sess-mid"),
+                        5,
+                        "Newer session sess-mid must stay intact"
+                    );
+                    assert.equal(
+                        await repo.countRecords("sess-newest"),
+                        5,
+                        "Active session sess-newest must stay intact"
+                    );
 
-                    const evictedWholeRes = (await tools.call("analyze_causality", {
-                        session_id: "sess-oldest",
-                        failed_checkpoint_ids: [oldIds[4]],
-                    })).data;
+                    const evictedWholeRes = (
+                        await tools.call("analyze_causality", {
+                            session_id: "sess-oldest",
+                            failed_checkpoint_ids: [oldIds[4]],
+                        })
+                    ).data;
                     assert.equal(evictedWholeRes.error, undefined);
                     assert.equal(evictedWholeRes.lineage_truncated, true);
                 });
@@ -833,13 +957,15 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                     });
                 }
                 // 3rd occurrence of "early repeated payload" must NOT false-trigger loop because the first 2 were evicted
-                const afterEvictNonLoop = (await tools.call("log_checkpoint", {
-                    session_id: "sess-loop-evict",
-                    checkpoint_type: "tool_call",
-                    content: "early repeated payload",
-                    tool_name: "fetch_user",
-                    tool_input: { id: 1 },
-                })).data;
+                const afterEvictNonLoop = (
+                    await tools.call("log_checkpoint", {
+                        session_id: "sess-loop-evict",
+                        checkpoint_type: "tool_call",
+                        content: "early repeated payload",
+                        tool_name: "fetch_user",
+                        tool_input: { id: 1 },
+                    })
+                ).data;
                 assert.equal(afterEvictNonLoop.logged, true);
                 assert.equal(afterEvictNonLoop.loop_detected, false);
 
@@ -851,13 +977,15 @@ describe("Audit 05: Recursive CTE & Causal Chain Graph Analysis", () => {
                     tool_name: "fetch_user",
                     tool_input: { id: 1 },
                 });
-                const loopHit = (await tools.call("log_checkpoint", {
-                    session_id: "sess-loop-evict",
-                    checkpoint_type: "tool_call",
-                    content: "early repeated payload",
-                    tool_name: "fetch_user",
-                    tool_input: { id: 1 },
-                })).data;
+                const loopHit = (
+                    await tools.call("log_checkpoint", {
+                        session_id: "sess-loop-evict",
+                        checkpoint_type: "tool_call",
+                        content: "early repeated payload",
+                        tool_name: "fetch_user",
+                        tool_input: { id: 1 },
+                    })
+                ).data;
                 assert.equal(loopHit.logged, true);
                 assert.equal(loopHit.loop_detected, true);
                 assert.equal(loopHit.loop_type, "exact_repeat");

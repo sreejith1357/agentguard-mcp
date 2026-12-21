@@ -123,10 +123,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                     await resolveAndValidateTarget("127.0.0.1");
                 },
                 (err: any) => {
-                    return (
-                        err instanceof SSRFBlockError &&
-                        err.category === "ipv4_loopback"
-                    );
+                    return err instanceof SSRFBlockError && err.category === "ipv4_loopback";
                 }
             );
 
@@ -135,10 +132,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                     await resolveAndValidateTarget("169.254.169.254");
                 },
                 (err: any) => {
-                    return (
-                        err instanceof SSRFBlockError &&
-                        err.category === "ipv4_link_local"
-                    );
+                    return err instanceof SSRFBlockError && err.category === "ipv4_link_local";
                 }
             );
         });
@@ -179,33 +173,39 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
         let server: http.Server;
         let serverPort: number;
 
-        before(() => new Promise<void>((resolve) => {
-            server = http.createServer((req, res) => {
-                if (req.url === "/redirect-to-loopback") {
-                    res.writeHead(302, { Location: "http://127.0.0.1:8080/admin" });
-                    res.end();
-                } else if (req.url === "/redirect-to-metadata") {
-                    res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
-                    res.end();
-                } else if (req.url === "/redirect-to-ipv6-loopback") {
-                    res.writeHead(302, { Location: "http://[::1]:8080/secret" });
-                    res.end();
-                } else {
-                    res.writeHead(200, { "Content-Type": "text/plain" });
-                    res.end("OK");
-                }
-            });
+        before(
+            () =>
+                new Promise<void>((resolve) => {
+                    server = http.createServer((req, res) => {
+                        if (req.url === "/redirect-to-loopback") {
+                            res.writeHead(302, { Location: "http://127.0.0.1:8080/admin" });
+                            res.end();
+                        } else if (req.url === "/redirect-to-metadata") {
+                            res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                            res.end();
+                        } else if (req.url === "/redirect-to-ipv6-loopback") {
+                            res.writeHead(302, { Location: "http://[::1]:8080/secret" });
+                            res.end();
+                        } else {
+                            res.writeHead(200, { "Content-Type": "text/plain" });
+                            res.end("OK");
+                        }
+                    });
 
-            server.listen(0, "127.0.0.1", () => {
-                const addr = server.address() as any;
-                serverPort = addr.port;
-                resolve();
-            });
-        }));
+                    server.listen(0, "127.0.0.1", () => {
+                        const addr = server.address() as any;
+                        serverPort = addr.port;
+                        resolve();
+                    });
+                })
+        );
 
-        after(() => new Promise<void>((resolve) => {
-            server.close(() => resolve());
-        }));
+        after(
+            () =>
+                new Promise<void>((resolve) => {
+                    server.close(() => resolve());
+                })
+        );
 
         it("blocks redirects target resolving to loopback 127.0.0.1", async () => {
             // Directly test executeSSRFRequest against localhost redirect endpoint
@@ -260,24 +260,30 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
         let publicPort: number;
         let lastReceivedHostHeader: string | undefined;
 
-        before(() => new Promise<void>((resolve) => {
-            publicServer = http.createServer((req, res) => {
-                lastReceivedHostHeader = req.headers.host;
-                res.writeHead(200, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ status: "ok" }));
-            });
+        before(
+            () =>
+                new Promise<void>((resolve) => {
+                    publicServer = http.createServer((req, res) => {
+                        lastReceivedHostHeader = req.headers.host;
+                        res.writeHead(200, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ status: "ok" }));
+                    });
 
-            // Listen on 127.0.0.1 for local test server
-            publicServer.listen(0, "127.0.0.1", () => {
-                const addr = publicServer.address() as any;
-                publicPort = addr.port;
-                resolve();
-            });
-        }));
+                    // Listen on 127.0.0.1 for local test server
+                    publicServer.listen(0, "127.0.0.1", () => {
+                        const addr = publicServer.address() as any;
+                        publicPort = addr.port;
+                        resolve();
+                    });
+                })
+        );
 
-        after(() => new Promise<void>((resolve) => {
-            publicServer.close(() => resolve());
-        }));
+        after(
+            () =>
+                new Promise<void>((resolve) => {
+                    publicServer.close(() => resolve());
+                })
+        );
 
         it("preserves original Host header when IP pinning", async () => {
             // Mock DNS pre-resolution to return 127.0.0.1 for a custom test domain
@@ -286,10 +292,13 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                 dns.resolve4 = async () => ["127.0.0.1"];
 
                 // Bypass static category check for this specific mock domain test
-                const response = await executeSSRFRequest(`http://custom-safe-domain.org:${publicPort}/health`, {
-                    allowLoopback: true,
-                    allowedPorts: [publicPort],
-                });
+                const response = await executeSSRFRequest(
+                    `http://custom-safe-domain.org:${publicPort}/health`,
+                    {
+                        allowLoopback: true,
+                        allowedPorts: [publicPort],
+                    }
+                );
 
                 assert.equal(response.status, 200);
                 assert.equal(lastReceivedHostHeader, `custom-safe-domain.org:${publicPort}`);

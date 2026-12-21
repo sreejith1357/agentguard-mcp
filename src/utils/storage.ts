@@ -51,7 +51,7 @@ export class CheckpointLimitError extends Error {
     constructor(sessionId: string, limit: number) {
         super(
             `Session "${sessionId}" has reached the maximum of ${limit} checkpoints. ` +
-            `Increase MAX_CHECKPOINTS or archive old sessions.`
+                `Increase MAX_CHECKPOINTS or archive old sessions.`
         );
         this.name = "CheckpointLimitError";
         this.sessionId = sessionId;
@@ -107,7 +107,12 @@ export function getLineageForFailures(
     tenantId?: string,
     projectId?: string
 ): CheckpointEntry[] {
-    const res = getCausalTraceRepository().getLineageForFailures(sessionId, failedCheckpointIds, tenantId, projectId);
+    const res = getCausalTraceRepository().getLineageForFailures(
+        sessionId,
+        failedCheckpointIds,
+        tenantId,
+        projectId
+    );
     return res instanceof Promise ? [] : res;
 }
 
@@ -120,7 +125,12 @@ export async function getLineageForFailuresAsync(
     tenantId?: string,
     projectId?: string
 ): Promise<CheckpointEntry[]> {
-    return await getCausalTraceRepository().getLineageForFailures(sessionId, failedCheckpointIds, tenantId, projectId);
+    return await getCausalTraceRepository().getLineageForFailures(
+        sessionId,
+        failedCheckpointIds,
+        tenantId,
+        projectId
+    );
 }
 
 /**
@@ -175,4 +185,3 @@ export async function cleanupOldSessions(
     });
     return { deleted_files: 0, deleted_records: result.deleted_checkpoints };
 }
-

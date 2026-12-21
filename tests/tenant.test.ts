@@ -13,7 +13,12 @@ import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import { authenticateRequest, tenantContextStorage, getTenantContext } from "../src/utils/auth.js";
 import { getCircuit, upsertCircuit, getAllCircuits } from "../src/utils/circuitStore.js";
-import { recordObservation, getBaseline, upsertBaseline, getBaselineStats } from "../src/utils/metricStore.js";
+import {
+    recordObservation,
+    getBaseline,
+    upsertBaseline,
+    getBaselineStats,
+} from "../src/utils/metricStore.js";
 import { append, readAll, countRecords, getStorageStats } from "../src/utils/storage.js";
 import db from "../src/db/schema.js";
 import type { Request } from "express";
@@ -124,8 +129,18 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
         it("isolates adaptive baselines between distinct tenants for the same metric", () => {
             const metricName = `latency_ms_${Date.now()}`;
 
-            const identityA = { tenant_id: "tenant-a", project_id: "proj-metrics", env: "prod", rate_limit: 100 };
-            const identityB = { tenant_id: "tenant-b", project_id: "proj-metrics", env: "prod", rate_limit: 100 };
+            const identityA = {
+                tenant_id: "tenant-a",
+                project_id: "proj-metrics",
+                env: "prod",
+                rate_limit: 100,
+            };
+            const identityB = {
+                tenant_id: "tenant-b",
+                project_id: "proj-metrics",
+                env: "prod",
+                rate_limit: 100,
+            };
 
             tenantContextStorage.run(identityA, () => {
                 recordObservation(metricName, 150);
@@ -163,8 +178,18 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
             const sharedSessionId = `shared-session-${Date.now()}`;
             const cpId = `cp-alpha-1-${Date.now()}`;
 
-            const identityA = { tenant_id: "tenant-alpha", project_id: "proj-sec", env: "prod", rate_limit: 100 };
-            const identityB = { tenant_id: "tenant-beta", project_id: "proj-sec", env: "prod", rate_limit: 100 };
+            const identityA = {
+                tenant_id: "tenant-alpha",
+                project_id: "proj-sec",
+                env: "prod",
+                rate_limit: 100,
+            };
+            const identityB = {
+                tenant_id: "tenant-beta",
+                project_id: "proj-sec",
+                env: "prod",
+                rate_limit: 100,
+            };
 
             // Tenant Alpha writes checkpoint
             await tenantContextStorage.run(identityA, async () => {

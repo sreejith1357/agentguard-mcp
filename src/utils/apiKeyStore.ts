@@ -8,7 +8,11 @@
 
 import crypto from "node:crypto";
 import { getControlPlaneRepository } from "../repositories/factory.js";
-import type { ControlPlaneTenantRecord, ControlPlaneApiKeyRow, ControlPlaneVerifiedKey } from "../repositories/interfaces.js";
+import type {
+    ControlPlaneTenantRecord,
+    ControlPlaneApiKeyRow,
+    ControlPlaneVerifiedKey,
+} from "../repositories/interfaces.js";
 import { parseEnvInt } from "./validation.js";
 
 export type TenantRecord = ControlPlaneTenantRecord;
@@ -33,6 +37,18 @@ export interface ValidatedKeyContext {
     status: "active" | "suspended";
     expires_at: string | null;
     scopes: string[] | null;
+}
+
+const VALID_PLANS = new Set<ValidatedKeyContext["plan"]>(["free", "starter", "pro", "team"]);
+
+function normalizeTenantPlan(plan: string | undefined): ValidatedKeyContext["plan"] {
+    return plan && VALID_PLANS.has(plan as ValidatedKeyContext["plan"])
+        ? (plan as ValidatedKeyContext["plan"])
+        : "free";
+}
+
+function normalizeTenantStatus(status: string | undefined): ValidatedKeyContext["status"] {
+    return status === "suspended" ? "suspended" : "active";
 }
 
 export const PLAN_QUOTAS: Record<string, number> = {
@@ -121,7 +137,11 @@ function parseScopes(raw: string | null | undefined): string[] | null {
     }
 }
 
-function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: string, now: number): ValidatedKeyContext | null {
+function buildValidatedContext(
+    row: ControlPlaneVerifiedKey | null,
+    keyHash: string,
+    now: number
+): ValidatedKeyContext | null {
     const ttlMs = getKeyCacheTtlMs();
     if (!row) {
         setKeyCacheEntry(keyHash, { data: null, expiresAt: now + ttlMs });
@@ -139,9 +159,9 @@ function buildValidatedContext(row: ControlPlaneVerifiedKey | null, keyHash: str
     const context: ValidatedKeyContext = {
         key_id: row.key_id,
         tenant_id: row.tenant_id,
-        plan: (row.plan as any) || "free",
+        plan: normalizeTenantPlan(row.plan),
         monthly_quota: row.monthly_quota || PLAN_QUOTAS[row.plan] || 1000,
-        status: (row.status as any) || "active",
+        status: normalizeTenantStatus(row.status),
         expires_at: row.expires_at || null,
         scopes: parseScopes(row.scopes_json),
     };
@@ -249,7 +269,9 @@ function prepareNewApiKey(params: {
         }
         cleanScopes = params.scopes.map((s) => s.trim()).filter(Boolean);
         if (cleanScopes.length === 0) {
-            throw new Error("scopes array cannot be empty; omit scopes for unrestricted access or provide at least one tool scope.");
+            throw new Error(
+                "scopes array cannot be empty; omit scopes for unrestricted access or provide at least one tool scope."
+            );
         }
     }
     const scopesJson = cleanScopes ? JSON.stringify(cleanScopes) : null;
@@ -484,9 +506,9 @@ export async function updateTenantStatusAsync(params: {
 
     const newStatus = params.status || tenant.status;
     const newPlan = params.plan || tenant.plan;
-    const newQuota = params.plan ? (PLAN_QUOTAS[params.plan] || tenant.monthly_quota) : tenant.monthly_quota;
-    const newNotes = params.notes !== undefined ? params.notes : tenant.notes ?? null;
-    const newEmail = params.email !== undefined ? params.email : tenant.email ?? null;
+    const newQuota = params.plan ? PLAN_QUOTAS[params.plan] || tenant.monthly_quota : tenant.monthly_quota;
+    const newNotes = params.notes !== undefined ? params.notes : (tenant.notes ?? null);
+    const newEmail = params.email !== undefined ? params.email : (tenant.email ?? null);
 
     const updated = await getControlPlaneRepository().updateTenant(params.tenant_id, {
         status: newStatus,

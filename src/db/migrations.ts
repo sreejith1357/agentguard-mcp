@@ -64,9 +64,9 @@ export function runSqliteMigrations(
         )
     `);
 
-    const existingRows = database
-        .prepare(`SELECT version FROM schema_migrations`)
-        .all() as { version: string }[];
+    const existingRows = database.prepare(`SELECT version FROM schema_migrations`).all() as {
+        version: string;
+    }[];
     const appliedSet = new Set(existingRows.map((r) => r.version));
 
     const applied: string[] = [];

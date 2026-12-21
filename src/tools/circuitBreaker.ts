@@ -139,11 +139,7 @@ export function circuitBreakerTools(server: McpServer): void {
                 "If state is OPEN, do not call the tool — it is currently failing. " +
                 "If HALF_OPEN, proceed with caution and report the result.",
             inputSchema: {
-                tool_name: z
-                    .string()
-                    .min(1)
-                    .max(128)
-                    .describe("Unique identifier for this circuit."),
+                tool_name: z.string().min(1).max(128).describe("Unique identifier for this circuit."),
                 check_cooldown: z
                     .boolean()
                     .optional()
@@ -155,7 +151,8 @@ export function circuitBreakerTools(server: McpServer): void {
         },
         async ({ tool_name, check_cooldown }) => {
             try {
-                const { FAILURE_THRESHOLD, COOLDOWN_SECONDS, HALF_OPEN_TIMEOUT_SECONDS } = getCircuitThresholds();
+                const { FAILURE_THRESHOLD, COOLDOWN_SECONDS, HALF_OPEN_TIMEOUT_SECONDS } =
+                    getCircuitThresholds();
                 const now = new Date().toISOString();
                 const nowMs = Date.now();
                 let circuit = await getCircuitAsync(tool_name);
@@ -207,10 +204,10 @@ export function circuitBreakerTools(server: McpServer): void {
                     circuit.state === "CLOSED"
                         ? "✅ Circuit is healthy — proceed normally"
                         : circuit.state === "OPEN"
-                        ? "🔴 Circuit is OPEN — do not call this tool"
-                        : probeLeased
-                        ? "🟡 Circuit is testing — call once and report result"
-                        : "🟠 HALF_OPEN probe already in flight — wait before calling this tool";
+                          ? "🔴 Circuit is OPEN — do not call this tool"
+                          : probeLeased
+                            ? "🟡 Circuit is testing — call once and report result"
+                            : "🟠 HALF_OPEN probe already in flight — wait before calling this tool";
 
                 return buildResponse({
                     tool_name,
@@ -252,11 +249,7 @@ export function circuitBreakerTools(server: McpServer): void {
                 "Use when you have confirmed the underlying issue is resolved " +
                 "and want to restore normal operation without waiting for cooldown.",
             inputSchema: {
-                tool_name: z
-                    .string()
-                    .min(1)
-                    .max(128)
-                    .describe("Unique identifier for this circuit."),
+                tool_name: z.string().min(1).max(128).describe("Unique identifier for this circuit."),
                 reason: z
                     .string()
                     .max(500)
@@ -268,7 +261,9 @@ export function circuitBreakerTools(server: McpServer): void {
                     .boolean()
                     .optional()
                     .default(false)
-                    .describe("If true, also clears historical success_count to 0 (default: false, preserves success history)."),
+                    .describe(
+                        "If true, also clears historical success_count to 0 (default: false, preserves success history)."
+                    ),
             },
         },
         async ({ tool_name, reason, reset_counters }) => {

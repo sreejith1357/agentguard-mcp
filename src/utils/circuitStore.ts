@@ -108,7 +108,9 @@ export function computeNextCircuitRow(
     return { row, previousState, currentState, action_taken, now };
 }
 
-export async function recordCircuitResultAtomicAsync(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> {
+export async function recordCircuitResultAtomicAsync(
+    params: AtomicCircuitRecordParams
+): Promise<AtomicCircuitRecordResult> {
     const repo = getCircuitBreakerRepository();
     if (typeof repo.recordResultAtomic !== "function") {
         throw new Error(
@@ -174,7 +176,11 @@ export function getCircuit(name: string, tenantId?: string, projectId?: string):
 /**
  * Async-safe retrieval across both SQLite and PostgreSQL backends.
  */
-export async function getCircuitAsync(name: string, tenantId?: string, projectId?: string): Promise<CircuitRow | undefined> {
+export async function getCircuitAsync(
+    name: string,
+    tenantId?: string,
+    projectId?: string
+): Promise<CircuitRow | undefined> {
     return await getCircuitBreakerRepository().get(name, tenantId, projectId);
 }
 
@@ -221,7 +227,10 @@ export async function getAllCircuitsAsync(tenantId?: string, projectId?: string)
 /**
  * Admin listing across all tenants (or filtered by optional tenant/project) on active backend.
  */
-export async function getAllCircuitsAcrossTenantsAsync(tenantId?: string, projectId?: string): Promise<CircuitRow[]> {
+export async function getAllCircuitsAcrossTenantsAsync(
+    tenantId?: string,
+    projectId?: string
+): Promise<CircuitRow[]> {
     const repo = getCircuitBreakerRepository();
     if (repo.getAllAcrossTenants) {
         return await repo.getAllAcrossTenants(tenantId, projectId);

@@ -7,6 +7,7 @@
  */
 
 import crypto from "node:crypto";
+import type BetterSqlite3 from "better-sqlite3";
 
 const ENCRYPTED_PREFIX_V1 = "enc:v1:";
 const ENCRYPTED_PREFIX_V2 = "enc:v2:";
@@ -26,7 +27,10 @@ export function parseStrict32ByteWebhookKek(raw: string): Buffer | null {
     if (/^[A-Za-z0-9+/=]{43,44}$/.test(trimmed)) {
         try {
             const b64 = Buffer.from(trimmed, "base64");
-            if (b64.length === 32 && b64.toString("base64").replace(/=+$/, "") === trimmed.replace(/=+$/, "")) {
+            if (
+                b64.length === 32 &&
+                b64.toString("base64").replace(/=+$/, "") === trimmed.replace(/=+$/, "")
+            ) {
                 return b64;
             }
         } catch {
@@ -117,7 +121,9 @@ function decryptWithKeyBuffer(stored: string, key: Buffer, webhookId?: string): 
 }
 
 export function hasWebhookEncryptionKey(): boolean {
-    return Boolean((process.env.AGENTGUARD_WEBHOOK_KEK || process.env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim());
+    return Boolean(
+        (process.env.AGENTGUARD_WEBHOOK_KEK || process.env.AGENTGUARD_WEBHOOK_SECRET_KEY || "").trim()
+    );
 }
 
 export function isEncryptedWebhookSecret(value: string): boolean {
@@ -172,7 +178,12 @@ export function decryptWebhookSecret(stored: string, webhookId?: string): string
 /**
  * Re-encrypts a single webhook secret from `oldKekRaw` (if encrypted) to `newKekRaw`, binding AAD to `webhookId` when supplied.
  */
-export function rotateWebhookSecret(stored: string, newKekRaw: string, oldKekRaw?: string, webhookId?: string): string {
+export function rotateWebhookSecret(
+    stored: string,
+    newKekRaw: string,
+    oldKekRaw?: string,
+    webhookId?: string
+): string {
     if (!newKekRaw || !newKekRaw.trim()) {
         throw new Error("New KEK is required for webhook secret key rotation");
     }
@@ -187,7 +198,9 @@ export function rotateWebhookSecret(stored: string, newKekRaw: string, oldKekRaw
             process.env.AGENTGUARD_WEBHOOK_KEK?.trim() ||
             process.env.AGENTGUARD_WEBHOOK_SECRET_KEY?.trim();
         if (!oldRaw) {
-            throw new Error("Previous KEK (oldKekRaw or AGENTGUARD_WEBHOOK_KEK) is required to rotate encrypted webhook secrets");
+            throw new Error(
+                "Previous KEK (oldKekRaw or AGENTGUARD_WEBHOOK_KEK) is required to rotate encrypted webhook secrets"
+            );
         }
         plaintext = decryptWithKeyBuffer(stored, deriveWebhookKek(oldRaw), webhookId);
     } else {
@@ -196,13 +209,23 @@ export function rotateWebhookSecret(stored: string, newKekRaw: string, oldKekRaw
     return encryptWithKeyBuffer(plaintext, newKey, webhookId);
 }
 
+interface SqliteStatementLike {
+    get: (...params: unknown[]) => unknown;
+    all: (...params: unknown[]) => unknown[];
+    run: (...params: unknown[]) => unknown;
+}
+
+type SqliteDbLike =
+    | BetterSqlite3.Database
+    | {
+          prepare: (sql: string) => SqliteStatementLike;
+          transaction?: <T>(fn: () => T) => () => T;
+      };
+
 /**
  * Encrypts all plaintext and upgrades legacy `enc:v1:` `webhooks.secret` rows to AAD-bound `enc:v2:` in SQLite inside a transaction.
  */
-export function migrateWebhookSecretsSqlite(db: {
-    prepare: (sql: string) => any;
-    transaction?: <T>(fn: () => T) => () => T;
-}): number {
+export function migrateWebhookSecretsSqlite(db: SqliteDbLike): number {
     if (!hasWebhookEncryptionKey()) {
         throw new Error(
             "AGENTGUARD_WEBHOOK_KEK (or AGENTGUARD_WEBHOOK_SECRET_KEY) is required to migrate webhook secrets"
@@ -236,7 +259,7 @@ export function migrateWebhookSecretsSqlite(db: {
         }
     };
     if (typeof db.transaction === "function") {
-        db.transaction(applyUpdates)();
+        (db as { transaction: (fn: () => void) => () => void }).transaction(applyUpdates)();
     } else {
         applyUpdates();
     }
@@ -244,7 +267,10 @@ export function migrateWebhookSecretsSqlite(db: {
 }
 
 type PgSimpleExecutor = {
-    query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
+    query: (
+        text: string,
+        values?: unknown[]
+    ) => Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }>;
 };
 
 type PgSecretExecutor = PgSimpleExecutor & {
@@ -290,9 +316,7 @@ export async function migrateWebhookSecretsPostgres(exec: PgSecretExecutor): Pro
         );
     }
     return runPostgresSecretWork(exec, async (txExec) => {
-        const res = await txExec.query(
-            "SELECT id, secret FROM webhooks WHERE secret NOT LIKE 'enc:v2:%'"
-        );
+        const res = await txExec.query("SELECT id, secret FROM webhooks WHERE secret NOT LIKE 'enc:v2:%'");
         const rows = (res.rows || []) as Array<{ id: string; secret: string }>;
         let updated = 0;
         for (const row of rows) {
@@ -313,11 +337,7 @@ export async function migrateWebhookSecretsPostgres(exec: PgSecretExecutor): Pro
 /**
  * Atomically rotates all `webhooks.secret` rows in SQLite from `oldKekRaw` to `newKekRaw` (binding AAD to row `id`).
  */
-export function rotateWebhookSecretsSqlite(
-    db: { prepare: (sql: string) => any; transaction?: <T>(fn: () => T) => () => T },
-    newKekRaw: string,
-    oldKekRaw?: string
-): number {
+export function rotateWebhookSecretsSqlite(db: SqliteDbLike, newKekRaw: string, oldKekRaw?: string): number {
     if (!newKekRaw || !newKekRaw.trim()) {
         throw new Error("New KEK is required for webhook secret key rotation");
     }
@@ -355,7 +375,7 @@ export function rotateWebhookSecretsSqlite(
         }
     };
     if (typeof db.transaction === "function") {
-        db.transaction(apply)();
+        (db as { transaction: (fn: () => void) => () => void }).transaction(apply)();
     } else {
         apply();
     }

@@ -64,7 +64,8 @@ function consumeFallbackLimit(params: {
     const mKey = `${params.tenant_id}:${params.monthKey}`;
     const existingM = fallbackMonthlyBuckets.get(mKey);
     const cachedM = monthlyCountCache.get(mKey)?.count ?? 0;
-    const baseMonthly = existingM && existingM.monthKey === params.monthKey ? Math.max(existingM.count, cachedM) : cachedM;
+    const baseMonthly =
+        existingM && existingM.monthKey === params.monthKey ? Math.max(existingM.count, cachedM) : cachedM;
 
     if (projectedRpm > params.perMinuteLimit) {
         return formatRateLimitResult({
@@ -92,7 +93,10 @@ function consumeFallbackLimit(params: {
     }
     const nextMonthly = baseMonthly + params.units;
     setBounded(fallbackMonthlyBuckets, mKey, { monthKey: params.monthKey, count: nextMonthly });
-    setBounded(fallbackRpmBuckets, params.tenant_id, { windowStart: params.windowStart, count: projectedRpm });
+    setBounded(fallbackRpmBuckets, params.tenant_id, {
+        windowStart: params.windowStart,
+        count: projectedRpm,
+    });
     return formatRateLimitResult({
         allowed: true,
         limit: params.perMinuteLimit,
@@ -135,7 +139,9 @@ export function clearRateLimitState(): void {
     try {
         const res = getControlPlaneRepository().clearRateLimitBuckets();
         if (res instanceof Promise) res.catch(() => {});
-    } catch { /* ignore */ }
+    } catch {
+        /* ignore */
+    }
 }
 
 async function getMonthlyCallCountAsync(tenant_id: string, monthKey?: string): Promise<number> {
@@ -181,7 +187,10 @@ function formatRateLimitResult(params: {
 /**
  * Async-safe rate limit & monthly quota check supporting both SQLite and PostgreSQL.
  */
-export async function checkTenantRateLimitAsync(tenant_id: string, callCount: number = 1): Promise<RateLimitCheckResult> {
+export async function checkTenantRateLimitAsync(
+    tenant_id: string,
+    callCount: number = 1
+): Promise<RateLimitCheckResult> {
     const units = Math.max(1, Math.floor(callCount));
     const now = Date.now();
     const d = new Date(now);
@@ -221,7 +230,10 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
         if (repo.consumeMonthlyQuotaUnit) {
             const quotaCheck = await repo.consumeMonthlyQuotaUnit(tenant_id, monthKey, units, monthlyQuota);
             monthlyUsed = quotaCheck.countAfter;
-            monthlyCountCache.set(`${tenant_id}:${monthKey}`, { count: monthlyUsed, expiresAt: now + MONTHLY_CACHE_TTL_MS });
+            monthlyCountCache.set(`${tenant_id}:${monthKey}`, {
+                count: monthlyUsed,
+                expiresAt: now + MONTHLY_CACHE_TTL_MS,
+            });
             if (!quotaCheck.allowed) {
                 return formatRateLimitResult({
                     allowed: false,
@@ -257,6 +269,14 @@ export async function checkTenantRateLimitAsync(tenant_id: string, callCount: nu
             monthlyQuota,
         });
     } catch {
-        return consumeFallbackLimit({ tenant_id, monthKey, windowStart, resetAtMs, units, perMinuteLimit, monthlyQuota });
+        return consumeFallbackLimit({
+            tenant_id,
+            monthKey,
+            windowStart,
+            resetAtMs,
+            units,
+            perMinuteLimit,
+            monthlyQuota,
+        });
     }
 }

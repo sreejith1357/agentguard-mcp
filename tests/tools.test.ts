@@ -22,35 +22,41 @@ describe("MCP Server End-to-End Integration", () => {
     let prevAdminKey: string | undefined;
     let prevApiKey: string | undefined;
 
-    before(() => new Promise<void>((resolve) => {
-        prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
-        prevApiKey = process.env.AGENTGUARD_API_KEY;
-        process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
-        process.env.AGENTGUARD_API_KEY = API_KEY;
-        clearRateLimitState();
+    before(
+        () =>
+            new Promise<void>((resolve) => {
+                prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
+                prevApiKey = process.env.AGENTGUARD_API_KEY;
+                process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
+                process.env.AGENTGUARD_API_KEY = API_KEY;
+                clearRateLimitState();
 
-        server = app.listen(0, "127.0.0.1", () => {
-            const addr = server.address() as { port: number };
-            baseUrl = `http://127.0.0.1:${addr.port}`;
-            resolve();
-        });
-    }));
+                server = app.listen(0, "127.0.0.1", () => {
+                    const addr = server.address() as { port: number };
+                    baseUrl = `http://127.0.0.1:${addr.port}`;
+                    resolve();
+                });
+            })
+    );
 
-    after(() => new Promise<void>((resolve) => {
-        if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
-        else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
-        if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
-        else process.env.AGENTGUARD_API_KEY = prevApiKey;
-        server.close(() => resolve());
-    }));
+    after(
+        () =>
+            new Promise<void>((resolve) => {
+                if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+                else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+                if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+                else process.env.AGENTGUARD_API_KEY = prevApiKey;
+                server.close(() => resolve());
+            })
+    );
 
     async function callMcp(method: string, params: Record<string, unknown> = {}, bearer = API_KEY) {
         const res = await fetch(`${baseUrl}/mcp`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${bearer}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${bearer}`,
             },
             body: JSON.stringify({
                 jsonrpc: "2.0",
@@ -73,7 +79,11 @@ describe("MCP Server End-to-End Integration", () => {
 
     async function callTool(name: string, args: Record<string, unknown>, bearer = API_KEY) {
         const res = await callMcp("tools/call", { name, arguments: args }, bearer);
-        assert.equal(res.status, 200, `Expected 200 for tool ${name}, got ${res.status}: ${JSON.stringify(res.body)}`);
+        assert.equal(
+            res.status,
+            200,
+            `Expected 200 for tool ${name}, got ${res.status}: ${JSON.stringify(res.body)}`
+        );
         const text = res.body?.result?.content?.[0]?.text;
         return text ? JSON.parse(text) : res.body;
     }
@@ -182,10 +192,26 @@ describe("MCP Server End-to-End Integration", () => {
 
         // Oscillation loop (A -> B -> A -> B)
         const oscSession = `osc-sess-${Date.now()}`;
-        await callTool("log_checkpoint", { session_id: oscSession, checkpoint_type: "reasoning", content: "Step A" });
-        await callTool("log_checkpoint", { session_id: oscSession, checkpoint_type: "reasoning", content: "Step B" });
-        await callTool("log_checkpoint", { session_id: oscSession, checkpoint_type: "reasoning", content: "Step A" });
-        const osc4 = await callTool("log_checkpoint", { session_id: oscSession, checkpoint_type: "reasoning", content: "Step B" });
+        await callTool("log_checkpoint", {
+            session_id: oscSession,
+            checkpoint_type: "reasoning",
+            content: "Step A",
+        });
+        await callTool("log_checkpoint", {
+            session_id: oscSession,
+            checkpoint_type: "reasoning",
+            content: "Step B",
+        });
+        await callTool("log_checkpoint", {
+            session_id: oscSession,
+            checkpoint_type: "reasoning",
+            content: "Step A",
+        });
+        const osc4 = await callTool("log_checkpoint", {
+            session_id: oscSession,
+            checkpoint_type: "reasoning",
+            content: "Step B",
+        });
         assert.equal(osc4.loop_detected, true);
         assert.equal(osc4.loop_type, "oscillation");
 
@@ -381,10 +407,22 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(adminHtmlRes.status, 200);
         const htmlText = await adminHtmlRes.text();
         const csp = adminHtmlRes.headers.get("content-security-policy") || "";
-        assert.equal(csp.includes("unsafe-inline"), false, `Admin CSP must not allow unsafe-inline, got: ${csp}`);
+        assert.equal(
+            csp.includes("unsafe-inline"),
+            false,
+            `Admin CSP must not allow unsafe-inline, got: ${csp}`
+        );
         assert.ok(csp.includes("script-src 'self'"), `Expected script-src 'self', got: ${csp}`);
-        assert.equal(/<script(?![^>]*\bsrc=)/i.test(htmlText), false, "admin.html must not contain inline <script>");
-        assert.equal(/\son(click|change|submit|input)=/i.test(htmlText), false, "admin.html must not contain inline event handlers");
+        assert.equal(
+            /<script(?![^>]*\bsrc=)/i.test(htmlText),
+            false,
+            "admin.html must not contain inline <script>"
+        );
+        assert.equal(
+            /\son(click|change|submit|input)=/i.test(htmlText),
+            false,
+            "admin.html must not contain inline event handlers"
+        );
 
         const appJsRes = await fetch(`${baseUrl}/admin/app.js`, {
             headers: { Authorization: `Bearer ${ADMIN_KEY}` },
@@ -428,7 +466,10 @@ describe("MCP Server End-to-End Integration", () => {
             const match = buffer.match(/event:\s*endpoint\s*\ndata:\s*([^\r\n]+)/);
             if (match) endpointPath = match[1].trim();
         }
-        assert.ok(endpointPath.startsWith("/messages?sessionId="), `Unexpected SSE endpoint: ${endpointPath}`);
+        assert.ok(
+            endpointPath.startsWith("/messages?sessionId="),
+            `Unexpected SSE endpoint: ${endpointPath}`
+        );
 
         const postRes = await fetch(`${baseUrl}${endpointPath}`, {
             method: "POST",
@@ -473,8 +514,18 @@ describe("MCP Server End-to-End Integration", () => {
                 Authorization: `Bearer ${scopedKey.key}`,
             },
             body: JSON.stringify([
-                { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "a" } } },
-                { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "reset_circuit", arguments: { tool_name: "a" } } },
+                {
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "a" } },
+                },
+                {
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "tools/call",
+                    params: { name: "reset_circuit", arguments: { tool_name: "a" } },
+                },
             ]),
         });
         assert.equal(batchForbidden.status, 403);
@@ -486,101 +537,126 @@ describe("MCP Server End-to-End Integration", () => {
         try {
             process.env.TENANT_RPM_LIMIT = "4";
             try {
-            const batchAllowed = await fetch(`${baseUrl}/mcp`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Accept: "application/json, text/event-stream",
-                    Authorization: `Bearer ${scopedKey.key}`,
-                },
-                body: JSON.stringify([
-                    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "t1" } } },
-                    { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "t2" } } },
-                    { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "t3" } } },
-                ]),
-            });
-            assert.equal(batchAllowed.status, 200);
+                const batchAllowed = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: `Bearer ${scopedKey.key}`,
+                    },
+                    body: JSON.stringify([
+                        {
+                            jsonrpc: "2.0",
+                            id: 10,
+                            method: "tools/call",
+                            params: { name: "get_circuit_state", arguments: { tool_name: "t1" } },
+                        },
+                        {
+                            jsonrpc: "2.0",
+                            id: 11,
+                            method: "tools/call",
+                            params: { name: "get_circuit_state", arguments: { tool_name: "t2" } },
+                        },
+                        {
+                            jsonrpc: "2.0",
+                            id: 12,
+                            method: "tools/call",
+                            params: { name: "get_circuit_state", arguments: { tool_name: "t3" } },
+                        },
+                    ]),
+                });
+                assert.equal(batchAllowed.status, 200);
 
-            const rowsAfterBatch = db
+                const rowsAfterBatch = db
+                    .prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?")
+                    .all(tenantId) as { tool_name: string }[];
+                assert.equal(rowsAfterBatch.length, 3);
+                assert.ok(rowsAfterBatch.every((r) => r.tool_name === "get_circuit_state"));
+
+                // Batch of 2 more exceeds RPM=4 (3+2=5 > 4)
+                const batchOverLimit = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: `Bearer ${scopedKey.key}`,
+                    },
+                    body: JSON.stringify([
+                        {
+                            jsonrpc: "2.0",
+                            id: 13,
+                            method: "tools/call",
+                            params: { name: "get_circuit_state", arguments: { tool_name: "t4" } },
+                        },
+                        {
+                            jsonrpc: "2.0",
+                            id: 14,
+                            method: "tools/call",
+                            params: { name: "get_circuit_state", arguments: { tool_name: "t5" } },
+                        },
+                    ]),
+                });
+                assert.equal(batchOverLimit.status, 429);
+            } finally {
+                if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+                else process.env.TENANT_RPM_LIMIT = prevRpm;
+            }
+
+            // 3. SSE /messages enforces tool scopes (403) and logs valid SSE tool calls per tool
+            const controller = new AbortController();
+            const sseRes = await fetch(`${baseUrl}/sse`, {
+                headers: { Authorization: `Bearer ${scopedKey.key}` },
+                signal: controller.signal,
+            });
+            assert.equal(sseRes.status, 200);
+            const reader = sseRes.body!.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let endpointPath = "";
+            while (!endpointPath) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const m = buffer.match(/event:\s*endpoint\s*\ndata:\s*([^\r\n]+)/);
+                if (m) endpointPath = m[1].trim();
+            }
+
+            const sseForbidden = await fetch(`${baseUrl}${endpointPath}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${scopedKey.key}` },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 20,
+                    method: "tools/call",
+                    params: { name: "reset_circuit", arguments: { tool_name: "t1" } },
+                }),
+            });
+            assert.equal(sseForbidden.status, 403);
+
+            const sseAllowed = await fetch(`${baseUrl}${endpointPath}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${scopedKey.key}` },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 21,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "sse_tool" } },
+                }),
+            });
+            assert.equal(sseAllowed.status, 202);
+
+            let ssePayload = "";
+            while (!ssePayload.includes('"id":21')) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                ssePayload += decoder.decode(value, { stream: true });
+            }
+            controller.abort();
+
+            const rowsAfterSse = db
                 .prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?")
                 .all(tenantId) as { tool_name: string }[];
-            assert.equal(rowsAfterBatch.length, 3);
-            assert.ok(rowsAfterBatch.every((r) => r.tool_name === "get_circuit_state"));
-
-            // Batch of 2 more exceeds RPM=4 (3+2=5 > 4)
-            const batchOverLimit = await fetch(`${baseUrl}/mcp`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Accept: "application/json, text/event-stream",
-                    Authorization: `Bearer ${scopedKey.key}`,
-                },
-                body: JSON.stringify([
-                    { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "t4" } } },
-                    { jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "t5" } } },
-                ]),
-            });
-            assert.equal(batchOverLimit.status, 429);
-        } finally {
-            if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
-            else process.env.TENANT_RPM_LIMIT = prevRpm;
-        }
-
-        // 3. SSE /messages enforces tool scopes (403) and logs valid SSE tool calls per tool
-        const controller = new AbortController();
-        const sseRes = await fetch(`${baseUrl}/sse`, {
-            headers: { Authorization: `Bearer ${scopedKey.key}` },
-            signal: controller.signal,
-        });
-        assert.equal(sseRes.status, 200);
-        const reader = sseRes.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let endpointPath = "";
-        while (!endpointPath) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const m = buffer.match(/event:\s*endpoint\s*\ndata:\s*([^\r\n]+)/);
-            if (m) endpointPath = m[1].trim();
-        }
-
-        const sseForbidden = await fetch(`${baseUrl}${endpointPath}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${scopedKey.key}` },
-            body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: 20,
-                method: "tools/call",
-                params: { name: "reset_circuit", arguments: { tool_name: "t1" } },
-            }),
-        });
-        assert.equal(sseForbidden.status, 403);
-
-        const sseAllowed = await fetch(`${baseUrl}${endpointPath}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${scopedKey.key}` },
-            body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: 21,
-                method: "tools/call",
-                params: { name: "get_circuit_state", arguments: { tool_name: "sse_tool" } },
-            }),
-        });
-        assert.equal(sseAllowed.status, 202);
-
-        let ssePayload = "";
-        while (!ssePayload.includes('"id":21')) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            ssePayload += decoder.decode(value, { stream: true });
-        }
-        controller.abort();
-
-        const rowsAfterSse = db
-            .prepare("SELECT tool_name FROM call_logs WHERE tenant_id = ?")
-            .all(tenantId) as { tool_name: string }[];
-        assert.equal(rowsAfterSse.length, 4);
+            assert.equal(rowsAfterSse.length, 4);
         } finally {
             if (prevLogMode === undefined) delete process.env.CALL_LOG_MODE;
             else process.env.CALL_LOG_MODE = prevLogMode;
@@ -606,7 +682,10 @@ describe("MCP Server End-to-End Integration", () => {
 
             const mcpRefused = await fetch(`${baseUrl}/mcp`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                },
                 body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
             });
             assert.equal(mcpRefused.status, 401);
@@ -663,7 +742,10 @@ describe("MCP Server End-to-End Integration", () => {
             // Different API key belonging to the SAME tenant must be rejected with 403
             const sameTenantWrongKey = await fetch(`${baseUrl}${endpointPath}`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json", Authorization: `Bearer ${key2SameTenant.key}` },
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${key2SameTenant.key}`,
+                },
                 body: rpcBody,
             });
             assert.equal(sameTenantWrongKey.status, 403);
@@ -721,8 +803,12 @@ describe("MCP Server End-to-End Integration", () => {
                     (res) => {
                         let data = "";
                         res.setEncoding("utf8");
-                        res.on("data", (chunk) => { data += chunk; });
-                        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data }));
+                        res.on("data", (chunk) => {
+                            data += chunk;
+                        });
+                        res.on("end", () =>
+                            resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data })
+                        );
                     }
                 );
                 req.on("error", reject);
@@ -751,7 +837,10 @@ describe("MCP Server End-to-End Integration", () => {
                 },
                 body: mcpPayload,
             });
-            assert.ok(badHost.status === 403 || badHost.status === 401, `Expected 403/401 for bad Host, got ${badHost.status}`);
+            assert.ok(
+                badHost.status === 403 || badHost.status === 401,
+                `Expected 403/401 for bad Host, got ${badHost.status}`
+            );
             assert.notEqual(badHost.headers["access-control-allow-origin"], "*");
 
             // 2. Non-local Origin must be rejected and must NOT receive ACAO: *
@@ -767,7 +856,10 @@ describe("MCP Server End-to-End Integration", () => {
                 },
                 body: mcpPayload,
             });
-            assert.ok(badOrigin.status === 403 || badOrigin.status === 401, `Expected 403/401 for bad Origin, got ${badOrigin.status}`);
+            assert.ok(
+                badOrigin.status === 403 || badOrigin.status === 401,
+                `Expected 403/401 for bad Origin, got ${badOrigin.status}`
+            );
             assert.notEqual(badOrigin.headers["access-control-allow-origin"], "*");
 
             // 3. Origin: null (sandboxed iframe) on /admin must be rejected
@@ -779,7 +871,10 @@ describe("MCP Server End-to-End Integration", () => {
                     Origin: "null",
                 },
             });
-            assert.ok(nullOrigin.status === 403 || nullOrigin.status === 401, `Expected 403/401 for null Origin, got ${nullOrigin.status}`);
+            assert.ok(
+                nullOrigin.status === 403 || nullOrigin.status === 401,
+                `Expected 403/401 for null Origin, got ${nullOrigin.status}`
+            );
             assert.notEqual(nullOrigin.headers["access-control-allow-origin"], "*");
 
             // 4. Valid [::1] Host without Origin succeeds in dev mode, without ACAO: *
@@ -831,14 +926,18 @@ describe("MCP Server End-to-End Integration", () => {
 
         // Trip a circuit for the non-default tenant
         for (let i = 0; i < 5; i++) {
-            await callTool("report_tool_result", { tool_name: "acme/prod/payments", success: false, error_message: "503" }, keyInfo.key);
+            await callTool(
+                "report_tool_result",
+                { tool_name: "acme/prod/payments", success: false, error_message: "503" },
+                keyInfo.key
+            );
         }
 
         const listRes = await fetch(`${baseUrl}/admin/circuits`, {
             headers: { Authorization: `Bearer ${ADMIN_KEY}` },
         });
         assert.equal(listRes.status, 200);
-        const listJson = await listRes.json() as any;
+        const listJson = (await listRes.json()) as any;
         const found = (listJson.circuits as any[]).find(
             (c) => c.tenant_id === tenantId && c.name === "acme/prod/payments"
         );
@@ -846,17 +945,24 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(found.state, "OPEN");
 
         // Reset that exact tenant circuit using encoded circuit name
-        const resetRes = await fetch(`${baseUrl}/admin/circuits/${encodeURIComponent("acme/prod/payments")}/reset`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${ADMIN_KEY}`,
-            },
-            body: JSON.stringify({ tenant_id: tenantId, project_id: "default-project" }),
-        });
+        const resetRes = await fetch(
+            `${baseUrl}/admin/circuits/${encodeURIComponent("acme/prod/payments")}/reset`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${ADMIN_KEY}`,
+                },
+                body: JSON.stringify({ tenant_id: tenantId, project_id: "default-project" }),
+            }
+        );
         assert.equal(resetRes.status, 200);
 
-        const stateAfter = await callTool("get_circuit_state", { tool_name: "acme/prod/payments" }, keyInfo.key);
+        const stateAfter = await callTool(
+            "get_circuit_state",
+            { tool_name: "acme/prod/payments" },
+            keyInfo.key
+        );
         assert.equal(stateAfter.state, "CLOSED");
 
         // Verify /health returns HTTP 503 when database health probe fails
@@ -869,7 +975,7 @@ describe("MCP Server End-to-End Integration", () => {
         try {
             const degradedRes = await fetch(`${baseUrl}/health`);
             assert.equal(degradedRes.status, 503);
-            const degradedJson = await degradedRes.json() as any;
+            const degradedJson = (await degradedRes.json()) as any;
             assert.equal(degradedJson.status, "degraded");
             assert.equal(degradedJson.database_health.healthy, false);
         } finally {
@@ -939,13 +1045,18 @@ describe("MCP Server End-to-End Integration", () => {
 
         // 6. detect_anomaly refuses degraded learned baselines cleanly with BASELINE_DEGRADED
         const degradedMetric = `degraded_m_${Date.now()}`;
-        upsertBaseline(degradedMetric, {
-            ema_mean: 50,
-            ema_variance: 4,
-            observation_count: 60,
-            status: "degraded",
-            winsorized_count: 30,
-        }, "default-tenant", "default-project");
+        upsertBaseline(
+            degradedMetric,
+            {
+                ema_mean: 50,
+                ema_variance: 4,
+                observation_count: 60,
+                status: "degraded",
+                winsorized_count: 30,
+            },
+            "default-tenant",
+            "default-project"
+        );
         const degJson = await callTool("detect_anomaly", {
             value: 50,
             metric_name: degradedMetric,
@@ -978,4 +1089,3 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(loopRes.loop_type, "oscillation");
     });
 });
-

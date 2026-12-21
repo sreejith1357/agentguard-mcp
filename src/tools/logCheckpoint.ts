@@ -11,12 +11,7 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import {
-    append,
-    querySessionHistoryAsync,
-    CheckpointLimitError,
-    MAX_CHECKPOINTS,
-} from "../utils/storage.js";
+import { append, querySessionHistoryAsync, CheckpointLimitError, MAX_CHECKPOINTS } from "../utils/storage.js";
 import { detectExecutionLoop } from "../utils/loopDetector.js";
 import { getTenantContext } from "../utils/auth.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
@@ -206,7 +201,10 @@ export function logCheckpointTool(server: McpServer): void {
                 const now = new Date().toISOString();
 
                 const mergedMetadata: Record<string, unknown> | undefined =
-                    metadata || tool_name !== undefined || tool_input !== undefined || step_index !== undefined
+                    metadata ||
+                    tool_name !== undefined ||
+                    tool_input !== undefined ||
+                    step_index !== undefined
                         ? {
                               ...(metadata ?? {}),
                               ...(tool_name !== undefined ? { tool_name } : {}),

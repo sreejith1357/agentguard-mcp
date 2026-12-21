@@ -30,35 +30,41 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
     let prevAdminKey: string | undefined;
     let prevApiKey: string | undefined;
 
-    before(() => new Promise<void>((resolve) => {
-        prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
-        prevApiKey = process.env.AGENTGUARD_API_KEY;
-        process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
-        process.env.AGENTGUARD_API_KEY = API_KEY;
-        clearRateLimitState();
+    before(
+        () =>
+            new Promise<void>((resolve) => {
+                prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
+                prevApiKey = process.env.AGENTGUARD_API_KEY;
+                process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
+                process.env.AGENTGUARD_API_KEY = API_KEY;
+                clearRateLimitState();
 
-        server = app.listen(0, "127.0.0.1", () => {
-            const addr = server.address() as { port: number };
-            baseUrl = `http://127.0.0.1:${addr.port}`;
-            resolve();
-        });
-    }));
+                server = app.listen(0, "127.0.0.1", () => {
+                    const addr = server.address() as { port: number };
+                    baseUrl = `http://127.0.0.1:${addr.port}`;
+                    resolve();
+                });
+            })
+    );
 
-    after(() => new Promise<void>((resolve) => {
-        if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
-        else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
-        if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
-        else process.env.AGENTGUARD_API_KEY = prevApiKey;
-        server.close(() => resolve());
-    }));
+    after(
+        () =>
+            new Promise<void>((resolve) => {
+                if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+                else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+                if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+                else process.env.AGENTGUARD_API_KEY = prevApiKey;
+                server.close(() => resolve());
+            })
+    );
 
     async function callToolAs(bearer: string, name: string, args: Record<string, unknown>) {
         const res = await fetch(`${baseUrl}/mcp`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${bearer}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${bearer}`,
             },
             body: JSON.stringify({
                 jsonrpc: "2.0",
@@ -91,8 +97,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${API_KEY}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
             },
             body: bigPayload,
         });
@@ -103,8 +109,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${API_KEY}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
             },
             body: "{not-valid-json",
         });
@@ -113,7 +119,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         // Attacker-supplied fixed sessionId fails with 404 (no session fixation)
         const fixedRes = await fetch(`${baseUrl}/messages?sessionId=attacker-chosen-session`, {
             method: "POST",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${API_KEY}` },
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_KEY}` },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
         assert.equal(fixedRes.status, 404);
@@ -134,7 +140,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         // Unsupported Content-Type rejected on /messages
         const badCtRes = await fetch(`${baseUrl}/messages?sessionId=${sessionId}`, {
             method: "POST",
-            headers: { "Content-Type": "text/plain", "Authorization": `Bearer ${API_KEY}` },
+            headers: { "Content-Type": "text/plain", Authorization: `Bearer ${API_KEY}` },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
         assert.equal(badCtRes.status, 400);
@@ -144,7 +150,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         await new Promise((r) => setTimeout(r, 40));
         const afterCloseRes = await fetch(`${baseUrl}/messages?sessionId=${sessionId}`, {
             method: "POST",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${API_KEY}` },
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_KEY}` },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
         assert.equal(afterCloseRes.status, 404);
@@ -174,8 +180,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${keyObj.key}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${keyObj.key}`,
             },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
@@ -212,7 +218,11 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             content: "Tenant A failure",
             parent_checkpoint_id: rootA.id,
         });
-        await callToolAs(keyA, "report_tool_result", { tool_name: sharedCircuit, success: false, error_message: "A err" });
+        await callToolAs(keyA, "report_tool_result", {
+            tool_name: sharedCircuit,
+            success: false,
+            error_message: "A err",
+        });
         await callToolAs(keyA, "record_observation", { metric_name: sharedMetric, value: 42 });
 
         // Tenant B tests against ALL stateful + stateless tools using Tenant A's exact IDs
@@ -280,12 +290,16 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                     const r = await fetch(`${baseUrl}${endpoint}`, {
                         method,
                         headers: {
-                            "Authorization": `Bearer ${nonAdminBearer}`,
+                            Authorization: `Bearer ${nonAdminBearer}`,
                             ...(method !== "GET" ? { "Content-Type": "application/json" } : {}),
                         },
                         ...(method !== "GET" ? { body: "{}" } : {}),
                     });
-                    assert.equal(r.status, 401, `Expected 401 for ${method} ${endpoint} with non-admin key, got ${r.status}`);
+                    assert.equal(
+                        r.status,
+                        401,
+                        `Expected 401 for ${method} ${endpoint} with non-admin key, got ${r.status}`
+                    );
                 }
             }
         } finally {
@@ -297,10 +311,26 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         // Concurrent AsyncLocalStorage tenant context isolation across interleaved requests
         const parSess = `als-par-${ts}`;
         await Promise.all([
-            callToolAs(keyA, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-A-1" }),
-            callToolAs(keyB, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-B-1" }),
-            callToolAs(keyA, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-A-2" }),
-            callToolAs(keyB, "log_checkpoint", { session_id: parSess, checkpoint_type: "milestone", content: "only-B-2" }),
+            callToolAs(keyA, "log_checkpoint", {
+                session_id: parSess,
+                checkpoint_type: "milestone",
+                content: "only-A-1",
+            }),
+            callToolAs(keyB, "log_checkpoint", {
+                session_id: parSess,
+                checkpoint_type: "milestone",
+                content: "only-B-1",
+            }),
+            callToolAs(keyA, "log_checkpoint", {
+                session_id: parSess,
+                checkpoint_type: "milestone",
+                content: "only-A-2",
+            }),
+            callToolAs(keyB, "log_checkpoint", {
+                session_id: parSess,
+                checkpoint_type: "milestone",
+                content: "only-B-2",
+            }),
         ]);
 
         const parA = await callToolAs(keyA, "get_session_history", { session_id: parSess });
@@ -365,8 +395,16 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         const keyB = createApiKey({ tenant_id: tidB, name: "kB" }).key;
 
         const [resA, resB] = await Promise.all([
-            callToolAs(keyA, "log_checkpoint", { session_id: `s-${ts}`, checkpoint_type: "reasoning", content: "iso-A" }),
-            callToolAs(keyB, "log_checkpoint", { session_id: `s-${ts}`, checkpoint_type: "reasoning", content: "iso-B" }),
+            callToolAs(keyA, "log_checkpoint", {
+                session_id: `s-${ts}`,
+                checkpoint_type: "reasoning",
+                content: "iso-A",
+            }),
+            callToolAs(keyB, "log_checkpoint", {
+                session_id: `s-${ts}`,
+                checkpoint_type: "reasoning",
+                content: "iso-B",
+            }),
         ]);
         assert.equal(resA.logged, true);
         assert.equal(resB.logged, true);
@@ -392,7 +430,9 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             setHeader() {},
         };
         const gov = await enforceHttpMcpGovernance(
-            { body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "detect_anomaly" } } } as any,
+            {
+                body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "detect_anomaly" } },
+            } as any,
             mockRes,
             undefined
         );
@@ -442,7 +482,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         const quotaRow = db
             .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
             .get(tidA, monthKey) as { count: number } | undefined;
-        assert.ok((quotaRow?.count ?? 0) <= limit, `Reserved quota count ${quotaRow?.count} exceeded limit ${limit}`);
+        assert.ok(
+            (quotaRow?.count ?? 0) <= limit,
+            `Reserved quota count ${quotaRow?.count} exceeded limit ${limit}`
+        );
 
         // Two-tenant regression: Tenant B remains completely unaffected
         const bRes = await callToolAs(keyB, "get_circuit_state", { tool_name: "quota_probe" });
@@ -471,7 +514,11 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             const defA = await checkTenantRateLimitAsync("outage-default-a", 1);
             const defB = await checkTenantRateLimitAsync("outage-default-b", 1);
             assert.equal(defA.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to default to closed");
-            assert.equal(defB.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to fail closed for Tenant B too");
+            assert.equal(
+                defB.allowed,
+                false,
+                "Expected unset RATE_LIMIT_FAIL_MODE to fail closed for Tenant B too"
+            );
             assert.equal(defA.reason, "store_unavailable");
 
             process.env.RATE_LIMIT_FAIL_MODE = "closed";
@@ -497,8 +544,15 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                         params: { name: "get_circuit_state", arguments: { tool_name: "svc" } },
                     }),
                 });
-                assert.equal(outageHttp.status, 503, "Expected HTTP 503 during closed-mode rate limit store outage");
-                assert.ok(Number(outageHttp.headers.get("retry-after")) >= 1, "Expected Retry-After header >= 1");
+                assert.equal(
+                    outageHttp.status,
+                    503,
+                    "Expected HTTP 503 during closed-mode rate limit store outage"
+                );
+                assert.ok(
+                    Number(outageHttp.headers.get("retry-after")) >= 1,
+                    "Expected Retry-After header >= 1"
+                );
                 const outageBody = (await outageHttp.json()) as any;
                 assert.equal(outageBody.error, "RATE_LIMIT_STORE_UNAVAILABLE");
             } finally {
@@ -640,8 +694,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${API_KEY}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
             },
             body: JSON.stringify({
                 jsonrpc: "2.0",
@@ -663,8 +717,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${API_KEY}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
             },
             body: JSON.stringify({
                 jsonrpc: "2.0",
@@ -700,7 +754,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         // Malformed URL encoding in Express params must produce clean JSON 400, never HTML stack trace
         const badUriRes = await fetch(`${baseUrl}/admin/circuits/%E0%A4%A/reset`, {
             method: "POST",
-            headers: { "Authorization": `Bearer ${ADMIN_KEY}` },
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
         });
         assert.equal(badUriRes.status, 400);
         assert.match(badUriRes.headers.get("content-type") || "", /application\/json/);
@@ -714,8 +768,8 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": `Bearer ${API_KEY}`,
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${API_KEY}`,
             },
             body: "{not-json",
         });
@@ -738,7 +792,11 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             });
             assert.equal(res.status, 200);
             const allowOrigin = res.headers.get("access-control-allow-origin");
-            assert.equal(allowOrigin, null, `Expected no Access-Control-Allow-Origin header when CORS_ORIGIN is unset, got: ${allowOrigin}`);
+            assert.equal(
+                allowOrigin,
+                null,
+                `Expected no Access-Control-Allow-Origin header when CORS_ORIGIN is unset, got: ${allowOrigin}`
+            );
         } finally {
             if (prevCors === undefined) delete process.env.CORS_ORIGIN;
             else process.env.CORS_ORIGIN = prevCors;
@@ -758,7 +816,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             statuses.push(r.status);
         }
         assert.ok(statuses.includes(401), `Expected initial 401 responses, got: ${statuses.join(",")}`);
-        assert.ok(statuses.includes(429), `Expected HTTP 429 lockout on repeated /admin auth failures, got: ${statuses.join(",")}`);
+        assert.ok(
+            statuses.includes(429),
+            `Expected HTTP 429 lockout on repeated /admin auth failures, got: ${statuses.join(",")}`
+        );
 
         // Valid admin key must still succeed
         const okRes = await fetch(`${baseUrl}/admin/tenants`, {
@@ -791,14 +852,33 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 Authorization: `Bearer ${fullKey.key}`,
             },
             body: JSON.stringify([
-                { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b1" } } },
-                { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b2" } } },
-                { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b3" } } },
+                {
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b1" } },
+                },
+                {
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b2" } },
+                },
+                {
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b3" } },
+                },
             ]),
         });
         assert.equal(batchRes.status, 200);
         const getCnt = (m: string = curMonth) =>
-            (db.prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?").get(tid, m) as { count: number } | undefined)?.count ?? 0;
+            (
+                db
+                    .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
+                    .get(tid, m) as { count: number } | undefined
+            )?.count ?? 0;
         assert.equal(getCnt(), 3, "Batch of 3 tools/call must consume 3 quota units");
 
         // Batch of 3 when only 2 remain fails 429 without advancing counter
@@ -810,9 +890,24 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 Authorization: `Bearer ${fullKey.key}`,
             },
             body: JSON.stringify([
-                { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b4" } } },
-                { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b5" } } },
-                { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "b6" } } },
+                {
+                    jsonrpc: "2.0",
+                    id: 4,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b4" } },
+                },
+                {
+                    jsonrpc: "2.0",
+                    id: 5,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b5" } },
+                },
+                {
+                    jsonrpc: "2.0",
+                    id: 6,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "b6" } },
+                },
             ]),
         });
         assert.equal(overBatchRes.status, 429);
@@ -826,7 +921,12 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 Accept: "application/json, text/event-stream",
                 Authorization: "Bearer ag_live_invalid_token_12345",
             },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "x" } } }),
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 7,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+            }),
         });
         assert.equal(badAuth.status, 401);
         assert.equal(getCnt(), 3);
@@ -838,7 +938,12 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 Accept: "application/json, text/event-stream",
                 Authorization: `Bearer ${scopedKey.key}`,
             },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "reset_circuit", arguments: { tool_name: "x" } } }),
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 8,
+                method: "tools/call",
+                params: { name: "reset_circuit", arguments: { tool_name: "x" } },
+            }),
         });
         assert.equal(scopeRej.status, 403);
         assert.equal(getCnt(), 3, "403 FORBIDDEN_SCOPE call must consume 0 quota units");
@@ -874,7 +979,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 jsonrpc: "2.0",
                 id: 9,
                 method: "tools/call",
-                params: { name: "analyze_causality", arguments: { session_id: "nonexistent-session", failed_checkpoint_ids: ["missing"] } },
+                params: {
+                    name: "analyze_causality",
+                    arguments: { session_id: "nonexistent-session", failed_checkpoint_ids: ["missing"] },
+                },
             }),
         });
         assert.equal(failedToolRes.status, 200);
@@ -889,7 +997,12 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 Accept: "application/json, text/event-stream",
                 Authorization: `Bearer ${fullKey.key}`,
             },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "get_circuit_state", arguments: { tool_name: "x" } } }),
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 10,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+            }),
         });
         assert.equal(suspRes.status, 401);
         assert.equal(getCnt(), 5);
@@ -905,7 +1018,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(afterUpgrade.allowed, true);
         assert.equal(afterUpgrade.monthlyUsed, 6);
 
-        db.prepare("UPDATE tenant_monthly_quotas SET count = 1005 WHERE tenant_id = ? AND month_key = ?").run(tid, curMonth);
+        db.prepare("UPDATE tenant_monthly_quotas SET count = 1005 WHERE tenant_id = ? AND month_key = ?").run(
+            tid,
+            curMonth
+        );
         await updateTenantStatusAsync({ tenant_id: tid, plan: "free" });
         const afterDowngrade = await checkTenantRateLimitAsync(tid, 1);
         assert.equal(afterDowngrade.allowed, false);
@@ -919,13 +1035,21 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         };
         const mExact13 = shiftMonth(curMonth, -13);
         const mOlder14 = shiftMonth(curMonth, -14);
-        db.prepare("INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 42)").run(tid, mExact13);
-        db.prepare("INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 99)").run(tid, mOlder14);
+        db.prepare(
+            "INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 42)"
+        ).run(tid, mExact13);
+        db.prepare(
+            "INSERT OR REPLACE INTO tenant_monthly_quotas (tenant_id, month_key, count) VALUES (?, ?, 99)"
+        ).run(tid, mOlder14);
         await runDatabaseMaintenance();
         assert.equal(getCnt(mOlder14), 0, `14-month-old counter row (${mOlder14}) must be pruned`);
         assert.equal(getCnt(mExact13), 42, `13-month-old counter row (${mExact13}) must be retained`);
 
-        const eqpQuota = db.prepare("EXPLAIN QUERY PLAN DELETE FROM tenant_monthly_quotas WHERE month_key < ?").all(mExact13).map((r: any) => String(r.detail || "")).join(" | ");
+        const eqpQuota = db
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM tenant_monthly_quotas WHERE month_key < ?")
+            .all(mExact13)
+            .map((r: any) => String(r.detail || ""))
+            .join(" | ");
         assert.match(eqpQuota, /idx_tenant_monthly_quotas_month/);
         assert.equal(/\bSCAN\b/i.test(eqpQuota), false, `Unexpected SCAN in quota cleanup EQP: ${eqpQuota}`);
 
@@ -944,7 +1068,13 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             const janRes = await checkTenantRateLimitAsync(rollTid, 1);
             assert.equal(janRes.allowed, true, "New month must start with fresh 0 quota count");
             assert.equal(janRes.monthlyUsed, 1);
-            const decCnt = (db.prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = '2026-12'").get(rollTid) as { count: number }).count;
+            const decCnt = (
+                db
+                    .prepare(
+                        "SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = '2026-12'"
+                    )
+                    .get(rollTid) as { count: number }
+            ).count;
             assert.equal(decCnt, 2);
         } finally {
             t.mock.timers.reset();
@@ -1006,11 +1136,20 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
 
     it("rejects empty scopes arrays at key creation (400) and treats stored empty scopes [] as no access", async () => {
         const db = (await import("../src/db/schema.js")).default;
-        const { createTenant, createApiKey, verifyApiKey, clearApiKeyCache } = await import("../src/utils/apiKeyStore.js");
+        const { createTenant, createApiKey, verifyApiKey, clearApiKeyCache } =
+            await import("../src/utils/apiKeyStore.js");
         const { isToolAllowedByScopes } = await import("../src/middleware/requestLogger.js");
 
-        assert.equal(isToolAllowedByScopes([], "get_circuit_state"), false, "Empty scope list must deny all tools");
-        assert.equal(isToolAllowedByScopes(undefined, "get_circuit_state"), true, "Omitted scopes mean full access");
+        assert.equal(
+            isToolAllowedByScopes([], "get_circuit_state"),
+            false,
+            "Empty scope list must deny all tools"
+        );
+        assert.equal(
+            isToolAllowedByScopes(undefined, "get_circuit_state"),
+            true,
+            "Omitted scopes mean full access"
+        );
 
         const tid = `empty-scope-${Date.now()}`;
         createTenant({ tenant_id: tid, name: "Empty Scope Corp", plan: "free" });
@@ -1067,7 +1206,10 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             const port = new URL(baseUrl).port;
             const localHost = `127.0.0.1:${port}`;
             assert.equal(
-                authMod.isDevLocalhostAllowed({ headers: { host: localHost }, socket: { localAddress: "127.0.0.1" } } as any),
+                authMod.isDevLocalhostAllowed({
+                    headers: { host: localHost },
+                    socket: { localAddress: "127.0.0.1" },
+                } as any),
                 true
             );
             for (const hdr of [
@@ -1093,10 +1235,18 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                     },
                     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
                 });
-                assert.equal(mcpRes.status, 401, `Expected /mcp to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`);
+                assert.equal(
+                    mcpRes.status,
+                    401,
+                    `Expected /mcp to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`
+                );
 
                 const adminRes = await fetch(`${baseUrl}/admin/tenants`, { headers: hdr });
-                assert.equal(adminRes.status, 401, `Expected /admin/tenants to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`);
+                assert.equal(
+                    adminRes.status,
+                    401,
+                    `Expected /admin/tenants to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`
+                );
             }
 
             // Control without X-Forwarded-* still allowed in localhost dev mode

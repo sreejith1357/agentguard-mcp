@@ -30,11 +30,7 @@ export function resolveAuditCheckpointKey(options: { requiredInProduction?: bool
         }
         return auditKey;
     }
-    return (
-        auditKey ||
-        process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY ||
-        ""
-    ).trim();
+    return (auditKey || process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY || "").trim();
 }
 
 /**
@@ -97,9 +93,7 @@ export function buildAuditChainCheckpoint(params: {
             ? params.signingKey.trim()
             : resolveAuditCheckpointKey({ requiredInProduction: true });
     if (process.env.NODE_ENV === "production" && !key) {
-        throw new Error(
-            "AGENTGUARD_AUDIT_KEY must be configured in production to sign audit checkpoints"
-        );
+        throw new Error("AGENTGUARD_AUDIT_KEY must be configured in production to sign audit checkpoints");
     }
     const hmac_signature = computeAuditCheckpointHmac(checkpoint_hash, key);
     return {
@@ -124,7 +118,9 @@ export function verifyAuditChainCheckpoint(
     }
     const candidateKeys =
         signingKey !== undefined
-            ? (signingKey.trim() ? [signingKey.trim()] : [])
+            ? signingKey.trim()
+                ? [signingKey.trim()]
+                : []
             : resolveAuditCheckpointKeys();
     const primaryKey = signingKey !== undefined ? signingKey.trim() : resolveAuditCheckpointKey();
     if (process.env.NODE_ENV === "production" && !primaryKey) {

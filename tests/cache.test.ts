@@ -56,7 +56,10 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 const totalHotDuration = performance.now() - hotStart;
                 const avgHotLatencyMs = totalHotDuration / 1000;
 
-                assert.ok(avgHotLatencyMs < 0.05, `Average hot path latency (${avgHotLatencyMs.toFixed(5)}ms) must be < 0.05ms`);
+                assert.ok(
+                    avgHotLatencyMs < 0.05,
+                    `Average hot path latency (${avgHotLatencyMs.toFixed(5)}ms) must be < 0.05ms`
+                );
             });
         });
 
@@ -107,7 +110,10 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 const duration = performance.now() - start;
                 const avgLatencyMs = duration / 1000;
 
-                assert.ok(avgLatencyMs < 0.05, `Average hot path metric latency (${avgLatencyMs.toFixed(5)}ms) must be < 0.05ms`);
+                assert.ok(
+                    avgLatencyMs < 0.05,
+                    `Average hot path metric latency (${avgLatencyMs.toFixed(5)}ms) must be < 0.05ms`
+                );
             });
         });
 

@@ -41,7 +41,7 @@ export async function createOnlineSqliteBackup(
     await sourceDb.backup(resolvedDest);
 
     const checkDb = new Database(resolvedDest, { readonly: true });
-    let verified = false;
+    let verified: boolean;
     try {
         const res = checkDb.pragma("quick_check") as Array<{ quick_check?: string }>;
         verified = res.length === 1 && res[0]?.quick_check === "ok";
@@ -62,7 +62,8 @@ export async function createOnlineSqliteBackup(
 }
 
 if (typeof require !== "undefined" && require.main === module) {
-    const outArg = process.argv[2] || `./backups/agentguard-${new Date().toISOString().replace(/[:.]/g, "-")}.db`;
+    const outArg =
+        process.argv[2] || `./backups/agentguard-${new Date().toISOString().replace(/[:.]/g, "-")}.db`;
     createOnlineSqliteBackup(outArg)
         .then((res) => {
             console.log(JSON.stringify({ status: "ok", ...res }));

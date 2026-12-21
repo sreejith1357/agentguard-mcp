@@ -38,8 +38,7 @@ function mean(values: number[]): number {
 
 function stddev(values: number[], avg: number): number {
     if (values.length < 2) return 0;
-    const variance =
-        values.reduce((s, v) => s + Math.pow(v - avg, 2), 0) / (values.length - 1);
+    const variance = values.reduce((s, v) => s + Math.pow(v - avg, 2), 0) / (values.length - 1);
     return Math.sqrt(variance);
 }
 
@@ -85,10 +84,7 @@ const SIMILARITY_THRESHOLDS: Record<AnomalySensitivity, number> = {
     high: 0.7,
 };
 
-function classifyNumericSeverity(
-    zScore: number,
-    sensitivity: AnomalySensitivity
-): AnomalySeverity {
+function classifyNumericSeverity(zScore: number, sensitivity: AnomalySensitivity): AnomalySeverity {
     const absZ = Math.abs(zScore);
     if (Number.isNaN(absZ)) return "none";
     if (absZ <= Z_SCORE_THRESHOLDS[sensitivity]) return "none";
@@ -98,10 +94,7 @@ function classifyNumericSeverity(
     return "critical";
 }
 
-function classifyStringSeverity(
-    sim: number,
-    sensitivity: AnomalySensitivity
-): AnomalySeverity {
+function classifyStringSeverity(sim: number, sensitivity: AnomalySensitivity): AnomalySeverity {
     const threshold = SIMILARITY_THRESHOLDS[sensitivity];
     if (sim >= threshold) return "none";
     if (sim >= 0.6) return "low";
@@ -128,7 +121,7 @@ function detectNumeric(
 
     let zScore: number;
     if (sd === 0) {
-        zScore = value === avg ? 0 : (value > avg ? Infinity : -Infinity);
+        zScore = value === avg ? 0 : value > avg ? Infinity : -Infinity;
     } else {
         zScore = (value - avg) / sd;
     }
@@ -138,8 +131,10 @@ function detectNumeric(
 
     const safeZScore = Number.isFinite(zScore)
         ? Math.round(zScore * 10000) / 10000
-        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
-    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : (zScore > 0 ? "+INF" : "-INF");
+        : zScore > 0
+          ? Number.MAX_SAFE_INTEGER
+          : -Number.MAX_SAFE_INTEGER;
+    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : zScore > 0 ? "+INF" : "-INF";
 
     const baselineSummary: BaselineSummaryNumeric = {
         mean: Math.round(avg * 10000) / 10000,
@@ -281,9 +276,7 @@ export function detectAnomalyTool(server: McpServer): void {
             try {
                 const sens = sensitivity ?? "medium";
                 const hasManualBaseline =
-                    baseline !== undefined &&
-                    Array.isArray(baseline) &&
-                    baseline.length > 0;
+                    baseline !== undefined && Array.isArray(baseline) && baseline.length > 0;
 
                 if (hasManualBaseline) {
                     if (typeof value === "number") {
@@ -296,13 +289,17 @@ export function detectAnomalyTool(server: McpServer): void {
                                 baseline_summary: { mean: 0, stddev: 0, min: 0, max: 0, count: 0 },
                                 severity: "none",
                                 sensitivity_used: sens,
-                                verdict: "❌ Type mismatch: value is numeric but baseline contains non-numeric values",
-                                recommendation: "Ensure all baseline values are numbers when checking a numeric metric",
+                                verdict:
+                                    "❌ Type mismatch: value is numeric but baseline contains non-numeric values",
+                                recommendation:
+                                    "Ensure all baseline values are numbers when checking a numeric metric",
                                 baseline_source: "manual",
                                 timestamp: new Date().toISOString(),
                             });
                         }
-                        return buildResponse(detectNumeric(value, baseline as number[], sens, metric_name, context));
+                        return buildResponse(
+                            detectNumeric(value, baseline as number[], sens, metric_name, context)
+                        );
                     } else {
                         if (!baseline!.every((b) => typeof b === "string")) {
                             return buildResponse<AnomalyReport>({
@@ -310,16 +307,25 @@ export function detectAnomalyTool(server: McpServer): void {
                                 metric_name,
                                 observed_value: value,
                                 value_type: "string",
-                                baseline_summary: { min_similarity: 0, max_similarity: 0, avg_similarity: 0, count: 0 },
+                                baseline_summary: {
+                                    min_similarity: 0,
+                                    max_similarity: 0,
+                                    avg_similarity: 0,
+                                    count: 0,
+                                },
                                 severity: "none",
                                 sensitivity_used: sens,
-                                verdict: "❌ Type mismatch: value is string but baseline contains non-string values",
-                                recommendation: "Ensure all baseline values are strings when checking a string metric",
+                                verdict:
+                                    "❌ Type mismatch: value is string but baseline contains non-string values",
+                                recommendation:
+                                    "Ensure all baseline values are strings when checking a string metric",
                                 baseline_source: "manual",
                                 timestamp: new Date().toISOString(),
                             });
                         }
-                        return buildResponse(detectString(value, baseline as string[], sens, metric_name, context));
+                        return buildResponse(
+                            detectString(value, baseline as string[], sens, metric_name, context)
+                        );
                     }
                 }
 
@@ -333,8 +339,8 @@ export function detectAnomalyTool(server: McpServer): void {
 
                 const confidencePercent = learnedRow
                     ? Number(
-                        (Math.min(learnedRow.observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
-                    )
+                          (Math.min(learnedRow.observation_count / MIN_ACTIVE_SAMPLES, 1.0) * 100).toFixed(2)
+                      )
                     : 0;
 
                 if (learnedRow && isBaselineActive && typeof value === "number") {
@@ -352,8 +358,14 @@ export function detectAnomalyTool(server: McpServer): void {
 
                     const safeZScore = Number.isFinite(zScore)
                         ? Math.round(zScore * 10000) / 10000
-                        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
-                    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : (zScore > 0 ? "+INF" : "-INF");
+                        : zScore > 0
+                          ? Number.MAX_SAFE_INTEGER
+                          : -Number.MAX_SAFE_INTEGER;
+                    const zDisplay = Number.isFinite(zScore)
+                        ? zScore.toFixed(3)
+                        : zScore > 0
+                          ? "+INF"
+                          : "-INF";
 
                     const baselineSummary: BaselineSummaryNumeric = {
                         mean: Math.round(avg * 10000) / 10000,

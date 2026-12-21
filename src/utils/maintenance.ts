@@ -18,7 +18,10 @@ export type MaintenanceResult = ControlPlaneMaintenanceResult;
  * Computes the inclusive retention cutoff YYYY-MM for monthly quota counters (`now - keepMonths`).
  * Rows strictly older than this cutoff (`month_key < cutoff`) are pruned.
  */
-export function computeQuotaCutoffMonth(nowMs: number = Date.now(), keepMonths: number = parseEnvInt("QUOTA_RETENTION_MONTHS", 13, 1)): string {
+export function computeQuotaCutoffMonth(
+    nowMs: number = Date.now(),
+    keepMonths: number = parseEnvInt("QUOTA_RETENTION_MONTHS", 13, 1)
+): string {
     const d = new Date(nowMs);
     return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - keepMonths, 1)).toISOString().slice(0, 7);
 }

@@ -148,7 +148,9 @@ export function getAllTenantsStats(month_key?: string): { tenant_id: string; tot
     }
 }
 
-export async function getAllTenantsStatsAsync(month_key?: string): Promise<{ tenant_id: string; total_calls: number }[]> {
+export async function getAllTenantsStatsAsync(
+    month_key?: string
+): Promise<{ tenant_id: string; total_calls: number }[]> {
     const month = month_key || new Date().toISOString().slice(0, 7);
     try {
         return await getControlPlaneRepository().getAllTenantsStats(month);

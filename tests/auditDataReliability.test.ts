@@ -104,7 +104,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(parsed.fk, 1);
             assert.equal(parsed.av, 2, "Expected auto_vacuum=2 (INCREMENTAL)");
             assert.equal(parsed.deleted, 2000);
-            assert.ok(parsed.afterMaintBytes < parsed.peakBytes, `Expected page reclamation: ${parsed.afterMaintBytes} < ${parsed.peakBytes}`);
+            assert.ok(
+                parsed.afterMaintBytes < parsed.peakBytes,
+                `Expected page reclamation: ${parsed.afterMaintBytes} < ${parsed.peakBytes}`
+            );
             assert.equal(parsed.walAfterMaintBytes, 0, "Expected WAL checkpoint truncate in maintenance");
 
             // Existing WAL DB created with auto_vacuum=NONE(0) must receive one-time VACUUM migration in schema_migrations
@@ -134,9 +137,16 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 assert.equal(migRes.exitCode, 0, migRes.stderr);
                 const migParsed = JSON.parse(migRes.stdout.trim());
                 assert.equal(migParsed.av, 2, "Expected auto_vacuum=2 after one-time VACUUM migration");
-                assert.ok(migParsed.migrations.includes("002_auto_vacuum_incremental"), "Expected 002_auto_vacuum_incremental in schema_migrations");
+                assert.ok(
+                    migParsed.migrations.includes("002_auto_vacuum_incremental"),
+                    "Expected 002_auto_vacuum_incremental in schema_migrations"
+                );
                 assert.equal(migParsed.kept, "keep-me");
-                assert.equal(migParsed.hasCheckpointFn, true, "Expected exported runWalCheckpoint helper for periodic checkpointing");
+                assert.equal(
+                    migParsed.hasCheckpointFn,
+                    true,
+                    "Expected exported runWalCheckpoint helper for periodic checkpointing"
+                );
 
                 // Periodic WAL checkpoint test via real HTTP server with WAL_CHECKPOINT_INTERVAL_MS=50
                 const cpPort = await getFreePort();
@@ -169,7 +179,9 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     await new Promise((r) => setTimeout(r, 200));
                     const reader = new Database(legacyNoneDb, { readonly: true });
                     // Passive checkpoint by running server guarantees wal_checkpoint returns busy=0, log=checkpointed (no uncheckpointed backlog after restart)
-                    const checkRow = reader.prepare("SELECT COUNT(*) AS c FROM legacy_keep").get() as { c: number };
+                    const checkRow = reader.prepare("SELECT COUNT(*) AS c FROM legacy_keep").get() as {
+                        c: number;
+                    };
                     reader.close();
                     assert.equal(checkRow.c, 3);
                 } finally {
@@ -188,7 +200,9 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
 
     it("AG-005: uses retention indexes in EXPLAIN QUERY PLAN, caps metric_observations, and retries SQLITE_BUSY", async () => {
         const eqp = (sql: string, params: unknown[] = []): string[] =>
-            (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]).map((r) => r.detail);
+            (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]).map(
+                (r) => r.detail
+            );
 
         const keyPlan = eqp(
             "SELECT k.id FROM api_keys k JOIN tenants t ON k.tenant_id = t.tenant_id WHERE k.key_hash = ? AND k.is_active = 1 AND t.status = ?",
@@ -196,10 +210,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         );
         assert.ok(keyPlan.some((d) => d.includes("SEARCH k USING INDEX")));
 
-        const usagePlan = eqp(
-            "SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?",
-            ["t1", "2026-12"]
-        );
+        const usagePlan = eqp("SELECT COUNT(*) AS cnt FROM call_logs WHERE tenant_id = ? AND month_key = ?", [
+            "t1",
+            "2026-12",
+        ]);
         assert.ok(usagePlan.some((d) => d.includes("COVERING INDEX idx_call_logs_tenant")));
 
         // Maintenance DELETEs use leading timestamp indexes instead of full table SCAN
@@ -257,7 +271,9 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         // Batched deletes (>5000 rows processed cleanly in 5000-row batches)
         const sqliteMod: any = await import("../src/repositories/sqliteRepository.js");
         const batchTid = `batch-del-${Date.now()}`;
-        db.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)").run(batchTid, batchTid, new Date().toISOString());
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)"
+        ).run(batchTid, batchTid, new Date().toISOString());
         const insertOld = db.prepare(
             "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, called_at, month_key) VALUES (?, ?, ?, ?, ?, ?)"
         );
@@ -273,9 +289,14 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             auditCutoff: "2021-01-01T00:00:00.000Z",
             rateBucketCutoffMs: 0,
         });
-        assert.ok(maintRes.deleted_call_logs >= 5200, `Expected >=5200 deleted call_logs, got ${maintRes.deleted_call_logs}`);
+        assert.ok(
+            maintRes.deleted_call_logs >= 5200,
+            `Expected >=5200 deleted call_logs, got ${maintRes.deleted_call_logs}`
+        );
         const remainingOld = (
-            db.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get(batchTid) as { c: number }
+            db.prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ?").get(batchTid) as {
+                c: number;
+            }
         ).c;
         assert.equal(remainingOld, 0);
         db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(batchTid);
@@ -290,18 +311,25 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         };
         try {
             let attempts = 0;
-            const val = sqliteMod.withSqliteBusyRetry(() => {
-                attempts++;
-                if (attempts < 3) {
-                    const err: any = new Error("database is locked");
-                    err.code = "SQLITE_BUSY";
-                    throw err;
-                }
-                return "recovered";
-            }, 3, 5);
+            const val = sqliteMod.withSqliteBusyRetry(
+                () => {
+                    attempts++;
+                    if (attempts < 3) {
+                        const err: any = new Error("database is locked");
+                        err.code = "SQLITE_BUSY";
+                        throw err;
+                    }
+                    return "recovered";
+                },
+                3,
+                5
+            );
             assert.equal(val, "recovered");
             assert.equal(attempts, 3);
-            assert.ok(randomInvocations >= 2, `Expected jittered SQLITE_BUSY retry to sample Math.random (>=2), got ${randomInvocations}`);
+            assert.ok(
+                randomInvocations >= 2,
+                `Expected jittered SQLITE_BUSY retry to sample Math.random (>=2), got ${randomInvocations}`
+            );
         } finally {
             Math.random = origRandom;
         }
@@ -311,22 +339,29 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         const { recordAndUpdateBaselineAtomicAsync } = await import("../src/utils/metricStore.js");
         const { tenantContextStorage } = await import("../src/utils/auth.js");
         const tid = `obs-cap-${Date.now()}`;
-        db.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)").run(tid, tid, new Date().toISOString());
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)"
+        ).run(tid, tid, new Date().toISOString());
         try {
-            await tenantContextStorage.run({ tenant_id: tid, project_id: "p1", env: "development", rate_limit: 10000 }, async () => {
-                for (let i = 0; i < 25; i++) {
-                    await recordAndUpdateBaselineAtomicAsync({
-                        metricName: "bounded_metric",
-                        value: i + 1,
-                        defaultWindowSize: 20,
-                        outlierSigmaFactor: 3.5,
-                        minActiveSamples: 50,
-                        staleDays: 7,
-                    });
+            await tenantContextStorage.run(
+                { tenant_id: tid, project_id: "p1", env: "development", rate_limit: 10000 },
+                async () => {
+                    for (let i = 0; i < 25; i++) {
+                        await recordAndUpdateBaselineAtomicAsync({
+                            metricName: "bounded_metric",
+                            value: i + 1,
+                            defaultWindowSize: 20,
+                            outlierSigmaFactor: 3.5,
+                            minActiveSamples: 50,
+                            staleDays: 7,
+                        });
+                    }
                 }
-            });
+            );
             const rowCount = (
-                db.prepare("SELECT COUNT(*) AS c FROM metric_observations WHERE tenant_id = ?").get(tid) as { c: number }
+                db.prepare("SELECT COUNT(*) AS c FROM metric_observations WHERE tenant_id = ?").get(tid) as {
+                    c: number;
+                }
             ).c;
             assert.ok(rowCount <= 10, `Expected <= 10 stored observations, got ${rowCount}`);
         } finally {
@@ -418,15 +453,18 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
 
         try {
             const seed = new Database(legDb);
-            seed.exec("CREATE TABLE circuit_breakers (name TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'CLOSED', failure_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)");
-            seed.prepare("INSERT INTO circuit_breakers (name, state, failure_count, updated_at) VALUES (?, ?, ?, ?)").run(
-                "legacy_tool",
-                "OPEN",
-                7,
-                "2025-01-01T00:00:00.000Z"
+            seed.exec(
+                "CREATE TABLE circuit_breakers (name TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'CLOSED', failure_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)"
             );
-            seed.exec("CREATE TABLE metric_baselines (metric_name TEXT PRIMARY KEY, ema_mean REAL NOT NULL, ema_variance REAL NOT NULL, observation_count INTEGER NOT NULL DEFAULT 0, first_observed_at TEXT NOT NULL, last_observed_at TEXT NOT NULL, window_size INTEGER NOT NULL DEFAULT 20, updated_at TEXT NOT NULL)");
-            seed.prepare("INSERT INTO metric_baselines (metric_name, ema_mean, ema_variance, observation_count, first_observed_at, last_observed_at, window_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+            seed.prepare(
+                "INSERT INTO circuit_breakers (name, state, failure_count, updated_at) VALUES (?, ?, ?, ?)"
+            ).run("legacy_tool", "OPEN", 7, "2025-01-01T00:00:00.000Z");
+            seed.exec(
+                "CREATE TABLE metric_baselines (metric_name TEXT PRIMARY KEY, ema_mean REAL NOT NULL, ema_variance REAL NOT NULL, observation_count INTEGER NOT NULL DEFAULT 0, first_observed_at TEXT NOT NULL, last_observed_at TEXT NOT NULL, window_size INTEGER NOT NULL DEFAULT 20, updated_at TEXT NOT NULL)"
+            );
+            seed.prepare(
+                "INSERT INTO metric_baselines (metric_name, ema_mean, ema_variance, observation_count, first_observed_at, last_observed_at, window_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            ).run(
                 "legacy_latency",
                 42.5,
                 5.0,
@@ -489,7 +527,9 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
 
             // SQLite transactional rollback on failed migration: neither schema change nor schema_migrations row persists
             const rbDb = new Database(":memory:");
-            rbDb.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)");
+            rbDb.exec(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL)"
+            );
             await assert.rejects(async () => {
                 migrationsMod.runSqliteMigrations(rbDb, [
                     {
@@ -502,9 +542,13 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     },
                 ]);
             }, /Simulated SQLite migration abort/);
-            const tableAfterAbort = rbDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='transient_fail'").get();
+            const tableAfterAbort = rbDb
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='transient_fail'")
+                .get();
             assert.equal(tableAfterAbort, undefined);
-            const migAfterAbort = rbDb.prepare("SELECT version FROM schema_migrations WHERE version='900_should_rollback'").get();
+            const migAfterAbort = rbDb
+                .prepare("SELECT version FROM schema_migrations WHERE version='900_should_rollback'")
+                .get();
             assert.equal(migAfterAbort, undefined);
             rbDb.close();
         } finally {
@@ -520,26 +564,66 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         const tables = new Map<string, { columns: string[]; rows: any[] }>();
         tables.set("circuit_breakers", {
             columns: ["name", "state", "failure_count", "updated_at"],
-            rows: [{ name: "pg_legacy_tool", state: "OPEN", failure_count: 9, updated_at: "2025-01-01T00:00:00Z" }],
+            rows: [
+                {
+                    name: "pg_legacy_tool",
+                    state: "OPEN",
+                    failure_count: 9,
+                    updated_at: "2025-01-01T00:00:00Z",
+                },
+            ],
         });
         tables.set("metric_baselines", {
-            columns: ["metric_name", "ema_mean", "ema_variance", "observation_count", "first_observed_at", "last_observed_at", "window_size", "updated_at"],
-            rows: [{ metric_name: "pg_legacy_metric", ema_mean: 77.5, ema_variance: 2.5, observation_count: 15, first_observed_at: "2025-01-01T00:00:00Z", last_observed_at: "2025-01-02T00:00:00Z", window_size: 20, updated_at: "2025-01-02T00:00:00Z" }],
+            columns: [
+                "metric_name",
+                "ema_mean",
+                "ema_variance",
+                "observation_count",
+                "first_observed_at",
+                "last_observed_at",
+                "window_size",
+                "updated_at",
+            ],
+            rows: [
+                {
+                    metric_name: "pg_legacy_metric",
+                    ema_mean: 77.5,
+                    ema_variance: 2.5,
+                    observation_count: 15,
+                    first_observed_at: "2025-01-01T00:00:00Z",
+                    last_observed_at: "2025-01-02T00:00:00Z",
+                    window_size: 20,
+                    updated_at: "2025-01-02T00:00:00Z",
+                },
+            ],
         });
-        const appliedMigrations = new Map<string, { version: string; description: string; applied_at: string }>();
+        const appliedMigrations = new Map<
+            string,
+            { version: string; description: string; applied_at: string }
+        >();
         const ddlLog: string[] = [];
 
         // Transaction staging snapshots
         let txTablesSnapshot: Map<string, { columns: string[]; rows: any[] }> | null = null;
-        let txMigrationsSnapshot: Map<string, { version: string; description: string; applied_at: string }> | null = null;
+        let txMigrationsSnapshot: Map<
+            string,
+            { version: string; description: string; applied_at: string }
+        > | null = null;
 
         const runSql = (raw: string, values: any[] = []): { rows: any[]; rowCount: number } => {
             const sql = raw.trim();
             ddlLog.push(sql);
             if (sql === "SELECT 1") return { rows: [{ ok: 1 }], rowCount: 1 };
             if (sql === "BEGIN") {
-                txTablesSnapshot = new Map([...tables.entries()].map(([k, v]) => [k, { columns: [...v.columns], rows: v.rows.map((r) => ({ ...r })) }]));
-                txMigrationsSnapshot = new Map([...appliedMigrations.entries()].map(([k, v]) => [k, { ...v }]));
+                txTablesSnapshot = new Map(
+                    [...tables.entries()].map(([k, v]) => [
+                        k,
+                        { columns: [...v.columns], rows: v.rows.map((r) => ({ ...r })) },
+                    ])
+                );
+                txMigrationsSnapshot = new Map(
+                    [...appliedMigrations.entries()].map(([k, v]) => [k, { ...v }])
+                );
                 return { rows: [], rowCount: 0 };
             }
             if (sql === "COMMIT") {
@@ -562,7 +646,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             }
             if (sql.startsWith("CREATE TABLE IF NOT EXISTS schema_migrations")) {
                 if (!tables.has("schema_migrations")) {
-                    tables.set("schema_migrations", { columns: ["version", "description", "applied_at"], rows: [] });
+                    tables.set("schema_migrations", {
+                        columns: ["version", "description", "applied_at"],
+                        rows: [],
+                    });
                 }
                 return { rows: [], rowCount: 0 };
             }
@@ -592,7 +679,22 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             }
             if (sql.startsWith("CREATE TABLE circuit_breakers_v2")) {
                 tables.set("circuit_breakers_v2", {
-                    columns: ["tenant_id", "project_id", "name", "state", "failure_count", "success_count", "half_open_success_count", "last_failure_at", "last_success_at", "opened_at", "half_opened_at", "last_error", "last_response_time_ms", "updated_at"],
+                    columns: [
+                        "tenant_id",
+                        "project_id",
+                        "name",
+                        "state",
+                        "failure_count",
+                        "success_count",
+                        "half_open_success_count",
+                        "last_failure_at",
+                        "last_success_at",
+                        "opened_at",
+                        "half_opened_at",
+                        "last_error",
+                        "last_response_time_ms",
+                        "updated_at",
+                    ],
                     rows: [],
                 });
                 return { rows: [], rowCount: 0 };
@@ -631,7 +733,20 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             }
             if (sql.startsWith("CREATE TABLE metric_baselines_v2")) {
                 tables.set("metric_baselines_v2", {
-                    columns: ["tenant_id", "project_id", "metric_name", "ema_mean", "ema_variance", "observation_count", "status", "winsorized_count", "first_observed_at", "last_observed_at", "window_size", "updated_at"],
+                    columns: [
+                        "tenant_id",
+                        "project_id",
+                        "metric_name",
+                        "ema_mean",
+                        "ema_variance",
+                        "observation_count",
+                        "status",
+                        "winsorized_count",
+                        "first_observed_at",
+                        "last_observed_at",
+                        "window_size",
+                        "updated_at",
+                    ],
                     rows: [],
                 });
                 return { rows: [], rowCount: 0 };
@@ -695,15 +810,39 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
         assert.equal(mbAfter.rows.length, 1);
         assert.equal(mbAfter.rows[0].metric_name, "pg_legacy_metric");
         assert.equal(mbAfter.rows[0].ema_mean, 77.5);
-        assert.deepEqual([...appliedMigrations.keys()], ["001_legacy_tenant_backfill", "3.2.0", "3.2.1_tenant_foreign_keys", "3.2.2_encrypt_webhook_secrets", "3.2.3_sliding_outlier_window", "3.2.4_audit_log_hash_chain", "3.2.5_audit_chain_checkpoints", "3.2.6_tenant_monthly_quotas", "3.2.7_metric_obs_trim_index", "3.2.8_call_log_hourly_rollup", "3.2.9_quota_month_index", "3.3.0_per_tenant_caps_indexes", "3.3.1_pg_audit_chain_seq", "3.3.2_reencrypt_webhook_secrets_aad"]);
+        assert.deepEqual(
+            [...appliedMigrations.keys()],
+            [
+                "001_legacy_tenant_backfill",
+                "3.2.0",
+                "3.2.1_tenant_foreign_keys",
+                "3.2.2_encrypt_webhook_secrets",
+                "3.2.3_sliding_outlier_window",
+                "3.2.4_audit_log_hash_chain",
+                "3.2.5_audit_chain_checkpoints",
+                "3.2.6_tenant_monthly_quotas",
+                "3.2.7_metric_obs_trim_index",
+                "3.2.8_call_log_hourly_rollup",
+                "3.2.9_quota_month_index",
+                "3.3.0_per_tenant_caps_indexes",
+                "3.3.1_pg_audit_chain_seq",
+                "3.3.2_reencrypt_webhook_secrets_aad",
+            ]
+        );
 
         // Run 2: second connect / second migration pass skips already-applied versions (idempotency)
         const ddlCountBeforeRun2 = ddlLog.length;
         const pool2 = new PostgresConnectionPool("postgres://mock", 5, mockPg);
         assert.equal(await pool2.connect(), true);
         const run2Queries = ddlLog.slice(ddlCountBeforeRun2);
-        assert.equal(run2Queries.some((q) => q.includes("circuit_breakers_v2")), false);
-        assert.equal(run2Queries.some((q) => q.includes("CREATE TABLE IF NOT EXISTS circuit_breakers")), false);
+        assert.equal(
+            run2Queries.some((q) => q.includes("circuit_breakers_v2")),
+            false
+        );
+        assert.equal(
+            run2Queries.some((q) => q.includes("CREATE TABLE IF NOT EXISTS circuit_breakers")),
+            false
+        );
 
         // Transactional rollback test on failed PG migration
         await assert.rejects(async () => {
@@ -841,8 +980,15 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                     resolve(code);
                 });
             });
-            assert.ok(badBackendExit !== null && badBackendExit !== 0, `Expected fail-fast exit for typo_db, got ${badBackendExit}`);
-            assert.equal(fs.existsSync(badDb), false, "Expected invalid STORAGE_BACKEND not to create SQLite file");
+            assert.ok(
+                badBackendExit !== null && badBackendExit !== 0,
+                `Expected fail-fast exit for typo_db, got ${badBackendExit}`
+            );
+            assert.equal(
+                fs.existsSync(badDb),
+                false,
+                "Expected invalid STORAGE_BACKEND not to create SQLite file"
+            );
             cleanupDbFiles(badDb);
 
             // Invalid PORT=notaport must fail fast with non-zero exit
@@ -866,7 +1012,10 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                     resolve(code);
                 });
             });
-            assert.ok(badPortExit !== null && badPortExit !== 0, `Expected fail-fast exit for PORT=notaport, got ${badPortExit}`);
+            assert.ok(
+                badPortExit !== null && badPortExit !== 0,
+                `Expected fail-fast exit for PORT=notaport, got ${badPortExit}`
+            );
             assert.equal(fs.existsSync(badDb), false);
 
             // Unreachable STORAGE_BACKEND=postgres must fail fast before listening (await pg connect)
@@ -893,15 +1042,24 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                     resolve(code);
                 });
             });
-            assert.ok(pgFailExit !== null && pgFailExit !== 0, `Expected fail-fast exit for unreachable postgres, got ${pgFailExit}`);
-            assert.equal(fs.existsSync(badDb), false, "Expected postgres startup failure not to initialize SQLite DB");
+            assert.ok(
+                pgFailExit !== null && pgFailExit !== 0,
+                `Expected fail-fast exit for unreachable postgres, got ${pgFailExit}`
+            );
+            assert.equal(
+                fs.existsSync(badDb),
+                false,
+                "Expected postgres startup failure not to initialize SQLite DB"
+            );
 
             const valMod: any = await import("../src/utils/validation.js");
             assert.equal(typeof valMod.validateStartupEnv, "function");
             assert.throws(() => valMod.validateStartupEnv({ STORAGE_BACKEND: "mysql" }));
             assert.throws(() => valMod.validateStartupEnv({ PORT: "notaport" }));
             assert.throws(() => valMod.validateStartupEnv({ PORT: "70000" }));
-            assert.throws(() => valMod.validateStartupEnv({ STORAGE_BACKEND: "postgres", DATABASE_URL: "not-a-url" }));
+            assert.throws(() =>
+                valMod.validateStartupEnv({ STORAGE_BACKEND: "postgres", DATABASE_URL: "not-a-url" })
+            );
 
             // Real server SIGTERM drain with keep-alive, SSE stream, and /readyz returning 503 during drain
             const srv = spawn(process.execPath, ["dist/index.js"], {
@@ -942,7 +1100,11 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             srv.kill("SIGTERM");
             await new Promise((r) => setTimeout(r, 75));
             const drainReadyRes = await fetch(`http://127.0.0.1:${port}/readyz`);
-            assert.equal(drainReadyRes.status, 503, "Expected /readyz to return 503 once SIGTERM drain starts");
+            assert.equal(
+                drainReadyRes.status,
+                503,
+                "Expected /readyz to return 503 once SIGTERM drain starts"
+            );
             const drainReadyJson: any = await drainReadyRes.json();
             assert.equal(drainReadyJson.status, "draining");
             const drainLiveRes = await fetch(`http://127.0.0.1:${port}/livez`);
@@ -967,11 +1129,31 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         const adminGuide = fs.readFileSync("docs/admin_console_guide.md", "utf8");
 
         assert.equal(readme.includes("64MB mmap"), false, "README should not claim unset 64MB mmap pragma");
-        assert.equal(/\bimmutable\b/i.test(adminGuide), false, "Admin guide should not claim audit log is immutable");
-        assert.equal(/append-only/i.test(readme), false, "README should not claim audit log is append-only (TTL pruned)");
-        assert.equal(adminGuide.includes("256-bit API key"), false, "Admin guide should reflect 192-bit generated API keys");
-        assert.equal(adminGuide.includes("403 Forbidden"), false, "Admin guide should state suspended keys return 401 Unauthorized");
-        assert.equal(adminGuide.includes("< 10ms"), false, "Admin guide should not state unbenchmarked <10ms DB claim");
+        assert.equal(
+            /\bimmutable\b/i.test(adminGuide),
+            false,
+            "Admin guide should not claim audit log is immutable"
+        );
+        assert.equal(
+            /append-only/i.test(readme),
+            false,
+            "README should not claim audit log is append-only (TTL pruned)"
+        );
+        assert.equal(
+            adminGuide.includes("256-bit API key"),
+            false,
+            "Admin guide should reflect 192-bit generated API keys"
+        );
+        assert.equal(
+            adminGuide.includes("403 Forbidden"),
+            false,
+            "Admin guide should state suspended keys return 401 Unauthorized"
+        );
+        assert.equal(
+            adminGuide.includes("< 10ms"),
+            false,
+            "Admin guide should not state unbenchmarked <10ms DB claim"
+        );
     });
 
     it("AG-024: requires atomic transactional methods on baseline and circuit repositories with no non-atomic fallback", async () => {
@@ -985,53 +1167,88 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         const { tenantContextStorage } = await import("../src/utils/auth.js");
 
         const ifaceSource = fs.readFileSync("src/repositories/interfaces.ts", "utf8");
-        assert.equal(/recordResultAtomic\?\s*\(/.test(ifaceSource), false, "ICircuitBreakerRepository.recordResultAtomic must be required");
-        assert.equal(/tryTransitionOpenToHalfOpen\?\s*\(/.test(ifaceSource), false, "tryTransitionOpenToHalfOpen must be required");
-        assert.equal(/tryRecoverStaleHalfOpen\?\s*\(/.test(ifaceSource), false, "tryRecoverStaleHalfOpen must be required");
-        assert.equal(/recordAndUpdateBaselineAtomic\?\s*\(/.test(ifaceSource), false, "IBaselineRepository.recordAndUpdateBaselineAtomic must be required");
+        assert.equal(
+            /recordResultAtomic\?\s*\(/.test(ifaceSource),
+            false,
+            "ICircuitBreakerRepository.recordResultAtomic must be required"
+        );
+        assert.equal(
+            /tryTransitionOpenToHalfOpen\?\s*\(/.test(ifaceSource),
+            false,
+            "tryTransitionOpenToHalfOpen must be required"
+        );
+        assert.equal(
+            /tryRecoverStaleHalfOpen\?\s*\(/.test(ifaceSource),
+            false,
+            "tryRecoverStaleHalfOpen must be required"
+        );
+        assert.equal(
+            /recordAndUpdateBaselineAtomic\?\s*\(/.test(ifaceSource),
+            false,
+            "IBaselineRepository.recordAndUpdateBaselineAtomic must be required"
+        );
 
         const factory = RepositoryFactory.getInstance() as any;
         const origCb = factory.cbRepo;
         const origBase = factory.baselineRepo;
         try {
             factory.cbRepo = {
-                async get() { return undefined; },
+                async get() {
+                    return undefined;
+                },
                 async upsert() {},
-                async getAll() { return []; },
+                async getAll() {
+                    return [];
+                },
                 async delete() {},
             };
             factory.baselineRepo = {
-                async get() { return undefined; },
+                async get() {
+                    return undefined;
+                },
                 async upsert() {},
                 async recordObservation() {},
                 async reset() {},
-                async getRecentObservations() { return []; },
-                async getObservationCount() { return 0; },
-                async getStats() { return { total_metrics_tracked: 0, confident_baselines: 0 }; },
+                async getRecentObservations() {
+                    return [];
+                },
+                async getObservationCount() {
+                    return 0;
+                },
+                async getStats() {
+                    return { total_metrics_tracked: 0, confident_baselines: 0 };
+                },
             };
 
             await tenantContextStorage.run(
-                { tenant_id: "default-tenant", project_id: "default-project", env: "development", rate_limit: 1000 },
+                {
+                    tenant_id: "default-tenant",
+                    project_id: "default-project",
+                    env: "development",
+                    rate_limit: 1000,
+                },
                 async () => {
                     await assert.rejects(
-                        () => recordAndUpdateBaselineAtomicAsync({
-                            metricName: "ag024",
-                            value: 1,
-                            defaultWindowSize: 20,
-                            outlierSigmaFactor: 4,
-                            minActiveSamples: 50,
-                            staleDays: 14,
-                        }),
+                        () =>
+                            recordAndUpdateBaselineAtomicAsync({
+                                metricName: "ag024",
+                                value: 1,
+                                defaultWindowSize: 20,
+                                outlierSigmaFactor: 4,
+                                minActiveSamples: 50,
+                                staleDays: 14,
+                            }),
                         /atomic/i
                     );
                     await assert.rejects(
-                        () => recordCircuitResultAtomicAsync({
-                            name: "ag024",
-                            success: true,
-                            failureThreshold: 3,
-                            cooldownSeconds: 30,
-                            successThreshold: 2,
-                        }),
+                        () =>
+                            recordCircuitResultAtomicAsync({
+                                name: "ag024",
+                                success: true,
+                                failureThreshold: 3,
+                                cooldownSeconds: 30,
+                                successThreshold: 2,
+                            }),
                         /atomic/i
                     );
                     await assert.rejects(() => tryTransitionOpenToHalfOpenAsync("ag024", 30), /atomic/i);
@@ -1077,8 +1294,14 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
         `);
-        seedDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 100, 'active', ?)").run("q-legacy", "Legacy Q", now);
-        const insLog = seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'detect_anomaly', 1, 5, NULL, ?, ?)");
+        seedDb
+            .prepare(
+                "INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 100, 'active', ?)"
+            )
+            .run("q-legacy", "Legacy Q", now);
+        const insLog = seedDb.prepare(
+            "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'detect_anomaly', 1, 5, NULL, ?, ?)"
+        );
         for (let i = 0; i < 3; i++) insLog.run("q-legacy", now, monthKey);
         seedDb.close();
 
@@ -1131,7 +1354,10 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         try {
             const env = { ...process.env, AGENTGUARD_DB_PATH: tmpDb };
             delete env.CALL_LOG_TTL_DAYS;
-            const out = execFileSync(process.execPath, ["--import", "tsx", "-e", checkScript], { env, encoding: "utf8" });
+            const out = execFileSync(process.execPath, ["--import", "tsx", "-e", checkScript], {
+                env,
+                encoding: "utf8",
+            });
             assert.match(out, /"ok":true/);
         } finally {
             for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
@@ -1488,7 +1714,10 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
                         if (sql.includes("SELECT version FROM schema_migrations WHERE version = $1")) {
                             const hit = curVersions.has(String(values[0]));
-                            return { rows: hit ? [{ version: String(values[0]) }] : [], rowCount: hit ? 1 : 0 };
+                            return {
+                                rows: hit ? [{ version: String(values[0]) }] : [],
+                                rowCount: hit ? 1 : 0,
+                            };
                         }
                         if (sql.includes("INSERT INTO schema_migrations")) {
                             curVersions.add(String(values[0]));
@@ -1498,7 +1727,10 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                             // Deliberately yield to expose lost-update races if advisory lock was missing
                             await new Promise((r) => setTimeout(r, 2));
                             const latest = curAudits[curAudits.length - 1];
-                            return { rows: latest ? [{ entry_hash: latest.entry_hash }] : [], rowCount: latest ? 1 : 0 };
+                            return {
+                                rows: latest ? [{ entry_hash: latest.entry_hash }] : [],
+                                rowCount: latest ? 1 : 0,
+                            };
                         }
                         if (sql.includes("INSERT INTO admin_audit_logs")) {
                             auditSeq += 1;
@@ -1541,8 +1773,16 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             migrationsMod.runPostgresMigrations(runner, slowMigrations),
             migrationsMod.runPostgresMigrations(runner, slowMigrations),
         ]);
-        assert.equal(migrationLockObserved, true, "Expected runPostgresMigrations to acquire pg_advisory_xact_lock");
-        assert.equal(migrationExecutions, 1, "Concurrent migration runners must serialize so migration runs once");
+        assert.equal(
+            migrationLockObserved,
+            true,
+            "Expected runPostgresMigrations to acquire pg_advisory_xact_lock"
+        );
+        assert.equal(
+            migrationExecutions,
+            1,
+            "Concurrent migration runners must serialize so migration runs once"
+        );
         assert.equal(resA.applied.length + resB.applied.length, 1);
 
         // Mark connected without re-running POSTGRES_MIGRATIONS on mock pool, then fire 20 parallel audit writes
@@ -1562,13 +1802,21 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 })
             )
         );
-        assert.equal(auditLockObserved, true, "Expected insertAdminAuditLog to acquire pg_advisory_xact_lock");
+        assert.equal(
+            auditLockObserved,
+            true,
+            "Expected insertAdminAuditLog to acquire pg_advisory_xact_lock"
+        );
         assert.equal(auditRows.length, 20);
 
         const verifyReport = await verifyMod.verifyPostgresAuditLogChain("postgres://mock", {
             executor: concurrentPgPool,
         });
-        assert.equal(verifyReport.valid, true, `Expected valid audit chain after 20 parallel writes: ${verifyReport.reason}`);
+        assert.equal(
+            verifyReport.valid,
+            true,
+            `Expected valid audit chain after 20 parallel writes: ${verifyReport.reason}`
+        );
         assert.equal(verifyReport.checked, 20);
     });
 
@@ -1641,29 +1889,45 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         const mockPgCap: PgQueryExecutor = {
             async query(text: string, values: unknown[] = []) {
                 const sql = text.trim();
-                if (sql === "SELECT 1" || sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [{ ok: 1 }], rowCount: 1 };
+                if (sql === "SELECT 1" || sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK")
+                    return { rows: [{ ok: 1 }], rowCount: 1 };
                 if (sql.includes("FROM circuit_breakers") && sql.includes("COUNT(")) {
                     const cnt = [...pgCircuits.values()].filter((r) => r.tenant_id === values[0]).length;
                     return { rows: [{ cnt }], rowCount: 1 };
                 }
-                if (sql.includes("FROM circuit_breakers") && sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND name = $3")) {
+                if (
+                    sql.includes("FROM circuit_breakers") &&
+                    sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND name = $3")
+                ) {
                     const row = pgCircuits.get(`${values[0]}::${values[1]}::${values[2]}`);
                     return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
                 }
                 if (sql.includes("INSERT INTO circuit_breakers")) {
-                    pgCircuits.set(`${values[0]}::${values[1]}::${values[2]}`, { tenant_id: values[0], project_id: values[1], name: values[2], state: values[3] });
+                    pgCircuits.set(`${values[0]}::${values[1]}::${values[2]}`, {
+                        tenant_id: values[0],
+                        project_id: values[1],
+                        name: values[2],
+                        state: values[3],
+                    });
                     return { rows: [], rowCount: 1 };
                 }
                 if (sql.includes("FROM metric_baselines") && sql.includes("COUNT(")) {
                     const cnt = [...pgBaselines.values()].filter((r) => r.tenant_id === values[0]).length;
                     return { rows: [{ cnt }], rowCount: 1 };
                 }
-                if (sql.includes("FROM metric_baselines") && sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3")) {
+                if (
+                    sql.includes("FROM metric_baselines") &&
+                    sql.includes("WHERE tenant_id = $1 AND project_id = $2 AND metric_name = $3")
+                ) {
                     const row = pgBaselines.get(`${values[0]}::${values[1]}::${values[2]}`);
                     return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
                 }
                 if (sql.includes("INSERT INTO metric_baselines")) {
-                    pgBaselines.set(`${values[0]}::${values[1]}::${values[2]}`, { tenant_id: values[0], project_id: values[1], metric_name: values[2] });
+                    pgBaselines.set(`${values[0]}::${values[1]}::${values[2]}`, {
+                        tenant_id: values[0],
+                        project_id: values[1],
+                        metric_name: values[2],
+                    });
                     return { rows: [], rowCount: 1 };
                 }
                 if (sql.includes("INSERT INTO metric_observations")) {
@@ -1683,19 +1947,89 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         process.env.MAX_CIRCUITS_PER_TENANT = "2";
         process.env.MAX_BASELINES_PER_TENANT = "2";
         try {
-            await pgCbRepo.recordResultAtomic({ name: "pc1", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
-            await pgCbRepo.recordResultAtomic({ name: "pc2", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
-            await pgCbRepo.recordResultAtomic({ name: "pc1", success: false, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" });
+            await pgCbRepo.recordResultAtomic({
+                name: "pc1",
+                success: true,
+                failureThreshold: 5,
+                cooldownSeconds: 60,
+                successThreshold: 1,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
+            await pgCbRepo.recordResultAtomic({
+                name: "pc2",
+                success: true,
+                failureThreshold: 5,
+                cooldownSeconds: 60,
+                successThreshold: 1,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
+            await pgCbRepo.recordResultAtomic({
+                name: "pc1",
+                success: false,
+                failureThreshold: 5,
+                cooldownSeconds: 60,
+                successThreshold: 1,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
             await assert.rejects(
-                () => pgCbRepo.recordResultAtomic({ name: "pc3", success: true, failureThreshold: 5, cooldownSeconds: 60, successThreshold: 1, tenantId: "pgt1", projectId: "p1" }),
+                () =>
+                    pgCbRepo.recordResultAtomic({
+                        name: "pc3",
+                        success: true,
+                        failureThreshold: 5,
+                        cooldownSeconds: 60,
+                        successThreshold: 1,
+                        tenantId: "pgt1",
+                        projectId: "p1",
+                    }),
                 /circuit.*cap|limit|MAX_CIRCUITS_PER_TENANT/i
             );
 
-            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm1", value: 1, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
-            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm2", value: 2, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
-            await pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm1", value: 3, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" });
+            await pgMbRepo.recordAndUpdateBaselineAtomic({
+                metricName: "pm1",
+                value: 1,
+                defaultWindowSize: 20,
+                minActiveSamples: 50,
+                outlierSigmaFactor: 4,
+                staleDays: 14,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
+            await pgMbRepo.recordAndUpdateBaselineAtomic({
+                metricName: "pm2",
+                value: 2,
+                defaultWindowSize: 20,
+                minActiveSamples: 50,
+                outlierSigmaFactor: 4,
+                staleDays: 14,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
+            await pgMbRepo.recordAndUpdateBaselineAtomic({
+                metricName: "pm1",
+                value: 3,
+                defaultWindowSize: 20,
+                minActiveSamples: 50,
+                outlierSigmaFactor: 4,
+                staleDays: 14,
+                tenantId: "pgt1",
+                projectId: "p1",
+            });
             await assert.rejects(
-                () => pgMbRepo.recordAndUpdateBaselineAtomic({ metricName: "pm3", value: 4, defaultWindowSize: 20, minActiveSamples: 50, outlierSigmaFactor: 4, staleDays: 14, tenantId: "pgt1", projectId: "p1" }),
+                () =>
+                    pgMbRepo.recordAndUpdateBaselineAtomic({
+                        metricName: "pm3",
+                        value: 4,
+                        defaultWindowSize: 20,
+                        minActiveSamples: 50,
+                        outlierSigmaFactor: 4,
+                        staleDays: 14,
+                        tenantId: "pgt1",
+                        projectId: "p1",
+                    }),
                 /baseline.*cap|limit|MAX_BASELINES_PER_TENANT/i
             );
             assert.equal(pgObs.filter((o) => o.metric_name === "pm3").length, 0);
@@ -1745,9 +2079,21 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             );
         `);
         seedDb.pragma("foreign_keys = OFF");
-        seedDb.prepare("INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, 'Known', 'free', 100, 'active', ?)").run("known-t", now);
-        seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)").run("known-t", now, monthKey);
-        seedDb.prepare("INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)").run("orphan-t", now, monthKey);
+        seedDb
+            .prepare(
+                "INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, 'Known', 'free', 100, 'active', ?)"
+            )
+            .run("known-t", now);
+        seedDb
+            .prepare(
+                "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)"
+            )
+            .run("known-t", now, monthKey);
+        seedDb
+            .prepare(
+                "INSERT INTO call_logs (tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key) VALUES (?, 'p', 'prod', 'health_check', 1, 5, NULL, ?, ?)"
+            )
+            .run("orphan-t", now, monthKey);
         seedDb.close();
 
         const script = `

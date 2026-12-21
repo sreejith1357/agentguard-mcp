@@ -10,7 +10,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import { readAll, countRecords, getLineageForFailuresAsync, wasSessionEvicted, getMaxCheckpointsPerSession } from "../utils/storage.js";
+import {
+    readAll,
+    countRecords,
+    getLineageForFailuresAsync,
+    wasSessionEvicted,
+    getMaxCheckpointsPerSession,
+} from "../utils/storage.js";
 import type { CheckpointEntry } from "../types/index.js";
 
 interface GraphNode {
@@ -118,7 +124,7 @@ export function causalChainTools(server: McpServer): void {
                     .max(50)
                     .describe(
                         "UUIDs of checkpoints known to have failed or produced bad output. " +
-                        "The tool traces these back to find the root-cause candidate."
+                            "The tool traces these back to find the root-cause candidate."
                     ),
                 include_graph: z
                     .boolean()
@@ -161,13 +167,17 @@ export function causalChainTools(server: McpServer): void {
                     return buildResponse({
                         error: "SESSION_NOT_FOUND",
                         session_id,
-                        message: `No checkpoints found for session "${session_id}". ` +
+                        message:
+                            `No checkpoints found for session "${session_id}". ` +
                             "Ensure log_checkpoint was called with this session_id.",
                         timestamp: new Date().toISOString(),
                     });
                 }
 
-                const lineageCheckpoints = await getLineageForFailuresAsync(session_id, failed_checkpoint_ids);
+                const lineageCheckpoints = await getLineageForFailuresAsync(
+                    session_id,
+                    failed_checkpoint_ids
+                );
                 let allCheckpoints = lineageCheckpoints;
                 let graphTruncated = false;
 
@@ -224,10 +234,7 @@ export function causalChainTools(server: McpServer): void {
 
                     for (let depth = 0; depth < chain.length; depth++) {
                         const ancestorId = chain[depth];
-                        ancestorFrequency.set(
-                            ancestorId,
-                            (ancestorFrequency.get(ancestorId) ?? 0) + 1
-                        );
+                        ancestorFrequency.set(ancestorId, (ancestorFrequency.get(ancestorId) ?? 0) + 1);
                         ancestorMaxDepth.set(
                             ancestorId,
                             Math.max(ancestorMaxDepth.get(ancestorId) ?? -1, depth)
@@ -288,14 +295,15 @@ export function causalChainTools(server: McpServer): void {
                         timestamp: new Date().toISOString(),
                     });
                 }
-                if (unknownIds.length > 0 && (evicted || totalCheckpointsInSession >= getMaxCheckpointsPerSession())) {
+                if (
+                    unknownIds.length > 0 &&
+                    (evicted || totalCheckpointsInSession >= getMaxCheckpointsPerSession())
+                ) {
                     lineageTruncated = true;
                 }
 
                 const rootCauseCheckpoint = checkpointById.get(rootCauseId)!;
-                const confidenceScore = parseFloat(
-                    ((rootCauseFreq / knownFailIds.length) * 100).toFixed(2)
-                );
+                const confidenceScore = parseFloat(((rootCauseFreq / knownFailIds.length) * 100).toFixed(2));
 
                 const failureChain: string[] = [];
                 const failureChainSet = new Set<string>();
@@ -321,25 +329,27 @@ export function causalChainTools(server: McpServer): void {
 
                 const summaryParts: string[] = [
                     `Root-cause candidate identified: checkpoint "${rootCauseId.slice(0, 8)}…" ` +
-                    `(type: ${rootCauseCheckpoint.checkpoint_type}, ` +
-                    `convergence: ${confidenceScore}% across ${knownFailIds.length} failure(s)).`,
+                        `(type: ${rootCauseCheckpoint.checkpoint_type}, ` +
+                        `convergence: ${confidenceScore}% across ${knownFailIds.length} failure(s)).`,
                 ];
 
                 if (distinctRoots.size > 1) {
                     summaryParts.push(
                         `${distinctRoots.size} disconnected failure chains detected. ` +
-                        `The most common root was selected; other roots: ` +
-                        [...distinctRoots]
-                            .filter((id) => id !== rootCauseId)
-                            .map((id) => `"${id.slice(0, 8)}…"`)
-                            .join(", ") + "."
+                            `The most common root was selected; other roots: ` +
+                            [...distinctRoots]
+                                .filter((id) => id !== rootCauseId)
+                                .map((id) => `"${id.slice(0, 8)}…"`)
+                                .join(", ") +
+                            "."
                     );
                 }
 
                 if (cyclesFound.size > 0) {
                     summaryParts.push(
                         `⚠️ Circular parent references detected and broken at: ` +
-                        [...cyclesFound].map((id) => `"${id.slice(0, 8)}…"`).join(", ") + "."
+                            [...cyclesFound].map((id) => `"${id.slice(0, 8)}…"`).join(", ") +
+                            "."
                     );
                 }
 
@@ -363,9 +373,7 @@ export function causalChainTools(server: McpServer): void {
                     );
                 }
 
-                const downstreamImpact = include_downstream
-                    ? downstreamBFS(rootCauseId, graph)
-                    : undefined;
+                const downstreamImpact = include_downstream ? downstreamBFS(rootCauseId, graph) : undefined;
 
                 let graphOutput: Record<string, unknown> | undefined;
                 if (include_graph) {

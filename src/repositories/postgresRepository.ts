@@ -48,7 +48,12 @@ import { parseEnvInt } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { resolveTenantScope } from "../utils/auth.js";
-import { CheckpointLimitError, MAX_CHECKPOINTS, getMaxCheckpointsPerSession, recordSessionEviction } from "../utils/storage.js";
+import {
+    CheckpointLimitError,
+    MAX_CHECKPOINTS,
+    getMaxCheckpointsPerSession,
+    recordSessionEviction,
+} from "../utils/storage.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { runPostgresMigrations, type PostgresMigration } from "../db/migrations.js";
@@ -65,13 +70,19 @@ interface PgTimedCacheEntry<T> {
 }
 
 export interface PgClientExecutor {
-    query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
+    query<R extends QueryResultRow = any>(
+        text: string,
+        values?: unknown[]
+    ): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
     release(): void;
 }
 
 /** Minimal structural interface compatible with `pg.Pool` (and test mocks). */
 export interface PgQueryExecutor {
-    query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
+    query<R extends QueryResultRow = any>(
+        text: string,
+        values?: unknown[]
+    ): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
     connect?(): Promise<PgClientExecutor>;
     end?(): Promise<void>;
 }
@@ -308,7 +319,8 @@ CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
 export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     {
         version: "001_legacy_tenant_backfill",
-        description: "Upgrade legacy single-tenant PostgreSQL circuit_breakers and metric_baselines via copy-and-rename preserving rows",
+        description:
+            "Upgrade legacy single-tenant PostgreSQL circuit_breakers and metric_baselines via copy-and-rename preserving rows",
         async up(exec) {
             const cbColsRes = await exec.query<{ column_name: string }>(
                 `SELECT column_name FROM information_schema.columns WHERE table_name = $1`,
@@ -417,14 +429,16 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.0",
-        description: "Enterprise control plane PostgreSQL schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
+        description:
+            "Enterprise control plane PostgreSQL schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
         async up(exec) {
             await exec.query(POSTGRES_SCHEMA_SQL);
         },
     },
     {
         version: "3.2.1_tenant_foreign_keys",
-        description: "Ensure tenant_id ON DELETE CASCADE foreign keys exist across all tenant-owned PostgreSQL tables",
+        description:
+            "Ensure tenant_id ON DELETE CASCADE foreign keys exist across all tenant-owned PostgreSQL tables",
         async up(exec) {
             const targetTables = [
                 "session_checkpoints",
@@ -471,7 +485,8 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.2_encrypt_webhook_secrets",
-        description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
+        description:
+            "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         async up(exec) {
             if (hasWebhookEncryptionKey()) {
                 await migrateWebhookSecretsPostgres(exec);
@@ -480,22 +495,30 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.3_sliding_outlier_window",
-        description: "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
+        description:
+            "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
         async up(exec) {
-            await exec.query(`ALTER TABLE metric_baselines ADD COLUMN IF NOT EXISTS outlier_window TEXT NOT NULL DEFAULT ''`);
+            await exec.query(
+                `ALTER TABLE metric_baselines ADD COLUMN IF NOT EXISTS outlier_window TEXT NOT NULL DEFAULT ''`
+            );
         },
     },
     {
         version: "3.2.4_audit_log_hash_chain",
         description: "Add SHA-256 prev_hash/entry_hash chaining columns to admin_audit_logs",
         async up(exec) {
-            await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`);
-            await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`);
+            await exec.query(
+                `ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT ''`
+            );
+            await exec.query(
+                `ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS entry_hash TEXT NOT NULL DEFAULT ''`
+            );
         },
     },
     {
         version: "3.2.5_audit_chain_checkpoints",
-        description: "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
+        description:
+            "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
         async up(exec) {
             await exec.query(`
                 CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
@@ -514,7 +537,8 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.6_tenant_monthly_quotas",
-        description: "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
+        description:
+            "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
         async up(exec) {
             await exec.query(`
                 CREATE TABLE IF NOT EXISTS tenant_monthly_quotas (
@@ -543,7 +567,8 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.7_metric_obs_trim_index",
-        description: "Add covering (tenant_id, project_id, metric_name, id) index on metric_observations to eliminate sort during cap trimming",
+        description:
+            "Add covering (tenant_id, project_id, metric_name, id) index on metric_observations to eliminate sort during cap trimming",
         async up(exec) {
             await exec.query(`
                 CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_metric_id
@@ -553,7 +578,8 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
     {
         version: "3.2.8_call_log_hourly_rollup",
-        description: "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
+        description:
+            "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
         async up(exec) {
             await exec.query(`
                 CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
@@ -566,8 +592,12 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
                     PRIMARY KEY (tenant_id, tool_name, hour)
                 )
             `);
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_hour ON call_log_hourly_rollup(hour)`);
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour)`);
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_hour ON call_log_hourly_rollup(hour)`
+            );
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_call_log_rollup_tenant_hour ON call_log_hourly_rollup(tenant_id, hour)`
+            );
             await exec.query(`
                 INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
                 SELECT DISTINCT tenant_id, tenant_id, 'free', 1000, 'suspended', '${new Date().toISOString()}'
@@ -598,29 +628,42 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         version: "3.2.9_quota_month_index",
         description: "Add month_key index on tenant_monthly_quotas for indexed >13-month retention pruning",
         async up(exec) {
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key)`);
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_tenant_monthly_quotas_month ON tenant_monthly_quotas(month_key)`
+            );
         },
     },
     {
         version: "3.3.0_per_tenant_caps_indexes",
-        description: "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
+        description:
+            "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
         async up(exec) {
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_created ON session_checkpoints (tenant_id, created_at)`);
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_id ON metric_observations (tenant_id, id)`);
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant_id ON call_logs (tenant_id, id)`);
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_checkpoints_tenant_created ON session_checkpoints (tenant_id, created_at)`
+            );
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_metric_obs_tenant_id ON metric_observations (tenant_id, id)`
+            );
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_call_logs_tenant_id ON call_logs (tenant_id, id)`
+            );
         },
     },
     {
         version: "3.3.1_pg_audit_chain_seq",
-        description: "Add monotonic chain_seq BIGSERIAL column to admin_audit_logs for concurrent hash chain ordering",
+        description:
+            "Add monotonic chain_seq BIGSERIAL column to admin_audit_logs for concurrent hash chain ordering",
         async up(exec) {
             await exec.query(`ALTER TABLE admin_audit_logs ADD COLUMN IF NOT EXISTS chain_seq BIGSERIAL`);
-            await exec.query(`CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_chain_seq ON admin_audit_logs(chain_seq DESC)`);
+            await exec.query(
+                `CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_chain_seq ON admin_audit_logs(chain_seq DESC)`
+            );
         },
     },
     {
         version: "3.3.2_reencrypt_webhook_secrets_aad",
-        description: "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
+        description:
+            "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
         async up(exec) {
             if (hasWebhookEncryptionKey()) {
                 await migrateWebhookSecretsPostgres(exec);
@@ -652,7 +695,7 @@ export class PostgresConnectionPool {
             const useSsl =
                 process.env.DATABASE_SSL === "true" ||
                 (sslMode !== "" && sslMode !== "disable") ||
-                (/sslmode=(require|verify-ca|verify-full|no-verify)/i.test(this.connectionString));
+                /sslmode=(require|verify-ca|verify-full|no-verify)/i.test(this.connectionString);
 
             const config: PoolConfig = {
                 connectionString: this.connectionString,
@@ -663,12 +706,12 @@ export class PostgresConnectionPool {
                 query_timeout: parseEnvInt("PG_QUERY_TIMEOUT_MS", 15_000, 500, 300_000),
                 ...(useSsl
                     ? {
-                        ssl: {
-                            rejectUnauthorized:
-                                process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" &&
-                                sslMode !== "no-verify",
-                        },
-                    }
+                          ssl: {
+                              rejectUnauthorized:
+                                  process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" &&
+                                  sslMode !== "no-verify",
+                          },
+                      }
                     : {}),
             };
             const pgPool = new Pool(config);
@@ -681,11 +724,17 @@ export class PostgresConnectionPool {
         }
     }
 
-    async queryDirect<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<{ rows: R[]; rowCount?: number | null }> {
+    async queryDirect<R extends QueryResultRow = any>(
+        text: string,
+        values?: unknown[]
+    ): Promise<{ rows: R[]; rowCount?: number | null }> {
         return this.pool.query<R>(text, values);
     }
 
-    async query<R extends QueryResultRow = any>(text: string, values?: unknown[]): Promise<{ rows: R[]; rowCount?: number | null }> {
+    async query<R extends QueryResultRow = any>(
+        text: string,
+        values?: unknown[]
+    ): Promise<{ rows: R[]; rowCount?: number | null }> {
         if (!this.connected) {
             const ok = await this.connect();
             if (!ok) {
@@ -699,7 +748,9 @@ export class PostgresConnectionPool {
         return typeof this.pool.connect === "function";
     }
 
-    async runInTransactionDirect<T>(fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>): Promise<T> {
+    async runInTransactionDirect<T>(
+        fn: (executor: Pick<PgQueryExecutor, "query">) => Promise<T>
+    ): Promise<T> {
         if (typeof this.pool.connect === "function") {
             const client = await this.pool.connect();
             try {
@@ -708,7 +759,7 @@ export class PostgresConnectionPool {
                 await client.query("COMMIT");
                 return result;
             } catch (err) {
-                await client.query("ROLLBACK").catch(() => { });
+                await client.query("ROLLBACK").catch(() => {});
                 throw err;
             } finally {
                 client.release();
@@ -805,7 +856,7 @@ export class PostgresConnectionPool {
 export class PostgresCircuitBreakerRepository implements ICircuitBreakerRepository {
     private cache = new Map<string, PgTimedCacheEntry<CircuitRow>>();
 
-    constructor(private pool: PostgresConnectionPool) { }
+    constructor(private pool: PostgresConnectionPool) {}
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -862,7 +913,12 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
         return row;
     }
 
-    async upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): Promise<void> {
+    async upsert(
+        name: string,
+        data: Partial<CircuitRow>,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, name);
         const now = new Date().toISOString();
@@ -1216,7 +1272,7 @@ export class PostgresCircuitBreakerRepository implements ICircuitBreakerReposito
 export class PostgresBaselineRepository implements IBaselineRepository {
     private cache = new Map<string, PgTimedCacheEntry<BaselineRow>>();
 
-    constructor(private pool: PostgresConnectionPool) { }
+    constructor(private pool: PostgresConnectionPool) {}
 
     private getCacheKey(tid: string, pid: string, name: string): string {
         return `${tid}:${pid}:${name}`;
@@ -1251,7 +1307,12 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         this.cache.clear();
     }
 
-    async recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): Promise<void> {
+    async recordObservation(
+        metricName: string,
+        value: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const cap = parseEnvInt("MAX_OBSERVATIONS_PER_METRIC", 1000, 1);
         const tenantCap = parseEnvInt("MAX_OBSERVATIONS_PER_TENANT", 5000, 1);
@@ -1302,7 +1363,12 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         return row;
     }
 
-    async upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): Promise<void> {
+    async upsert(
+        metricName: string,
+        data: Partial<BaselineRow>,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
         const now = new Date().toISOString();
@@ -1384,7 +1450,9 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         this.setCached(key, merged);
     }
 
-    async recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> {
+    async recordAndUpdateBaselineAtomic(
+        params: AtomicBaselineUpdateParams
+    ): Promise<AtomicBaselineUpdateResult> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(params.tenantId, params.projectId);
         const key = this.getCacheKey(tid, pid, params.metricName);
 
@@ -1481,7 +1549,12 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         return result;
     }
 
-    async reset(metricName: string, hardDelete: boolean = false, tenantId?: string, projectId?: string): Promise<void> {
+    async reset(
+        metricName: string,
+        hardDelete: boolean = false,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
@@ -1520,7 +1593,12 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         }
     }
 
-    async getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): Promise<ObservationRow[]> {
+    async getRecentObservations(
+        metricName: string,
+        limit: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<ObservationRow[]> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<ObservationRow>(
@@ -1546,7 +1624,10 @@ export class PostgresBaselineRepository implements IBaselineRepository {
         return Number(res.rows[0]?.count ?? 0);
     }
 
-    async getStats(tenantId?: string, projectId?: string): Promise<{ total_metrics_tracked: number; confident_baselines: number }> {
+    async getStats(
+        tenantId?: string,
+        projectId?: string
+    ): Promise<{ total_metrics_tracked: number; confident_baselines: number }> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<{ total: string | number; confident: string | number | null }>(
@@ -1599,10 +1680,18 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
     let tags: string[] | undefined;
 
     if (row.metadata_json) {
-        try { metadata = JSON.parse(row.metadata_json); } catch { /* ignore */ }
+        try {
+            metadata = JSON.parse(row.metadata_json);
+        } catch {
+            /* ignore */
+        }
     }
     if (row.tags_json) {
-        try { tags = JSON.parse(row.tags_json); } catch { /* ignore */ }
+        try {
+            tags = JSON.parse(row.tags_json);
+        } catch {
+            /* ignore */
+        }
     }
     const parentEvicted = parsePgParentEvicted(row.payload_json);
 
@@ -1622,9 +1711,14 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
 }
 
 export class PostgresCausalTraceRepository implements ICausalTraceRepository {
-    constructor(private pool: PostgresConnectionPool) { }
+    constructor(private pool: PostgresConnectionPool) {}
 
-    async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
+    async append<T extends object>(
+        sessionId: string,
+        record: T,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
@@ -1680,7 +1774,9 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
                         try {
                             const parsed = JSON.parse(child.payload_json);
                             if (parsed && typeof parsed === "object") payloadObj = parsed;
-                        } catch { /* ignore */ }
+                        } catch {
+                            /* ignore */
+                        }
                     }
                     payloadObj.parent_evicted = true;
                     await exec.query(
@@ -1689,10 +1785,9 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
                     );
                 }
 
-                await exec.query(
-                    `DELETE FROM session_checkpoints WHERE checkpoint_id = ANY($1::text[])`,
-                    [evictedIds]
-                );
+                await exec.query(`DELETE FROM session_checkpoints WHERE checkpoint_id = ANY($1::text[])`, [
+                    evictedIds,
+                ]);
                 recordSessionEviction(tid, pid, sessionId);
             };
 
@@ -1705,7 +1800,11 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             );
             let remaining = Number(tenantCountRes.rows[0]?.count ?? 0);
             if (remaining > tenantCap) {
-                const sessRes = await exec.query<{ project_id: string; session_id: string; cnt: string | number }>(
+                const sessRes = await exec.query<{
+                    project_id: string;
+                    session_id: string;
+                    cnt: string | number;
+                }>(
                     `SELECT project_id, session_id, COUNT(*)::int AS cnt
                      FROM session_checkpoints
                      WHERE tenant_id = $1
@@ -1732,7 +1831,11 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         });
     }
 
-    async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
+    async readAll<T = CheckpointEntry>(
+        sessionId: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<T[]> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const res = await this.pool.query<PgCheckpointRow>(
@@ -1825,7 +1928,12 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         };
     }
 
-    async getLineageForFailures(sessionId: string, failedCheckpointIds: string[], tenantId?: string, projectId?: string): Promise<CheckpointEntry[]> {
+    async getLineageForFailures(
+        sessionId: string,
+        failedCheckpointIds: string[],
+        tenantId?: string,
+        projectId?: string
+    ): Promise<CheckpointEntry[]> {
         if (failedCheckpointIds.length === 0) return [];
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
@@ -1848,7 +1956,12 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
             ORDER BY c.created_at ASC
         `;
 
-        const res = await this.pool.query<PgCheckpointRow>(query, [tid, pid, sessionId, ...failedCheckpointIds]);
+        const res = await this.pool.query<PgCheckpointRow>(query, [
+            tid,
+            pid,
+            sessionId,
+            ...failedCheckpointIds,
+        ]);
         return res.rows.map(mapPgRowToEntry);
     }
 
@@ -1863,10 +1976,16 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         return Number(res.rows[0]?.count ?? 0);
     }
 
-    async getStats(tenantId?: string, projectId?: string): Promise<{ total_sessions: number; total_checkpoints: number }> {
+    async getStats(
+        tenantId?: string,
+        projectId?: string
+    ): Promise<{ total_sessions: number; total_checkpoints: number }> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
-        const res = await this.pool.query<{ total_sessions: string | number; total_checkpoints: string | number }>(
+        const res = await this.pool.query<{
+            total_sessions: string | number;
+            total_checkpoints: string | number;
+        }>(
             `SELECT COUNT(DISTINCT session_id)::int AS total_sessions, COUNT(*)::int AS total_checkpoints
              FROM session_checkpoints
              WHERE tenant_id = $1 AND project_id = $2`,
@@ -1890,7 +2009,7 @@ function computePgPercentile(sorted: number[], p: number): number {
 }
 
 export class PostgresControlPlaneRepository implements IControlPlaneRepository {
-    constructor(private pool: PostgresConnectionPool) { }
+    constructor(private pool: PostgresConnectionPool) {}
 
     async verifyApiKeyByHash(keyHash: string): Promise<ControlPlaneVerifiedKey | null> {
         const res = await this.pool.query<ControlPlaneVerifiedKey>(
@@ -1906,7 +2025,9 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     async touchApiKeyLastUsed(keyId: string, usedAt: string): Promise<void> {
         try {
             await this.pool.query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [usedAt, keyId]);
-        } catch { /* non-fatal */ }
+        } catch {
+            /* non-fatal */
+        }
     }
 
     async insertApiKey(record: {
@@ -1939,14 +2060,14 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const res =
             tenant_id && tenant_id !== "all"
                 ? await this.pool.query<any>(
-                    `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
-                    [tenant_id]
-                )
+                      [tenant_id]
+                  )
                 : await this.pool.query<any>(
-                    `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
+                      `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys ORDER BY created_at DESC`
-                );
+                  );
 
         return res.rows.map((r) => ({
             id: r.id,
@@ -1992,7 +2113,15 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 email = COALESCE(EXCLUDED.email, tenants.email),
                 notes = COALESCE(EXCLUDED.notes, tenants.notes)
              RETURNING *`,
-            [record.tenant_id, record.name, record.plan, record.monthly_quota, record.created_at, record.email, record.notes]
+            [
+                record.tenant_id,
+                record.name,
+                record.plan,
+                record.monthly_quota,
+                record.created_at,
+                record.email,
+                record.notes,
+            ]
         );
         const row = res.rows[0];
         return {
@@ -2050,8 +2179,13 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             await exec.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM tenant_monthly_quotas WHERE tenant_id = $1`, [tenant_id]);
-            await exec.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [tenant_id, `__quota:${tenant_id}:%`]);
-            const res = await exec.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [tenant_id]);
+            await exec.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [
+                tenant_id,
+                `__quota:${tenant_id}:%`,
+            ]);
+            const res = await exec.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [
+                tenant_id,
+            ]);
             return (res.rowCount ?? res.rows.length) > 0;
         });
     }
@@ -2165,7 +2299,9 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     async clearRateLimitBuckets(): Promise<void> {
         try {
             await this.pool.query(`DELETE FROM rate_limit_buckets`);
-        } catch { /* ignore */ }
+        } catch {
+            /* ignore */
+        }
     }
 
     async insertCallLog(entry: ControlPlaneCallLogInput): Promise<void> {
@@ -2270,7 +2406,10 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 `SELECT SUBSTRING(hour FROM 1 FOR 10) AS date, SUM(calls)::int AS count FROM call_log_hourly_rollup ${rollupWhere} GROUP BY SUBSTRING(hour FROM 1 FOR 10) ORDER BY date ASC`,
                 rollupParams
             );
-            const rawBoundsRes = await this.pool.query<{ first_call_at: string | null; last_call_at: string | null }>(
+            const rawBoundsRes = await this.pool.query<{
+                first_call_at: string | null;
+                last_call_at: string | null;
+            }>(
                 `SELECT MIN(called_at) AS first_call_at, MAX(called_at) AS last_call_at FROM call_logs ${rawWhere}`,
                 rawParams
             );
@@ -2289,7 +2428,10 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 total_calls: totalCalls,
                 successful_calls: successfulCalls,
                 failed_calls: failedCalls,
-                calls_by_tool: byToolRes.rows.map((r) => ({ tool_name: r.tool_name, count: Number(r.count) })),
+                calls_by_tool: byToolRes.rows.map((r) => ({
+                    tool_name: r.tool_name,
+                    count: Number(r.count),
+                })),
                 avg_response_time_ms: avgResponseTimeMs,
                 p50_response_time_ms: computePgPercentile(latencies, 50),
                 p95_response_time_ms: computePgPercentile(latencies, 95),
@@ -2337,11 +2479,16 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         }
     }
 
-    async getMonthlyUsageSummary(month_key: string): Promise<{ total_calls_this_month: number; active_tenants_this_month: number }> {
+    async getMonthlyUsageSummary(
+        month_key: string
+    ): Promise<{ total_calls_this_month: number; active_tenants_this_month: number }> {
         const hourStart = `${month_key}-01T00`;
         const hourEnd = `${month_key}-31T23`;
         try {
-            const res = await this.pool.query<{ total_calls_this_month: string | number; active_tenants_this_month: string | number }>(
+            const res = await this.pool.query<{
+                total_calls_this_month: string | number;
+                active_tenants_this_month: string | number;
+            }>(
                 `SELECT COALESCE(SUM(calls), 0)::int AS total_calls_this_month, COUNT(DISTINCT tenant_id)::int AS active_tenants_this_month FROM call_log_hourly_rollup WHERE hour >= $1 AND hour <= $2`,
                 [hourStart, hourEnd]
             );
@@ -2373,7 +2520,10 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         try {
             const res =
                 tenant_id && tenant_id !== "all"
-                    ? await this.pool.query<any>(`SELECT * FROM webhooks WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant_id])
+                    ? await this.pool.query<any>(
+                          `SELECT * FROM webhooks WHERE tenant_id = $1 ORDER BY created_at DESC`,
+                          [tenant_id]
+                      )
                     : await this.pool.query<any>(`SELECT * FROM webhooks ORDER BY created_at DESC`);
             return res.rows.map((r) => ({
                 id: r.id,
@@ -2415,16 +2565,27 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                     record.delivered_at,
                 ]
             );
-        } catch { /* non-fatal */ }
+        } catch {
+            /* non-fatal */
+        }
     }
 
-    async listWebhookDeliveries(tenant_id?: string, limit: number = 50): Promise<ControlPlaneWebhookDelivery[]> {
+    async listWebhookDeliveries(
+        tenant_id?: string,
+        limit: number = 50
+    ): Promise<ControlPlaneWebhookDelivery[]> {
         const safeLimit = Math.min(Math.max(Number.isFinite(limit) ? Math.trunc(limit) : 50, 1), 1000);
         try {
             const res =
                 tenant_id && tenant_id !== "all"
-                    ? await this.pool.query<any>(`SELECT * FROM webhook_deliveries WHERE tenant_id = $1 ORDER BY delivered_at DESC LIMIT $2`, [tenant_id, safeLimit])
-                    : await this.pool.query<any>(`SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT $1`, [safeLimit]);
+                    ? await this.pool.query<any>(
+                          `SELECT * FROM webhook_deliveries WHERE tenant_id = $1 ORDER BY delivered_at DESC LIMIT $2`,
+                          [tenant_id, safeLimit]
+                      )
+                    : await this.pool.query<any>(
+                          `SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT $1`,
+                          [safeLimit]
+                      );
             return res.rows.map((r) => ({
                 id: r.id,
                 webhook_id: r.webhook_id,
@@ -2450,10 +2611,13 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 );
                 const cpRes = !lastRes.rows[0]
                     ? await exec.query<{ last_pruned_entry_hash: string }>(
-                        `SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'`
-                    )
+                          `SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'`
+                      )
                     : null;
-                const prevHash = lastRes.rows[0]?.entry_hash || cpRes?.rows[0]?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
+                const prevHash =
+                    lastRes.rows[0]?.entry_hash ||
+                    cpRes?.rows[0]?.last_pruned_entry_hash ||
+                    AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);
                 record.prev_hash = prevHash;
                 record.entry_hash = entryHash;
@@ -2477,7 +2641,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         }
     }
 
-    async listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): Promise<ControlPlaneAuditLog[]> {
+    async listAdminAuditLogs(opts: {
+        limit: number;
+        action?: string;
+        tenant_id?: string;
+        since?: string;
+    }): Promise<ControlPlaneAuditLog[]> {
         try {
             let sql = `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE 1=1`;
             const params: unknown[] = [];
@@ -2494,7 +2663,10 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 sql += ` AND created_at >= $${idx++}`;
                 params.push(opts.since);
             }
-            const safeLimit = Math.min(Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1), 1000);
+            const safeLimit = Math.min(
+                Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1),
+                1000
+            );
             sql += ` ORDER BY created_at DESC LIMIT $${idx}`;
             params.push(safeLimit);
             const res = await this.pool.query<ControlPlaneAuditLog>(sql, params);
@@ -2517,7 +2689,11 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
         const quotaCutoff = cutoffs.quotaCutoffMonth || computeQuotaCutoffMonth();
         const batchSize = 5000;
-        const deleteBatched = async (table: string, predicateSql: string, cutoff: string | number): Promise<number> => {
+        const deleteBatched = async (
+            table: string,
+            predicateSql: string,
+            cutoff: string | number
+        ): Promise<number> => {
             let total = 0;
             while (true) {
                 const res = await this.pool.query(
@@ -2540,14 +2716,42 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             resolveAuditCheckpointKey({ requiredInProduction: true });
         }
 
-        const deletedCheckpoints = await deleteBatched("session_checkpoints", "created_at < $1", cutoffs.sessionCutoff);
-        const deletedObservations = await deleteBatched("metric_observations", "recorded_at < $1", cutoffs.sessionCutoff);
+        const deletedCheckpoints = await deleteBatched(
+            "session_checkpoints",
+            "created_at < $1",
+            cutoffs.sessionCutoff
+        );
+        const deletedObservations = await deleteBatched(
+            "metric_observations",
+            "recorded_at < $1",
+            cutoffs.sessionCutoff
+        );
         const deletedCallLogs = await deleteBatched("call_logs", "called_at < $1", cutoffs.callLogCutoff);
-        const deletedCallLogRollups = await deleteBatched("call_log_hourly_rollup", "hour < $1", rollupCutoff);
-        const deletedQuotaMonths = await deleteBatched("tenant_monthly_quotas", "month_key < $1", quotaCutoff);
-        const deletedAuditLogs = await deleteBatched("admin_audit_logs", "created_at < $1", cutoffs.auditCutoff);
-        const deletedWebhookDeliveries = await deleteBatched("webhook_deliveries", "delivered_at < $1", cutoffs.sessionCutoff);
-        const deletedRateBuckets = await deleteBatched("rate_limit_buckets", "window_start < $1", cutoffs.rateBucketCutoffMs);
+        const deletedCallLogRollups = await deleteBatched(
+            "call_log_hourly_rollup",
+            "hour < $1",
+            rollupCutoff
+        );
+        const deletedQuotaMonths = await deleteBatched(
+            "tenant_monthly_quotas",
+            "month_key < $1",
+            quotaCutoff
+        );
+        const deletedAuditLogs = await deleteBatched(
+            "admin_audit_logs",
+            "created_at < $1",
+            cutoffs.auditCutoff
+        );
+        const deletedWebhookDeliveries = await deleteBatched(
+            "webhook_deliveries",
+            "delivered_at < $1",
+            cutoffs.sessionCutoff
+        );
+        const deletedRateBuckets = await deleteBatched(
+            "rate_limit_buckets",
+            "window_start < $1",
+            cutoffs.rateBucketCutoffMs
+        );
 
         if (deletedAuditLogs > 0 && lastPrunedAudit) {
             const cpRes = await this.pool.query<AuditChainCheckpoint>(

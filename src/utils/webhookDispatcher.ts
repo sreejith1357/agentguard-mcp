@@ -14,6 +14,7 @@ import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneWebhookRow } from "../repositories/interfaces.js";
 import { encryptWebhookSecret, decryptWebhookSecret } from "./webhookCrypto.js";
 import { parseEnvInt } from "./validation.js";
+import { PACKAGE_VERSION } from "./version.js";
 import {
     getSSRFBlockCategory,
     getAllowedOutboundPorts,
@@ -65,7 +66,9 @@ export function validateWebhookUrl(urlStr: string, allowedPorts?: number[]): URL
     }
 
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error(`Webhook protocol "${parsed.protocol}" is not allowed. Only http: and https: are permitted.`);
+        throw new Error(
+            `Webhook protocol "${parsed.protocol}" is not allowed. Only http: and https: are permitted.`
+        );
     }
 
     const blockedCategory = getSSRFBlockCategory(parsed.hostname);
@@ -150,7 +153,11 @@ export function createWebhook(params: { tenant_id: string; url: string; events?:
     };
 }
 
-export async function createWebhookAsync(params: { tenant_id: string; url: string; events?: string[] }): Promise<WebhookRecord> {
+export async function createWebhookAsync(params: {
+    tenant_id: string;
+    url: string;
+    events?: string[];
+}): Promise<WebhookRecord> {
     const parsed = validateWebhookUrl(params.url);
     await resolveAndValidateTarget(parsed.hostname);
     const events = validateWebhookEvents(params.events);
@@ -189,7 +196,10 @@ export function listWebhooks(tenant_id?: string, includeSecrets: boolean = false
     }
 }
 
-export async function listWebhooksAsync(tenant_id?: string, includeSecrets: boolean = false): Promise<WebhookRecord[]> {
+export async function listWebhooksAsync(
+    tenant_id?: string,
+    includeSecrets: boolean = false
+): Promise<WebhookRecord[]> {
     try {
         const rows = await getControlPlaneRepository().listWebhooks(tenant_id);
         return rows.map((r) => mapWebhookRow(r, includeSecrets));
@@ -232,7 +242,10 @@ export function listWebhookDeliveries(tenant_id?: string, limit: number = 50): W
     }
 }
 
-export async function listWebhookDeliveriesAsync(tenant_id?: string, limit: number = 50): Promise<WebhookDeliveryRecord[]> {
+export async function listWebhookDeliveriesAsync(
+    tenant_id?: string,
+    limit: number = 50
+): Promise<WebhookDeliveryRecord[]> {
     try {
         return await getControlPlaneRepository().listWebhookDeliveries(tenant_id, clampDeliveryLimit(limit));
     } catch {
@@ -342,7 +355,10 @@ export function verifyWebhookSignature(
     if (!parts.v1) return false;
     if (hasTimestamp) {
         if (!timestampValid) return false;
-        const expectedTimestampedV1 = crypto.createHmac("sha256", plainSecret).update(`${tStr}.${body}`).digest("hex");
+        const expectedTimestampedV1 = crypto
+            .createHmac("sha256", plainSecret)
+            .update(`${tStr}.${body}`)
+            .digest("hex");
         if (compareHex(parts.v1, expectedTimestampedV1)) return true;
         const expectedBodyOnlyV1 = crypto.createHmac("sha256", plainSecret).update(body).digest("hex");
         return compareHex(parts.v1, expectedBodyOnlyV1);
@@ -358,7 +374,7 @@ export function verifyWebhookSignature(
 export async function deliverWebhookWithRetry(
     wh: WebhookRecord,
     event: WebhookEvent,
-    payload: Record<string, any>,
+    payload: Record<string, unknown>,
     options: WebhookDispatchOptions = {}
 ): Promise<boolean> {
     const maxRetries = options.maxRetries ?? 3;
@@ -375,7 +391,10 @@ export async function deliverWebhookWithRetry(
     });
     const signingSecret = decryptWebhookSecret(wh.secret, wh.id);
     const includeLegacyV1 = (process.env.WEBHOOK_SIGNATURE_V1 || "true").trim().toLowerCase() !== "false";
-    const signatureV2 = crypto.createHmac("sha256", signingSecret).update(`${timestampSec}.${body}`).digest("hex");
+    const signatureV2 = crypto
+        .createHmac("sha256", signingSecret)
+        .update(`${timestampSec}.${body}`)
+        .digest("hex");
     const signatureV1 = includeLegacyV1
         ? crypto.createHmac("sha256", signingSecret).update(body).digest("hex")
         : null;
@@ -389,7 +408,7 @@ export async function deliverWebhookWithRetry(
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
-                    "User-Agent": "AgentGuard-MCP-Webhook/4.0.0",
+                    "User-Agent": `AgentGuard-MCP-Webhook/${PACKAGE_VERSION}`,
                     "X-AgentGuard-Event": event,
                     "X-AgentGuard-Event-Id": eventId,
                     "X-AgentGuard-Delivery": `${wh.id}:${attempt}`,
@@ -599,7 +618,7 @@ export function resetWebhookDispatchStats(): void {
  * (default per-tenant concurrency cap: 5; default bounded queue: 1,000, dropping overflow).
  */
 export function dispatchWebhookEvent(
-    params: { tenant_id: string; event: WebhookEvent; payload: Record<string, any> },
+    params: { tenant_id: string; event: WebhookEvent; payload: Record<string, unknown> },
     options: WebhookDispatchOptions = {}
 ): void {
     const maxQueue = getWebhookQueueMaxSize();

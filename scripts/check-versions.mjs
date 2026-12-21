@@ -120,14 +120,21 @@ function main() {
             "python test_sdk"
         )
     );
-    addCheck(
-        "src/index.ts#SERVER_VERSION",
-        extractMatch(
-            path.join(rootDir, "src/index.ts"),
-            /SERVER_VERSION\s*=\s*["']([^"']+)["']/,
-            "SERVER_VERSION"
-        )
-    );
+    const indexSrcPath = path.join(rootDir, "src/index.ts");
+    const indexSrc = fs.readFileSync(indexSrcPath, "utf8");
+    const derivedVersionMatch = indexSrc.match(/SERVER_VERSION\s*=\s*PACKAGE_VERSION\b/);
+    if (derivedVersionMatch) {
+        addCheck("src/index.ts#SERVER_VERSION (PACKAGE_VERSION)", expected);
+    } else {
+        addCheck(
+            "src/index.ts#SERVER_VERSION",
+            extractMatch(
+                indexSrcPath,
+                /SERVER_VERSION\s*=\s*["']([^"']+)["']/,
+                "SERVER_VERSION"
+            )
+        );
+    }
     addCheck(
         "public/admin.html#title",
         extractMatch(

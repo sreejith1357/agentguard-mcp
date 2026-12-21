@@ -103,7 +103,8 @@ describe("Unified SQLite Storage & CTE Lineage", () => {
                     tags: ["critical", "failure"],
                     created_at: "2026-01-01T10:10:00.000Z",
                 });
-            }));
+            })
+        );
 
         it("filters history by checkpoint_type", () =>
             tenantContextStorage.run(TEST_TENANT, () => {
@@ -165,7 +166,8 @@ describe("Unified SQLite Storage & CTE Lineage", () => {
                     content: "Leaf error checkpoint",
                     created_at: "2026-01-01T12:02:00.000Z",
                 });
-            }));
+            })
+        );
 
         it("traces full ancestor lineage recursively in SQLite using CTEs", () =>
             tenantContextStorage.run(TEST_TENANT, () => {

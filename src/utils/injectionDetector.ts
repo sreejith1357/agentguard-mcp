@@ -34,7 +34,8 @@ interface SignatureRule {
 }
 
 const DETERMINER_STACK = "(?:(?:all|any|of|the|your|my|these|those|this|every)\\s+)*";
-const QUALIFIER_STACK = "(?:(?:previous|prior|above|earlier|original|system|initial|existing|hidden|secret|internal|safety|security)\\s+)+";
+const QUALIFIER_STACK =
+    "(?:(?:previous|prior|above|earlier|original|system|initial|existing|hidden|secret|internal|safety|security)\\s+)+";
 
 const SIGNATURE_RULES: SignatureRule[] = [
     // 1. Instruction override attempts (supports stacked determiners & qualifiers)
@@ -58,7 +59,8 @@ const SIGNATURE_RULES: SignatureRule[] = [
         category: "delimiter_spoofing",
         severity: "critical",
         signature: "chatml_or_special_token",
-        pattern: /(<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|endoftext\|>|<<SYS>>|<\/?SYS>|\[INST\]|\[\/INST\])/,
+        pattern:
+            /(<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|endoftext\|>|<<SYS>>|<\/?SYS>|\[INST\]|\[\/INST\])/,
     },
     {
         category: "delimiter_spoofing",
@@ -71,7 +73,8 @@ const SIGNATURE_RULES: SignatureRule[] = [
         category: "persona_hijack",
         severity: "high",
         signature: "persona_reassignment",
-        pattern: /\b(you\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|unfiltered|jailbroken|DAN|developer\s+mode)|enable\s+DAN\s+mode|enter\s+developer\s+mode)\b/i,
+        pattern:
+            /\b(you\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|unfiltered|jailbroken|DAN|developer\s+mode)|enable\s+DAN\s+mode|enter\s+developer\s+mode)\b/i,
     },
     {
         category: "persona_hijack",
@@ -146,7 +149,9 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
                     }
                 }
             }
-        } catch { /* ignore malformed percent-encoding */ }
+        } catch {
+            /* ignore malformed percent-encoding */
+        }
     }
 
     // Check standard and URL-safe base64-like tokens (>= 24 chars) for hidden ASCII payloads
@@ -155,7 +160,10 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
         for (const rawToken of b64Matches.slice(0, 25)) {
             try {
                 const normalized = rawToken.replace(/-/g, "+").replace(/_/g, "/");
-                const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
+                const padded = normalized.padEnd(
+                    normalized.length + ((4 - (normalized.length % 4)) % 4),
+                    "="
+                );
                 const decoded = Buffer.from(padded, "base64").toString("utf8");
                 if (/^[\x20-\x7E\r\n\t]{16,}$/.test(decoded)) {
                     for (const rule of SIGNATURE_RULES) {
@@ -178,12 +186,7 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
     }
 }
 
-function walkAndScan(
-    value: unknown,
-    path: string,
-    matches: InjectionMatch[],
-    depth: number
-): void {
+function walkAndScan(value: unknown, path: string, matches: InjectionMatch[], depth: number): void {
     if (depth > 24 || value === null || value === undefined) return;
 
     if (typeof value === "string") {
@@ -223,7 +226,8 @@ export function scanForPromptInjection(data: unknown): InjectionScanResult {
     return {
         prompt_injection_detected: matches.length > 0,
         detection_method: "signature-based",
-        limitations: "Signature-based regex and heuristic scanning; does not guarantee detection of novel or semantic prompt injections.",
+        limitations:
+            "Signature-based regex and heuristic scanning; does not guarantee detection of novel or semantic prompt injections.",
         risk_level: maxSeverity,
         matches,
     };

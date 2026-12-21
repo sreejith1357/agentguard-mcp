@@ -18,7 +18,9 @@
  * Returns a plain object literal to satisfy the SDK's structural type
  * (which requires an index signature in addition to `content`).
  */
-export function buildResponse<T extends object>(payload: T): {
+export function buildResponse<T extends object>(
+    payload: T
+): {
     content: { type: "text"; text: string }[];
     [key: string]: unknown;
 } {
@@ -41,10 +43,8 @@ export function buildErrorResponse(
     tool: string,
     error: unknown
 ): { content: { type: "text"; text: string }[]; [key: string]: unknown } {
-    const message =
-        error instanceof Error ? error.message : String(error);
-    const name =
-        error instanceof Error ? error.name : "UnknownError";
+    const message = error instanceof Error ? error.message : String(error);
+    const name = error instanceof Error ? error.name : "UnknownError";
 
     return buildResponse({
         tool,

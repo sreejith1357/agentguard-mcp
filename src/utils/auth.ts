@@ -60,12 +60,7 @@ export function setServerListenHost(host: string | null): void {
 function isLoopbackAddress(addr?: string | null): boolean {
     if (!addr) return false;
     const clean = addr.trim().toLowerCase();
-    return (
-        clean === "127.0.0.1" ||
-        clean === "::1" ||
-        clean === "localhost" ||
-        clean === "::ffff:127.0.0.1"
-    );
+    return clean === "127.0.0.1" || clean === "::1" || clean === "localhost" || clean === "::ffff:127.0.0.1";
 }
 
 export function safeCredentialEqual(a: string, b: string): boolean {
@@ -202,7 +197,10 @@ export function getTenantContext(): TenantIdentity {
 
     const stdioScopesRaw = process.env.AGENTGUARD_STDIO_SCOPES?.trim();
     const stdioScopes = stdioScopesRaw
-        ? stdioScopesRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        ? stdioScopesRaw
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
         : undefined;
 
     return {

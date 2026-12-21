@@ -35,7 +35,12 @@ import {
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { getTenantContext, resolveTenantScope } from "../utils/auth.js";
-import { CheckpointLimitError, MAX_CHECKPOINTS, getMaxCheckpointsPerSession, recordSessionEviction } from "../utils/storage.js";
+import {
+    CheckpointLimitError,
+    MAX_CHECKPOINTS,
+    getMaxCheckpointsPerSession,
+    recordSessionEviction,
+} from "../utils/storage.js";
 import {
     AUDIT_CHAIN_GENESIS,
     buildAuditChainCheckpoint,
@@ -60,7 +65,10 @@ export function withSqliteBusyRetry<T>(fn: () => T, maxRetries: number = 3, base
         try {
             return fn();
         } catch (err: unknown) {
-            const code = typeof err === "object" && err !== null && "code" in err ? (err as { code?: string }).code : undefined;
+            const code =
+                typeof err === "object" && err !== null && "code" in err
+                    ? (err as { code?: string }).code
+                    : undefined;
             if (code !== "SQLITE_BUSY" || attempt >= maxRetries) {
                 throw err;
             }
@@ -74,10 +82,14 @@ export function withSqliteBusyRetry<T>(fn: () => T, maxRetries: number = 3, base
 }
 
 function deleteInBatches(table: string, predicateSql: string, cutoff: string | number): number {
-    const stmt = db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${predicateSql} LIMIT ?)`);
+    const stmt = db.prepare(
+        `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${predicateSql} LIMIT ?)`
+    );
     let total = 0;
     while (true) {
-        const res = withSqliteBusyRetry(() => db.transaction(() => stmt.run(cutoff, MAINTENANCE_BATCH_SIZE))());
+        const res = withSqliteBusyRetry(() =>
+            db.transaction(() => stmt.run(cutoff, MAINTENANCE_BATCH_SIZE))()
+        );
         total += res.changes;
         if (res.changes < MAINTENANCE_BATCH_SIZE) break;
     }
@@ -350,7 +362,9 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
                 return this.stmtGetAll.all(tenantId, projectId);
             }
             return db
-                .prepare("SELECT * FROM circuit_breakers WHERE tenant_id = ? ORDER BY project_id ASC, name ASC")
+                .prepare(
+                    "SELECT * FROM circuit_breakers WHERE tenant_id = ? ORDER BY project_id ASC, name ASC"
+                )
                 .all(tenantId) as CircuitRow[];
         }
         return db
@@ -360,9 +374,10 @@ export class SqliteCircuitBreakerRepository implements ICircuitBreakerRepository
 
     getStateCounts(): { state: string; cnt: number }[] {
         try {
-            return db
-                .prepare("SELECT state, COUNT(*) as cnt FROM circuit_breakers GROUP BY state")
-                .all() as { state: string; cnt: number }[];
+            return db.prepare("SELECT state, COUNT(*) as cnt FROM circuit_breakers GROUP BY state").all() as {
+                state: string;
+                cnt: number;
+            }[];
         } catch {
             return [];
         }
@@ -583,11 +598,15 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const key = this.getCacheKey(tid, pid, metricName);
 
-        db.prepare("DELETE FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ?").run(tid, pid, metricName);
+        db.prepare(
+            "DELETE FROM metric_observations WHERE tenant_id = ? AND project_id = ? AND metric_name = ?"
+        ).run(tid, pid, metricName);
 
         if (hardDelete) {
             this.cache.delete(key);
-            db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ? AND project_id = ? AND metric_name = ?").run(tid, pid, metricName);
+            db.prepare(
+                "DELETE FROM metric_baselines WHERE tenant_id = ? AND project_id = ? AND metric_name = ?"
+            ).run(tid, pid, metricName);
         } else {
             const existing = this.get(metricName, tid, pid);
             if (existing) {
@@ -605,15 +624,22 @@ export class SqliteBaselineRepository implements IBaselineRepository {
                 this.cache.set(key, resetRow);
             }
             const now = new Date().toISOString();
-            db.prepare(`
+            db.prepare(
+                `
                 UPDATE metric_baselines
                 SET ema_mean = 0, ema_variance = 0, observation_count = 0, status = 'learning', winsorized_count = 0, outlier_window = '', updated_at = ?
                 WHERE tenant_id = ? AND project_id = ? AND metric_name = ?
-            `).run(now, tid, pid, metricName);
+            `
+            ).run(now, tid, pid, metricName);
         }
     }
 
-    getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): ObservationRow[] {
+    getRecentObservations(
+        metricName: string,
+        limit: number,
+        tenantId?: string,
+        projectId?: string
+    ): ObservationRow[] {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         return this.stmtGetRecentObs.all(tid, pid, metricName, limit);
     }
@@ -624,7 +650,10 @@ export class SqliteBaselineRepository implements IBaselineRepository {
         return row?.count ?? 0;
     }
 
-    getStats(tenantId?: string, projectId?: string): { total_metrics_tracked: number; confident_baselines: number } {
+    getStats(
+        tenantId?: string,
+        projectId?: string
+    ): { total_metrics_tracked: number; confident_baselines: number } {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
         const row = db
@@ -679,10 +708,18 @@ function mapRowToEntry(row: CheckpointRow): CheckpointEntry {
     let tags: string[] | undefined;
 
     if (row.metadata_json) {
-        try { metadata = JSON.parse(row.metadata_json); } catch { /* ignore */ }
+        try {
+            metadata = JSON.parse(row.metadata_json);
+        } catch {
+            /* ignore */
+        }
     }
     if (row.tags_json) {
-        try { tags = JSON.parse(row.tags_json); } catch { /* ignore */ }
+        try {
+            tags = JSON.parse(row.tags_json);
+        } catch {
+            /* ignore */
+        }
     }
     const parentEvicted = parseParentEvicted(row.payload_json);
 
@@ -718,7 +755,10 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
     private stmtStats = db.prepare(
         `SELECT COUNT(DISTINCT session_id) AS total_sessions, COUNT(*) AS total_checkpoints FROM session_checkpoints WHERE tenant_id = ? AND project_id = ?`
     );
-    private stmtSelectEvictedSession = db.prepare<[string, string, string, number], { checkpoint_id: string }>(
+    private stmtSelectEvictedSession = db.prepare<
+        [string, string, string, number],
+        { checkpoint_id: string }
+    >(
         `SELECT checkpoint_id FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`
     );
     private stmtCountTenantCheckpoints = db.prepare<[string], { count: number }>(
@@ -745,16 +785,20 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         for (let i = 0; i < evictedRows.length; i += 500) {
             const chunk = evictedRows.slice(i, i + 500).map((r) => r.checkpoint_id);
             const ph = chunk.map(() => "?").join(",");
-            const children = db.prepare(
-                `SELECT checkpoint_id, payload_json FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND parent_checkpoint_id IN (${ph})`
-            ).all(tid, pid, ...chunk) as Array<{ checkpoint_id: string; payload_json: string | null }>;
+            const children = db
+                .prepare(
+                    `SELECT checkpoint_id, payload_json FROM session_checkpoints WHERE tenant_id = ? AND project_id = ? AND parent_checkpoint_id IN (${ph})`
+                )
+                .all(tid, pid, ...chunk) as Array<{ checkpoint_id: string; payload_json: string | null }>;
             for (const child of children) {
                 let payloadObj: Record<string, unknown> = {};
                 if (child.payload_json) {
                     try {
                         const parsed = JSON.parse(child.payload_json);
                         if (parsed && typeof parsed === "object") payloadObj = parsed;
-                    } catch { /* ignore */ }
+                    } catch {
+                        /* ignore */
+                    }
                 }
                 payloadObj.parent_evicted = true;
                 db.prepare(`UPDATE session_checkpoints SET payload_json = ? WHERE checkpoint_id = ?`).run(
@@ -769,7 +813,12 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         return evictedRows.length;
     }
 
-    async append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void> {
+    async append<T extends object>(
+        sessionId: string,
+        record: T,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const entry = record as any;
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
@@ -783,7 +832,10 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
             }
 
             this.stmtInsert.run(
-                checkpointId, tid, pid, sessionId,
+                checkpointId,
+                tid,
+                pid,
+                sessionId,
                 entry.parent_checkpoint_id ?? null,
                 entry.checkpoint_type ?? "reasoning",
                 entry.tool_name ?? null,
@@ -820,7 +872,11 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         withSqliteBusyRetry(() => insertTx());
     }
 
-    async readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]> {
+    async readAll<T = CheckpointEntry>(
+        sessionId: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<T[]> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const rows = this.stmtReadAll.all(tid, pid, sessionId) as CheckpointRow[];
         return rows.map((r) => mapRowToEntry(r) as unknown as T);
@@ -844,24 +900,39 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         let whereClause = `WHERE tenant_id = ? AND project_id = ? AND session_id = ?`;
         const params: any[] = [tid, pid, session_id];
 
-        if (checkpoint_type) { whereClause += ` AND checkpoint_type = ?`; params.push(checkpoint_type); }
-        if (since_timestamp) { whereClause += ` AND created_at >= ?`; params.push(since_timestamp); }
-        if (until_timestamp) { whereClause += ` AND created_at <= ?`; params.push(until_timestamp); }
+        if (checkpoint_type) {
+            whereClause += ` AND checkpoint_type = ?`;
+            params.push(checkpoint_type);
+        }
+        if (since_timestamp) {
+            whereClause += ` AND created_at >= ?`;
+            params.push(since_timestamp);
+        }
+        if (until_timestamp) {
+            whereClause += ` AND created_at <= ?`;
+            params.push(until_timestamp);
+        }
 
         // Push LIMIT/OFFSET down to SQL whenever tag filtering is not requested.
         if (!tags || tags.length === 0) {
-            const countRow = db.prepare(`SELECT COUNT(*) AS count FROM session_checkpoints ${whereClause}`).get(...params) as { count: number };
+            const countRow = db
+                .prepare(`SELECT COUNT(*) AS count FROM session_checkpoints ${whereClause}`)
+                .get(...params) as { count: number };
             const totalFound = countRow?.count ?? 0;
 
             let rows: CheckpointRow[];
             if (offset > 0) {
-                rows = db.prepare(
-                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?`
-                ).all(...params, limit, offset) as CheckpointRow[];
+                rows = db
+                    .prepare(
+                        `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?`
+                    )
+                    .all(...params, limit, offset) as CheckpointRow[];
             } else {
-                rows = db.prepare(
-                    `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`
-                ).all(...params, limit) as CheckpointRow[];
+                rows = db
+                    .prepare(
+                        `SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`
+                    )
+                    .all(...params, limit) as CheckpointRow[];
                 rows.reverse();
             }
 
@@ -873,7 +944,9 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
             };
         }
 
-        const rows = db.prepare(`SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC`).all(...params) as CheckpointRow[];
+        const rows = db
+            .prepare(`SELECT * FROM session_checkpoints ${whereClause} ORDER BY created_at ASC`)
+            .all(...params) as CheckpointRow[];
         let entries = rows.map(mapRowToEntry);
 
         if (tag_match === "any") {
@@ -892,7 +965,12 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         };
     }
 
-    getLineageForFailures(sessionId: string, failedCheckpointIds: string[], tenantId?: string, projectId?: string): CheckpointEntry[] {
+    getLineageForFailures(
+        sessionId: string,
+        failedCheckpointIds: string[],
+        tenantId?: string,
+        projectId?: string
+    ): CheckpointEntry[] {
         if (failedCheckpointIds.length === 0) return [];
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
 
@@ -915,7 +993,9 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
             ORDER BY c.created_at ASC
         `;
 
-        const rows = db.prepare(query).all(...failedCheckpointIds, tid, pid, sessionId, tid, pid, sessionId) as CheckpointRow[];
+        const rows = db
+            .prepare(query)
+            .all(...failedCheckpointIds, tid, pid, sessionId, tid, pid, sessionId) as CheckpointRow[];
         return rows.map(mapRowToEntry);
     }
 
@@ -925,7 +1005,10 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         return row?.count ?? 0;
     }
 
-    async getStats(tenantId?: string, projectId?: string): Promise<{ total_sessions: number; total_checkpoints: number }> {
+    async getStats(
+        tenantId?: string,
+        projectId?: string
+    ): Promise<{ total_sessions: number; total_checkpoints: number }> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
         const row = this.stmtStats.get(tid, pid) as { total_sessions: number; total_checkpoints: number };
         return {
@@ -978,19 +1061,25 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     );
 
     verifyApiKeyByHash(keyHash: string): ControlPlaneVerifiedKey | null {
-        const row = db.prepare(`
+        const row = db
+            .prepare(
+                `
             SELECT k.id as key_id, k.tenant_id, t.plan, t.monthly_quota, t.status, k.expires_at, k.scopes_json
             FROM api_keys k
             JOIN tenants t ON k.tenant_id = t.tenant_id
             WHERE k.key_hash = ? AND k.is_active = 1 AND t.status = 'active'
-        `).get(keyHash) as ControlPlaneVerifiedKey | undefined;
+        `
+            )
+            .get(keyHash) as ControlPlaneVerifiedKey | undefined;
         return row ?? null;
     }
 
     touchApiKeyLastUsed(keyId: string, usedAt: string): void {
         try {
             db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(usedAt, keyId);
-        } catch { /* non-fatal */ }
+        } catch {
+            /* non-fatal */
+        }
     }
 
     insertApiKey(record: {
@@ -1003,10 +1092,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         scopes_json: string | null;
         created_at: string;
     }): void {
-        db.prepare(`
+        db.prepare(
+            `
             INSERT INTO api_keys (id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at)
             VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-        `).run(
+        `
+        ).run(
             record.id,
             record.tenant_id,
             record.key_hash,
@@ -1021,8 +1112,16 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     listApiKeys(tenant_id?: string): ControlPlaneApiKeyRow[] {
         const rows = (
             tenant_id && tenant_id !== "all"
-                ? db.prepare(`SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`).all(tenant_id)
-                : db.prepare(`SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`).all()
+                ? db
+                      .prepare(
+                          `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`
+                      )
+                      .all(tenant_id)
+                : db
+                      .prepare(
+                          `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`
+                      )
+                      .all()
         ) as any[];
         return rows.map((r) => ({
             id: r.id,
@@ -1039,8 +1138,11 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     }
 
     revokeApiKey(keyId: string): { revoked: boolean; key_hash?: string } {
-        const existing = db.prepare("SELECT key_hash FROM api_keys WHERE id = ?").get(keyId) as { key_hash: string } | undefined;
-        const result = db.prepare("UPDATE api_keys SET is_active = 0 WHERE id = ? AND is_active = 1").run(keyId);
+        const existing = db.prepare("SELECT key_hash FROM api_keys WHERE id = ?").get(keyId) as
+            { key_hash: string } | undefined;
+        const result = db
+            .prepare("UPDATE api_keys SET is_active = 0 WHERE id = ? AND is_active = 1")
+            .run(keyId);
         return { revoked: result.changes > 0, key_hash: existing?.key_hash };
     }
 
@@ -1053,7 +1155,8 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         email: string | null;
         notes: string | null;
     }): ControlPlaneTenantRecord {
-        db.prepare(`
+        db.prepare(
+            `
             INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at, email, notes)
             VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
             ON CONFLICT(tenant_id) DO UPDATE SET
@@ -1062,7 +1165,16 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 monthly_quota = excluded.monthly_quota,
                 email = COALESCE(excluded.email, tenants.email),
                 notes = COALESCE(excluded.notes, tenants.notes)
-        `).run(record.tenant_id, record.name, record.plan, record.monthly_quota, record.created_at, record.email, record.notes);
+        `
+        ).run(
+            record.tenant_id,
+            record.name,
+            record.plan,
+            record.monthly_quota,
+            record.created_at,
+            record.email,
+            record.notes
+        );
         return this.getTenant(record.tenant_id)!;
     }
 
@@ -1076,11 +1188,15 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             email: string | null;
         }
     ): ControlPlaneTenantRecord | null {
-        const res = db.prepare(`
+        const res = db
+            .prepare(
+                `
             UPDATE tenants
             SET status = ?, plan = ?, monthly_quota = ?, notes = ?, email = ?
             WHERE tenant_id = ?
-        `).run(fields.status, fields.plan, fields.monthly_quota, fields.notes, fields.email, tenant_id);
+        `
+            )
+            .run(fields.status, fields.plan, fields.monthly_quota, fields.notes, fields.email, tenant_id);
         if (res.changes === 0) return null;
         return this.getTenant(tenant_id);
     }
@@ -1097,7 +1213,10 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             db.prepare("DELETE FROM webhooks WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM api_keys WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM tenant_monthly_quotas WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ? OR tenant_id LIKE ?").run(tenant_id, `__quota:${tenant_id}:%`);
+            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ? OR tenant_id LIKE ?").run(
+                tenant_id,
+                `__quota:${tenant_id}:%`
+            );
             return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);
         });
         const result = withSqliteBusyRetry(() => deleteTx());
@@ -1163,11 +1282,13 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 return;
             }
 
-            db.prepare(`
+            db.prepare(
+                `
                 INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
                 VALUES (?, ?, ?)
                 ON CONFLICT(tenant_id) DO UPDATE SET window_start = excluded.window_start, count = ?
-            `).run(tenant_id, windowStart, projected, projected);
+            `
+            ).run(tenant_id, windowStart, projected, projected);
             countAfter = projected;
         });
         tx();
@@ -1195,7 +1316,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     clearRateLimitBuckets(): void {
         try {
             db.prepare("DELETE FROM rate_limit_buckets").run();
-        } catch { /* ignore */ }
+        } catch {
+            /* ignore */
+        }
     }
 
     insertCallLog(entry: ControlPlaneCallLogInput): void {
@@ -1204,25 +1327,13 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         const responseMs = entry.response_time_ms ?? 0;
 
         if (!shouldPersistRawCallLog(entry.success)) {
-            this.stmtUpsertCallRollup.run(
-                entry.tenant_id,
-                entry.tool_name,
-                hour,
-                errorIncrement,
-                responseMs
-            );
+            this.stmtUpsertCallRollup.run(entry.tenant_id, entry.tool_name, hour, errorIncrement, responseMs);
             return;
         }
 
         const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         const insertBoth = db.transaction(() => {
-            this.stmtUpsertCallRollup.run(
-                entry.tenant_id,
-                entry.tool_name,
-                hour,
-                errorIncrement,
-                responseMs
-            );
+            this.stmtUpsertCallRollup.run(entry.tenant_id, entry.tool_name, hour, errorIncrement, responseMs);
             this.stmtInsertCall.run(
                 entry.tenant_id,
                 entry.project_id,
@@ -1262,7 +1373,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         const rawParams = isAll ? [month_key] : [tenant_id, month_key];
 
         try {
-            const rollupSummary = db.prepare(`
+            const rollupSummary = db
+                .prepare(
+                    `
                 SELECT
                     COALESCE(SUM(calls), 0) as total_calls,
                     COALESCE(SUM(errors), 0) as failed_calls,
@@ -1271,13 +1384,17 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     MAX(hour) as last_hour
                 FROM call_log_hourly_rollup
                 ${rollupWhere}
-            `).get(...rollupParams) as {
-                total_calls: number;
-                failed_calls: number;
-                total_response_ms: number;
-                first_hour: string | null;
-                last_hour: string | null;
-            } | undefined;
+            `
+                )
+                .get(...rollupParams) as
+                | {
+                      total_calls: number;
+                      failed_calls: number;
+                      total_response_ms: number;
+                      first_hour: string | null;
+                      last_hour: string | null;
+                  }
+                | undefined;
 
             const totalCalls = rollupSummary?.total_calls || 0;
             const failedCalls = rollupSummary?.failed_calls || 0;
@@ -1287,38 +1404,57 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     ? Number(((rollupSummary?.total_response_ms || 0) / totalCalls).toFixed(2))
                     : 0;
 
-            const calls_by_tool = db.prepare(`
+            const calls_by_tool = db
+                .prepare(
+                    `
                 SELECT tool_name, SUM(calls) as count
                 FROM call_log_hourly_rollup
                 ${rollupWhere}
                 GROUP BY tool_name
                 ORDER BY count DESC
-            `).all(...rollupParams) as { tool_name: string; count: number }[];
+            `
+                )
+                .all(...rollupParams) as { tool_name: string; count: number }[];
 
-            const error_codes = db.prepare(`
+            const error_codes = db
+                .prepare(
+                    `
                 SELECT error_code as code, COUNT(*) as count
                 FROM call_logs
                 ${rawWhere} AND error_code IS NOT NULL AND error_code != ''
                 GROUP BY error_code
                 ORDER BY count DESC
-            `).all(...rawParams) as { code: string; count: number }[];
+            `
+                )
+                .all(...rawParams) as { code: string; count: number }[];
 
-            const daily_breakdown = db.prepare(`
+            const daily_breakdown = db
+                .prepare(
+                    `
                 SELECT substr(hour, 1, 10) as date, SUM(calls) as count
                 FROM call_log_hourly_rollup
                 ${rollupWhere}
                 GROUP BY substr(hour, 1, 10)
                 ORDER BY date ASC
-            `).all(...rollupParams) as { date: string; count: number }[];
+            `
+                )
+                .all(...rollupParams) as { date: string; count: number }[];
 
-            const rawBounds = db.prepare(`
+            const rawBounds = db
+                .prepare(
+                    `
                 SELECT MIN(called_at) as first_call_at, MAX(called_at) as last_call_at
                 FROM call_logs
                 ${rawWhere}
-            `).get(...rawParams) as { first_call_at: string | null; last_call_at: string | null } | undefined;
+            `
+                )
+                .get(...rawParams) as
+                { first_call_at: string | null; last_call_at: string | null } | undefined;
 
             // Bound latency sample scan to most recent 50,000 samples for memory safety
-            const latencyRows = db.prepare(`
+            const latencyRows = db
+                .prepare(
+                    `
                 SELECT response_time_ms FROM (
                     SELECT response_time_ms
                     FROM call_logs
@@ -1327,7 +1463,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     LIMIT 50000
                 )
                 ORDER BY response_time_ms ASC
-            `).all(...rawParams) as { response_time_ms: number }[];
+            `
+                )
+                .all(...rawParams) as { response_time_ms: number }[];
             const latencies = latencyRows.map((r) => r.response_time_ms);
 
             return {
@@ -1374,29 +1512,41 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         const hourStart = `${month_key}-01T00`;
         const hourEnd = `${month_key}-31T23`;
         try {
-            return db.prepare(`
+            return db
+                .prepare(
+                    `
                 SELECT tenant_id, SUM(calls) as total_calls
                 FROM call_log_hourly_rollup
                 WHERE hour >= ? AND hour <= ?
                 GROUP BY tenant_id
                 ORDER BY total_calls DESC
-            `).all(hourStart, hourEnd) as { tenant_id: string; total_calls: number }[];
+            `
+                )
+                .all(hourStart, hourEnd) as { tenant_id: string; total_calls: number }[];
         } catch {
             return [];
         }
     }
 
-    getMonthlyUsageSummary(month_key: string): { total_calls_this_month: number; active_tenants_this_month: number } {
+    getMonthlyUsageSummary(month_key: string): {
+        total_calls_this_month: number;
+        active_tenants_this_month: number;
+    } {
         const hourStart = `${month_key}-01T00`;
         const hourEnd = `${month_key}-31T23`;
         try {
-            const row = db.prepare(`
+            const row = db
+                .prepare(
+                    `
                 SELECT
                     COALESCE(SUM(calls), 0) as total_calls_this_month,
                     COUNT(DISTINCT tenant_id) as active_tenants_this_month
                 FROM call_log_hourly_rollup
                 WHERE hour >= ? AND hour <= ?
-            `).get(hourStart, hourEnd) as { total_calls_this_month: number; active_tenants_this_month: number } | undefined;
+            `
+                )
+                .get(hourStart, hourEnd) as
+                { total_calls_this_month: number; active_tenants_this_month: number } | undefined;
             return {
                 total_calls_this_month: row?.total_calls_this_month || 0,
                 active_tenants_this_month: row?.active_tenants_this_month || 0,
@@ -1414,17 +1564,21 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         events_json: string;
         created_at: string;
     }): void {
-        db.prepare(`
+        db.prepare(
+            `
             INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at)
             VALUES (?, ?, ?, ?, ?, 1, ?)
-        `).run(record.id, record.tenant_id, record.url, record.secret, record.events_json, record.created_at);
+        `
+        ).run(record.id, record.tenant_id, record.url, record.secret, record.events_json, record.created_at);
     }
 
     listWebhooks(tenant_id?: string): ControlPlaneWebhookRow[] {
         try {
             const rows = (
                 tenant_id && tenant_id !== "all"
-                    ? db.prepare("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC").all(tenant_id)
+                    ? db
+                          .prepare("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC")
+                          .all(tenant_id)
                     : db.prepare("SELECT * FROM webhooks ORDER BY created_at DESC").all()
             ) as any[];
             return rows.map((r) => ({
@@ -1452,10 +1606,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     insertWebhookDelivery(record: ControlPlaneWebhookDelivery): void {
         try {
-            db.prepare(`
+            db.prepare(
+                `
                 INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, status_code, success, attempt, error_message, delivered_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
+            `
+            ).run(
                 record.id,
                 record.webhook_id,
                 record.tenant_id,
@@ -1466,7 +1622,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 record.error_message,
                 record.delivered_at
             );
-        } catch { /* non-fatal */ }
+        } catch {
+            /* non-fatal */
+        }
     }
 
     listWebhookDeliveries(tenant_id?: string, limit: number = 50): ControlPlaneWebhookDelivery[] {
@@ -1474,8 +1632,14 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         try {
             const rows = (
                 tenant_id && tenant_id !== "all"
-                    ? db.prepare("SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?").all(tenant_id, safeLimit)
-                    : db.prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?").all(safeLimit)
+                    ? db
+                          .prepare(
+                              "SELECT * FROM webhook_deliveries WHERE tenant_id = ? ORDER BY delivered_at DESC LIMIT ?"
+                          )
+                          .all(tenant_id, safeLimit)
+                    : db
+                          .prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?")
+                          .all(safeLimit)
             ) as any[];
             return rows.map((r) => ({
                 id: r.id,
@@ -1497,21 +1661,28 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         try {
             const tx = db.transaction(() => {
                 const lastRow = db
-                    .prepare("SELECT entry_hash FROM admin_audit_logs WHERE entry_hash != '' ORDER BY rowid DESC LIMIT 1")
+                    .prepare(
+                        "SELECT entry_hash FROM admin_audit_logs WHERE entry_hash != '' ORDER BY rowid DESC LIMIT 1"
+                    )
                     .get() as { entry_hash: string } | undefined;
                 const checkpointRow = !lastRow
                     ? (db
-                        .prepare("SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'")
-                        .get() as { last_pruned_entry_hash: string } | undefined)
+                          .prepare(
+                              "SELECT last_pruned_entry_hash FROM audit_chain_checkpoints WHERE id = 'latest'"
+                          )
+                          .get() as { last_pruned_entry_hash: string } | undefined)
                     : undefined;
-                const prevHash = lastRow?.entry_hash || checkpointRow?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
+                const prevHash =
+                    lastRow?.entry_hash || checkpointRow?.last_pruned_entry_hash || AUDIT_CHAIN_GENESIS;
                 const entryHash = computeAuditEntryHash(prevHash, record);
                 record.prev_hash = prevHash;
                 record.entry_hash = entryHash;
-                db.prepare(`
+                db.prepare(
+                    `
                     INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                `).run(
+                `
+                ).run(
                     record.id,
                     record.action,
                     record.tenant_id,
@@ -1528,7 +1699,12 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         }
     }
 
-    listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): ControlPlaneAuditLog[] {
+    listAdminAuditLogs(opts: {
+        limit: number;
+        action?: string;
+        tenant_id?: string;
+        since?: string;
+    }): ControlPlaneAuditLog[] {
         try {
             let sql = `SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE 1=1`;
             const params: unknown[] = [];
@@ -1544,7 +1720,10 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 sql += ` AND created_at >= ?`;
                 params.push(opts.since);
             }
-            const safeLimit = Math.min(Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1), 1000);
+            const safeLimit = Math.min(
+                Math.max(Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 1),
+                1000
+            );
             sql += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`;
             params.push(safeLimit);
             return db.prepare(sql).all(...params) as ControlPlaneAuditLog[];
@@ -1582,8 +1761,16 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             call_log_rollups: deleteInBatches("call_log_hourly_rollup", "hour < ?", rollupCutoff),
             quota_months: deleteInBatches("tenant_monthly_quotas", "month_key < ?", quotaCutoff),
             audit_logs: deleteInBatches("admin_audit_logs", "created_at < ?", cutoffs.auditCutoff),
-            webhook_deliveries: deleteInBatches("webhook_deliveries", "delivered_at < ?", cutoffs.sessionCutoff),
-            rate_buckets: deleteInBatches("rate_limit_buckets", "window_start < ?", cutoffs.rateBucketCutoffMs),
+            webhook_deliveries: deleteInBatches(
+                "webhook_deliveries",
+                "delivered_at < ?",
+                cutoffs.sessionCutoff
+            ),
+            rate_buckets: deleteInBatches(
+                "rate_limit_buckets",
+                "window_start < ?",
+                cutoffs.rateBucketCutoffMs
+            ),
         };
 
         if (deleted.audit_logs > 0 && lastPrunedAudit) {
@@ -1597,7 +1784,8 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 last_pruned_entry_hash: lastPrunedAudit.entry_hash,
                 pruned_count: Number(existingCp?.pruned_count || 0) + deleted.audit_logs,
             });
-            db.prepare(`
+            db.prepare(
+                `
                 INSERT INTO audit_chain_checkpoints (
                     id, last_pruned_id, last_pruned_created_at, last_pruned_entry_hash,
                     pruned_count, prev_checkpoint_hash, checkpoint_hash, hmac_signature, updated_at
@@ -1611,7 +1799,8 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     checkpoint_hash = excluded.checkpoint_hash,
                     hmac_signature = excluded.hmac_signature,
                     updated_at = excluded.updated_at
-            `).run(
+            `
+            ).run(
                 nextCp.id,
                 nextCp.last_pruned_id,
                 nextCp.last_pruned_created_at,
@@ -1624,7 +1813,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             );
         }
 
-        let vacuumExecuted = false;
+        let vacuumExecuted: boolean;
         try {
             db.exec("PRAGMA incremental_vacuum;");
             db.pragma("wal_checkpoint(TRUNCATE)");

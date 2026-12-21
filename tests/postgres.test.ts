@@ -34,7 +34,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 }
 
                 // Circuit Breakers
-                if (text.includes("FROM circuit_breakers") && text.includes("WHERE tenant_id = $1 AND project_id = $2 AND name = $3")) {
+                if (
+                    text.includes("FROM circuit_breakers") &&
+                    text.includes("WHERE tenant_id = $1 AND project_id = $2 AND name = $3")
+                ) {
                     const row = cbStore.get(`${values[0]}:${values[1]}:${values[2]}`);
                     return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
                 }
@@ -73,7 +76,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 }
                 if (text.includes("SELECT COUNT(*)::int AS count") && text.includes("metric_observations")) {
                     const cnt = obsStore.filter(
-                        (o) => o.tenant_id === values[0] && o.project_id === values[1] && o.metric_name === values[2]
+                        (o) =>
+                            o.tenant_id === values[0] &&
+                            o.project_id === values[1] &&
+                            o.metric_name === values[2]
                     ).length;
                     return { rows: [{ count: cnt }], rowCount: 1 };
                 }
@@ -102,7 +108,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 // Causal Trace Checkpoints
                 if (text.includes("SELECT COUNT(*)::int AS count FROM session_checkpoints")) {
                     const cnt = cpStore.filter(
-                        (c) => c.tenant_id === values[0] && c.project_id === values[1] && c.session_id === values[2]
+                        (c) =>
+                            c.tenant_id === values[0] &&
+                            c.project_id === values[1] &&
+                            c.session_id === values[2]
                     ).length;
                     return { rows: [{ count: cnt }], rowCount: 1 };
                 }
@@ -151,7 +160,12 @@ describe("PostgreSQL Repository Implementation", () => {
         const { pool, queries } = createMockPool();
         const cbRepo = new PostgresCircuitBreakerRepository(pool);
 
-        await cbRepo.upsert("stripe", { state: "OPEN", failure_count: 5, last_error: "502" }, "default-tenant", "default-project");
+        await cbRepo.upsert(
+            "stripe",
+            { state: "OPEN", failure_count: 5, last_error: "502" },
+            "default-tenant",
+            "default-project"
+        );
         cbRepo.clearCache();
         const fetched = await cbRepo.get("stripe", "default-tenant", "default-project");
         assert.equal(fetched?.state, "OPEN");
@@ -160,7 +174,12 @@ describe("PostgreSQL Repository Implementation", () => {
 
         const baseRepo = new PostgresBaselineRepository(pool);
         await baseRepo.recordObservation("api.ms", 45, "default-tenant", "default-project");
-        await baseRepo.upsert("api.ms", { ema_mean: 45, observation_count: 1, status: "learning" }, "default-tenant", "default-project");
+        await baseRepo.upsert(
+            "api.ms",
+            { ema_mean: 45, observation_count: 1, status: "learning" },
+            "default-tenant",
+            "default-project"
+        );
         baseRepo.clearCache();
         const b = await baseRepo.get("api.ms", "default-tenant", "default-project");
         assert.equal(b?.ema_mean, 45);
@@ -171,21 +190,36 @@ describe("PostgreSQL Repository Implementation", () => {
         const { pool, queries } = createMockPool();
         const traceRepo = new PostgresCausalTraceRepository(pool);
 
-        await traceRepo.append("pg-sess", {
-            id: "cp-1",
-            checkpoint_type: "reasoning",
-            content: "Root",
-            created_at: "2026-01-01T00:00:00Z",
-        }, "default-tenant", "default-project");
-        await traceRepo.append("pg-sess", {
-            id: "cp-2",
-            parent_checkpoint_id: "cp-1",
-            checkpoint_type: "error",
-            content: "Failed",
-            created_at: "2026-01-01T00:01:00Z",
-        }, "default-tenant", "default-project");
+        await traceRepo.append(
+            "pg-sess",
+            {
+                id: "cp-1",
+                checkpoint_type: "reasoning",
+                content: "Root",
+                created_at: "2026-01-01T00:00:00Z",
+            },
+            "default-tenant",
+            "default-project"
+        );
+        await traceRepo.append(
+            "pg-sess",
+            {
+                id: "cp-2",
+                parent_checkpoint_id: "cp-1",
+                checkpoint_type: "error",
+                content: "Failed",
+                created_at: "2026-01-01T00:01:00Z",
+            },
+            "default-tenant",
+            "default-project"
+        );
 
-        const lineage = await traceRepo.getLineageForFailures("pg-sess", ["cp-2"], "default-tenant", "default-project");
+        const lineage = await traceRepo.getLineageForFailures(
+            "pg-sess",
+            ["cp-2"],
+            "default-tenant",
+            "default-project"
+        );
         assert.equal(lineage.length, 2);
         assert.ok(queries.some((q) => q.text.includes("WITH RECURSIVE lineage")));
     });
@@ -245,15 +279,17 @@ describe("PostgreSQL Repository Implementation", () => {
                     const t = key ? tenants.get(key.tenant_id) : undefined;
                     if (!key || !t || t.status !== "active") return { rows: [], rowCount: 0 };
                     return {
-                        rows: [{
-                            key_id: key.id,
-                            tenant_id: key.tenant_id,
-                            plan: t.plan,
-                            monthly_quota: t.monthly_quota,
-                            status: t.status,
-                            expires_at: key.expires_at,
-                            scopes_json: key.scopes_json,
-                        }],
+                        rows: [
+                            {
+                                key_id: key.id,
+                                tenant_id: key.tenant_id,
+                                plan: t.plan,
+                                monthly_quota: t.monthly_quota,
+                                status: t.status,
+                                expires_at: key.expires_at,
+                                scopes_json: key.scopes_json,
+                            },
+                        ],
                         rowCount: 1,
                     };
                 }
@@ -280,7 +316,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 if (text.includes("SELECT count FROM tenant_monthly_quotas")) {
                     const qKey = `${values[0]}:${values[1]}`;
                     const cur = monthlyQuotas.get(qKey);
-                    return { rows: cur !== undefined ? [{ count: cur }] : [], rowCount: cur !== undefined ? 1 : 0 };
+                    return {
+                        rows: cur !== undefined ? [{ count: cur }] : [],
+                        rowCount: cur !== undefined ? 1 : 0,
+                    };
                 }
                 if (text.includes("INSERT INTO call_log_hourly_rollup")) {
                     return { rows: [], rowCount: 1 };
@@ -301,7 +340,9 @@ describe("PostgreSQL Repository Implementation", () => {
                     return { rows: [], rowCount: 1 };
                 }
                 if (text.includes("SELECT COUNT(*)::int AS cnt FROM call_logs")) {
-                    const cnt = callLogs.filter((c) => c.tenant_id === values[0] && c.month_key === values[1]).length;
+                    const cnt = callLogs.filter(
+                        (c) => c.tenant_id === values[0] && c.month_key === values[1]
+                    ).length;
                     return { rows: [{ cnt }], rowCount: 1 };
                 }
                 if (text.includes("INSERT INTO webhooks")) {
@@ -432,22 +473,25 @@ describe("PostgreSQL Repository Implementation", () => {
     it("enforces bounded TTL L1 cache, UNION recursive CTE, and SQL LIMIT pushdown in Postgres repositories", async () => {
         const queries: { text: string; values?: unknown[] }[] = [];
         const cbStore = new Map<string, any>([
-            ["t1:p1:svc", {
-                tenant_id: "t1",
-                project_id: "p1",
-                name: "svc",
-                state: "CLOSED",
-                failure_count: 0,
-                success_count: 1,
-                half_open_success_count: 0,
-                last_failure_at: null,
-                last_success_at: null,
-                opened_at: null,
-                half_opened_at: null,
-                last_error: null,
-                last_response_time_ms: null,
-                updated_at: new Date().toISOString(),
-            }],
+            [
+                "t1:p1:svc",
+                {
+                    tenant_id: "t1",
+                    project_id: "p1",
+                    name: "svc",
+                    state: "CLOSED",
+                    failure_count: 0,
+                    success_count: 1,
+                    half_open_success_count: 0,
+                    last_failure_at: null,
+                    last_success_at: null,
+                    opened_at: null,
+                    half_opened_at: null,
+                    last_error: null,
+                    last_response_time_ms: null,
+                    updated_at: new Date().toISOString(),
+                },
+            ],
         ]);
         const executor: PgQueryExecutor = {
             async query(text: string, values: unknown[] = []) {
@@ -459,7 +503,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 if (text.includes("SELECT COUNT(*)::int AS count FROM session_checkpoints")) {
                     return { rows: [{ count: 10 }], rowCount: 1 };
                 }
-                if (text.includes("FROM session_checkpoints") && text.includes("ORDER BY created_at DESC LIMIT")) {
+                if (
+                    text.includes("FROM session_checkpoints") &&
+                    text.includes("ORDER BY created_at DESC LIMIT")
+                ) {
                     return {
                         rows: [
                             {
@@ -519,7 +566,12 @@ describe("PostgreSQL Repository Implementation", () => {
         }
 
         const traceRepo = new PostgresCausalTraceRepository(pool);
-        const hist = await traceRepo.queryHistory({ session_id: "s1", limit: 2, tenant_id: "t1", project_id: "p1" });
+        const hist = await traceRepo.queryHistory({
+            session_id: "s1",
+            limit: 2,
+            tenant_id: "t1",
+            project_id: "p1",
+        });
         assert.equal(hist.totalFound, 10);
         assert.equal(hist.entries[0].id, "cp-1");
         assert.equal(hist.entries[1].id, "cp-2");
@@ -530,7 +582,10 @@ describe("PostgreSQL Repository Implementation", () => {
         const cteQueries = queries.filter((q) => q.text.includes("WITH RECURSIVE lineage"));
         assert.equal(cteQueries.length, 2);
         assert.ok(!cteQueries[0].text.includes("UNION ALL"));
-        assert.match(cteQueries[0].text, /c\.tenant_id = \$1 AND c\.project_id = \$2 AND c\.session_id = \$3/);
+        assert.match(
+            cteQueries[0].text,
+            /c\.tenant_id = \$1 AND c\.project_id = \$2 AND c\.session_id = \$3/
+        );
         assert.deepEqual(cteQueries[0].values, ["t1", "p1", "s1", "cp-2"]);
         assert.deepEqual(cteQueries[1].values, ["t2", "p1", "s1", "cp-2"]);
     });
@@ -556,13 +611,23 @@ describe("PostgreSQL Repository Implementation", () => {
         const maintenanceSql: { text: string; values?: unknown[] }[] = [];
 
         const exec: PgQueryExecutor = {
-            async query<T extends import("pg").QueryResultRow = any>(text: string, values: unknown[] = []): Promise<import("pg").QueryResult<T>> {
+            async query<T extends import("pg").QueryResultRow = any>(
+                text: string,
+                values: unknown[] = []
+            ): Promise<import("pg").QueryResult<T>> {
                 if (text.includes("SELECT * FROM tenants WHERE tenant_id = $1")) {
                     const row = tenants.get(String(values[0]));
                     return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
                 }
                 if (text.includes("UPDATE tenants")) {
-                    const [status, plan, monthly_quota, notes, email, tid] = values as [string, string, number, string | null, string | null, string];
+                    const [status, plan, monthly_quota, notes, email, tid] = values as [
+                        string,
+                        string,
+                        number,
+                        string | null,
+                        string | null,
+                        string,
+                    ];
                     const row = tenants.get(tid);
                     if (!row) return { rows: [], rowCount: 0 };
                     Object.assign(row, { status, plan, monthly_quota, notes, email });
@@ -589,7 +654,10 @@ describe("PostgreSQL Repository Implementation", () => {
                 }
                 if (text.includes("SELECT count FROM tenant_monthly_quotas")) {
                     const cur = monthlyQuotas.get(`${values[0]}:${values[1]}`);
-                    return { rows: cur !== undefined ? [{ count: cur } as any] : [], rowCount: cur !== undefined ? 1 : 0 };
+                    return {
+                        rows: cur !== undefined ? [{ count: cur } as any] : [],
+                        rowCount: cur !== undefined ? 1 : 0,
+                    };
                 }
                 if (text.includes("DELETE FROM tenant_monthly_quotas WHERE ctid IN")) {
                     maintenanceSql.push({ text, values });
@@ -610,7 +678,8 @@ describe("PostgreSQL Repository Implementation", () => {
 
         const pool = new PostgresConnectionPool("postgres://mock:5432/db", 5, exec);
         const factory = RepositoryFactory.getInstance();
-        const { checkTenantRateLimitAsync, clearRateLimitState } = await import("../src/utils/rateLimiter.js");
+        const { checkTenantRateLimitAsync, clearRateLimitState } =
+            await import("../src/utils/rateLimiter.js");
         const { updateTenantStatusAsync } = await import("../src/utils/apiKeyStore.js");
         const { runDatabaseMaintenance } = await import("../src/utils/maintenance.js");
 
@@ -660,4 +729,3 @@ describe("PostgreSQL Repository Implementation", () => {
         }
     });
 });
-

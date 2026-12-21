@@ -45,7 +45,9 @@
     "dev": "npx tsx src/index.ts",
     "dev:stdio": "npx tsx src/index.ts --stdio",
     "build": "tsc && node scripts/check-packaging.mjs",
-    "lint": "tsc --noEmit",
+    "lint": "eslint src tests && tsc --noEmit",
+    "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\"",
     "start": "node dist/index.js",
     "start:stdio": "node dist/index.js --stdio",
     "benchmark": "node load-test/benchmark.mjs",
@@ -71,6 +73,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
@@ -78,9 +81,12 @@
     "@types/node": "^22.20.3",
     "@types/pg": "^8.15.6",
     "autocannon": "^9.0.0",
+    "eslint": "^10.17.0",
     "fast-check": "^5.0.1",
+    "prettier": "^3.10.3",
     "tsx": "^4.23.13",
-    "typescript": "^7.0.2"
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.76.0"
   },
   "allowScripts": {
     "better-sqlite3@13.0.3": true,

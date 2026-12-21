@@ -85,12 +85,14 @@ function planCheckpointResign(
 /**
  * Re-signs stored SQLite `audit_chain_checkpoints` with `AGENTGUARD_AUDIT_KEY` cleanly inside a transaction.
  */
-export function rotateSqliteAuditCheckpointKey(options: {
-    dbPath?: string;
-    dbInstance?: Database.Database;
-    newKey?: string;
-    previousKey?: string;
-} = {}): AuditKeyRotationReport {
+export function rotateSqliteAuditCheckpointKey(
+    options: {
+        dbPath?: string;
+        dbInstance?: Database.Database;
+        newKey?: string;
+        previousKey?: string;
+    } = {}
+): AuditKeyRotationReport {
     const { targetKey, prevKey } = resolveRotationKeys(options.newKey, options.previousKey);
 
     let targetDb: Database.Database;
@@ -107,7 +109,9 @@ export function rotateSqliteAuditCheckpointKey(options: {
 
     try {
         const cpTable = targetDb
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'")
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'"
+            )
             .get() as { name: string } | undefined;
         if (!cpTable) {
             return {
@@ -125,9 +129,13 @@ export function rotateSqliteAuditCheckpointKey(options: {
         let total = 0;
 
         const tx = targetDb.transaction(() => {
-            const rows = targetDb.prepare("SELECT * FROM audit_chain_checkpoints").all() as AuditChainCheckpoint[];
+            const rows = targetDb
+                .prepare("SELECT * FROM audit_chain_checkpoints")
+                .all() as AuditChainCheckpoint[];
             total = rows.length;
-            const updateStmt = targetDb.prepare("UPDATE audit_chain_checkpoints SET hmac_signature = ? WHERE id = ?");
+            const updateStmt = targetDb.prepare(
+                "UPDATE audit_chain_checkpoints SET hmac_signature = ? WHERE id = ?"
+            );
             for (const row of rows) {
                 const plan = planCheckpointResign(row, targetKey, prevKey);
                 if (plan.action === "keep") {

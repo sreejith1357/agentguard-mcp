@@ -12,20 +12,29 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         assert.ok(fromLines.length >= 2, "Expected multi-stage FROM declarations");
         for (const line of fromLines) {
-            assert.match(
-                line,
-                /@sha256:[0-9a-f]{64}\b/i,
-                `Expected SHA256-pinned base image in: ${line}`
-            );
+            assert.match(line, /@sha256:[0-9a-f]{64}\b/i, `Expected SHA256-pinned base image in: ${line}`);
         }
 
         assert.equal(/\bcurl\b/i.test(dockerfile), false, "Dockerfile must not install or invoke curl");
         assert.match(dockerfile, /HEALTHCHECK[\s\S]*CMD\s+\["node",\s*"-e"/i);
-        assert.equal(/npm prune --production/i.test(dockerfile), false, "Use npm prune --omit=dev instead of --production");
+        assert.equal(
+            /npm prune --production/i.test(dockerfile),
+            false,
+            "Use npm prune --omit=dev instead of --production"
+        );
         assert.match(dockerfile, /npm prune --omit=dev/i);
 
         const dockerignore = fs.readFileSync(".dockerignore", "utf8");
-        for (const required of [".git", "tests/", "load-test/", "docs/", "sdk/", ".github/", "*.db", "scratch/"]) {
+        for (const required of [
+            ".git",
+            "tests/",
+            "load-test/",
+            "docs/",
+            "sdk/",
+            ".github/",
+            "*.db",
+            "scratch/",
+        ]) {
             assert.ok(
                 dockerignore.split("\n").some((line) => line.trim() === required),
                 `Expected ${required} in .dockerignore`
@@ -36,14 +45,22 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
     it("AG-029: pins Python SDK runtime dependencies, sets allowScripts policy, and defines npm lint script", () => {
         const pyproject = fs.readFileSync("sdk/python/pyproject.toml", "utf8");
         const depsSection = pyproject.split("dependencies = [")[1] || "";
-        assert.equal(depsSection.includes(">="), false, "sdk/python/pyproject.toml dependencies must not use unbounded >= ranges");
+        assert.equal(
+            depsSection.includes(">="),
+            false,
+            "sdk/python/pyproject.toml dependencies must not use unbounded >= ranges"
+        );
         assert.match(pyproject, /"httpx==\d+\.\d+\.\d+"/);
         assert.match(pyproject, /"pydantic==\d+\.\d+\.\d+"/);
 
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
         assert.equal(typeof pkg.scripts?.lint, "string", "package.json must define a lint script");
         assert.equal(pkg.allowScripts?.["better-sqlite3@13.0.3"], true);
-        assert.equal(pkg.allowScripts?.["esbuild@0.28.2"], false, "Disallowed install script for esbuild should be explicit false");
+        assert.equal(
+            pkg.allowScripts?.["esbuild@0.28.2"],
+            false,
+            "Disallowed install script for esbuild should be explicit false"
+        );
     });
 
     it("AG-030: configures CI with CodeQL, dependency-review, npm audit, gitleaks, Trivy, CycloneDX SBOM, Postgres, and fix/** triggers", () => {
@@ -78,9 +95,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.ok(res.sizeBytes > 0);
             const restoredDb = new Database(tmpDest, { readonly: true });
             try {
-                const row = restoredDb.prepare("SELECT tenant_id FROM tenants WHERE tenant_id = ?").get(tid) as
-                    | { tenant_id: string }
-                    | undefined;
+                const row = restoredDb
+                    .prepare("SELECT tenant_id FROM tenants WHERE tenant_id = ?")
+                    .get(tid) as { tenant_id: string } | undefined;
                 assert.equal(row?.tenant_id, tid, "Online backup must contain committed WAL row");
             } finally {
                 restoredDb.close();
@@ -110,9 +127,18 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             ["src/utils/auditLogger.ts", /export function logAdminAction\(/],
             ["src/utils/callLogger.ts", /export function getPrometheusMetrics\(/],
             ["src/utils/circuitStore.ts", /export async function deleteCircuitAsync\(/],
-            ["src/utils/metricStore.ts", /export async function (recordObservationAsync|upsertBaselineAsync)\(/],
-            ["src/utils/rateLimiter.ts", /export (async )?function (clearRateLimitStateAsync|checkTenantRateLimit|getMonthlyCallCountAsync)\(/],
-            ["src/utils/ssrfGuard.ts", /export function createSSRFLookup|export function createSSRFSafeAgents/],
+            [
+                "src/utils/metricStore.ts",
+                /export async function (recordObservationAsync|upsertBaselineAsync)\(/,
+            ],
+            [
+                "src/utils/rateLimiter.ts",
+                /export (async )?function (clearRateLimitStateAsync|checkTenantRateLimit|getMonthlyCallCountAsync)\(/,
+            ],
+            [
+                "src/utils/ssrfGuard.ts",
+                /export function createSSRFLookup|export function createSSRFSafeAgents/,
+            ],
             ["src/utils/webhookDispatcher.ts", /export function validateWebhookEvents/],
         ];
         for (const [file, rx] of deadChecks) {
@@ -128,15 +154,37 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.equal(typeof auditMod.verifyAuditLogChain, "function", "Expected verifyAuditLogChain export");
 
         const tag = `ag031_${Date.now()}`;
-        const r1 = await auditMod.logAdminActionAsync({ action: "TEST_1", tenant_id: tag, details: "first", ip_address: "127.0.0.1" });
-        const r2 = await auditMod.logAdminActionAsync({ action: "TEST_2", tenant_id: tag, details: "second", ip_address: "127.0.0.1" });
+        const r1 = await auditMod.logAdminActionAsync({
+            action: "TEST_1",
+            tenant_id: tag,
+            details: "first",
+            ip_address: "127.0.0.1",
+        });
+        const r2 = await auditMod.logAdminActionAsync({
+            action: "TEST_2",
+            tenant_id: tag,
+            details: "second",
+            ip_address: "127.0.0.1",
+        });
 
-        assert.ok(r1.entry_hash && /^[0-9a-f]{64}$/.test(r1.entry_hash), "Expected 64-hex SHA-256 entry_hash on audit log 1");
-        assert.ok(r2.entry_hash && /^[0-9a-f]{64}$/.test(r2.entry_hash), "Expected 64-hex SHA-256 entry_hash on audit log 2");
-        assert.equal(r2.prev_hash, r1.entry_hash, "Second audit log entry must chain prev_hash from previous entry_hash");
+        assert.ok(
+            r1.entry_hash && /^[0-9a-f]{64}$/.test(r1.entry_hash),
+            "Expected 64-hex SHA-256 entry_hash on audit log 1"
+        );
+        assert.ok(
+            r2.entry_hash && /^[0-9a-f]{64}$/.test(r2.entry_hash),
+            "Expected 64-hex SHA-256 entry_hash on audit log 2"
+        );
+        assert.equal(
+            r2.prev_hash,
+            r1.entry_hash,
+            "Second audit log entry must chain prev_hash from previous entry_hash"
+        );
 
         const rowsAsc = db
-            .prepare("SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE tenant_id = ? ORDER BY rowid ASC")
+            .prepare(
+                "SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE tenant_id = ? ORDER BY rowid ASC"
+            )
             .all(tag) as any[];
         assert.equal(rowsAsc.length, 2);
         assert.equal(auditMod.verifyAuditLogChain(rowsAsc).valid, true);
@@ -172,14 +220,46 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             );
         `);
 
-        const e1 = { id: "a1", action: "ACT_1", tenant_id: "t1", details: "d1", ip_address: "127.0.0.1", created_at: "2026-01-01T00:00:00.000Z" };
+        const e1 = {
+            id: "a1",
+            action: "ACT_1",
+            tenant_id: "t1",
+            details: "d1",
+            ip_address: "127.0.0.1",
+            created_at: "2026-01-01T00:00:00.000Z",
+        };
         const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, e1);
-        const e2 = { id: "a2", action: "ACT_2", tenant_id: "t1", details: "d2", ip_address: "127.0.0.1", created_at: "2026-01-01T00:01:00.000Z" };
+        const e2 = {
+            id: "a2",
+            action: "ACT_2",
+            tenant_id: "t1",
+            details: "d2",
+            ip_address: "127.0.0.1",
+            created_at: "2026-01-01T00:01:00.000Z",
+        };
         const h2 = computeAuditEntryHash(h1, e2);
-        const e3 = { id: "a3", action: "ACT_3", tenant_id: "t1", details: "d3", ip_address: "127.0.0.1", created_at: "2026-01-01T00:02:00.000Z" };
+        const e3 = {
+            id: "a3",
+            action: "ACT_3",
+            tenant_id: "t1",
+            details: "d3",
+            ip_address: "127.0.0.1",
+            created_at: "2026-01-01T00:02:00.000Z",
+        };
         const h3 = computeAuditEntryHash(h2, e3);
-        const ins = isolatedDb.prepare("INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-        ins.run(e1.id, e1.action, e1.tenant_id, e1.details, e1.ip_address, e1.created_at, AUDIT_CHAIN_GENESIS, h1);
+        const ins = isolatedDb.prepare(
+            "INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        );
+        ins.run(
+            e1.id,
+            e1.action,
+            e1.tenant_id,
+            e1.details,
+            e1.ip_address,
+            e1.created_at,
+            AUDIT_CHAIN_GENESIS,
+            h1
+        );
         ins.run(e2.id, e2.action, e2.tenant_id, e2.details, e2.ip_address, e2.created_at, h1, h2);
         ins.run(e3.id, e3.action, e3.tenant_id, e3.details, e3.ip_address, e3.created_at, h2, h3);
 
@@ -191,7 +271,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 backend: "sqlite",
                 requireGenesis: true,
             });
-            const validCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], { encoding: "utf8" });
+            const validCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], {
+                encoding: "utf8",
+            });
             assert.equal(JSON.parse(validCliOut).valid, true);
 
             // Mutating a persisted row's details must fail verification
@@ -211,7 +293,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             // Verify CLI command exits non-zero on tampered DB and 0 on clean DB
             let cliFailed = false;
             try {
-                execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], { stdio: "pipe" });
+                execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], {
+                    stdio: "pipe",
+                });
             } catch (err: any) {
                 cliFailed = err.status === 1;
             }
@@ -593,7 +677,10 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         for (const relPath of requiredFiles) {
             assert.equal(fs.existsSync(relPath), true, `Expected governance/docs file ${relPath} to exist`);
-            assert.ok(fs.readFileSync(relPath, "utf8").trim().length > 40, `Expected non-empty content in ${relPath}`);
+            assert.ok(
+                fs.readFileSync(relPath, "utf8").trim().length > 40,
+                `Expected non-empty content in ${relPath}`
+            );
         }
 
         const dependabot = fs.readFileSync(".github/dependabot.yml", "utf8");
@@ -610,7 +697,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             "Denial of Service",
             "Elevation of Privilege",
         ]) {
-            assert.match(threatModel, new RegExp(strideCategory, "i"), `STRIDE section missing ${strideCategory}`);
+            assert.match(
+                threatModel,
+                new RegExp(strideCategory, "i"),
+                `STRIDE section missing ${strideCategory}`
+            );
         }
 
         const configRef = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
@@ -634,7 +725,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const path = await import("node:path");
         const { execFileSync } = await import("node:child_process");
 
-        assert.equal(fs.existsSync("scripts/check-versions.mjs"), true, "scripts/check-versions.mjs must exist");
+        assert.equal(
+            fs.existsSync("scripts/check-versions.mjs"),
+            true,
+            "scripts/check-versions.mjs must exist"
+        );
         const okOut = execFileSync(process.execPath, ["scripts/check-versions.mjs"], { encoding: "utf8" });
         assert.match(okOut, /match/i);
 
@@ -713,7 +808,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         // Release version 4.0.0 + release workflow tag mismatch enforcement
         const pkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
         assert.equal(pkgVersion, "4.0.0");
-        const tagOkOut = execFileSync(process.execPath, ["scripts/check-versions.mjs", "--tag", "v4.0.0"], { encoding: "utf8" });
+        const tagOkOut = execFileSync(process.execPath, ["scripts/check-versions.mjs", "--tag", "v4.0.0"], {
+            encoding: "utf8",
+        });
         assert.match(tagOkOut, /4\.0\.0/);
 
         let tagMismatchFailed = false;
@@ -728,19 +825,42 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         }
         assert.equal(tagMismatchFailed, true, "Mismatched git tag must fail scripts/check-versions.mjs");
 
-        assert.equal(fs.existsSync(".github/workflows/release.yml"), true, ".github/workflows/release.yml must exist");
+        assert.equal(
+            fs.existsSync(".github/workflows/release.yml"),
+            true,
+            ".github/workflows/release.yml must exist"
+        );
         const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
         assert.match(releaseYml, /tags:\s*\n?\s*-\s*["']?v\*/m);
-        assert.doesNotMatch(releaseYml, /\bworkflow_dispatch\b/, "release.yml must be tag-triggered only (no workflow_dispatch)");
+        assert.doesNotMatch(
+            releaseYml,
+            /\bworkflow_dispatch\b/,
+            "release.yml must be tag-triggered only (no workflow_dispatch)"
+        );
         assert.match(releaseYml, /check-versions\.mjs\s+--tag/);
         assert.match(releaseYml, /needs:\s*verify-and-package/);
-        assert.match(releaseYml, /environment:\s*\n?\s*(?:name:\s*)?(?:release|production|npm-production|pypi-production)/m, "Publish job must use a protected environment");
-        assert.match(releaseYml, /id-token:\s*write/, "Publish job must grant id-token: write for npm provenance");
-        assert.match(releaseYml, /npm publish[^\n]*--provenance/, "release.yml must publish with npm --provenance");
+        assert.match(
+            releaseYml,
+            /environment:\s*\n?\s*(?:name:\s*)?(?:release|production|npm-production|pypi-production)/m,
+            "Publish job must use a protected environment"
+        );
+        assert.match(
+            releaseYml,
+            /id-token:\s*write/,
+            "Publish job must grant id-token: write for npm provenance"
+        );
+        assert.match(
+            releaseYml,
+            /npm publish[^\n]*--provenance/,
+            "release.yml must publish with npm --provenance"
+        );
         assert.doesNotMatch(releaseYml, /\becho\b[^\n]*secrets\./i, "release.yml must never echo secrets");
         const versionCheckPos = releaseYml.indexOf("check-versions.mjs");
         const publishPos = releaseYml.indexOf("npm publish");
-        assert.ok(versionCheckPos !== -1 && publishPos !== -1 && versionCheckPos < publishPos, "Version check must run before publish");
+        assert.ok(
+            versionCheckPos !== -1 && publishPos !== -1 && versionCheckPos < publishPos,
+            "Version check must run before publish"
+        );
     });
 
     it("enforces npm and Python packaging allowlists and fails build if forbidden paths are included", async () => {
@@ -749,8 +869,16 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const { execFileSync } = await import("node:child_process");
 
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-        assert.match(String(pkg.scripts?.build || ""), /check-packaging\.mjs/, "npm run build must run scripts/check-packaging.mjs");
-        assert.equal(fs.existsSync("scripts/check-packaging.mjs"), true, "scripts/check-packaging.mjs must exist");
+        assert.match(
+            String(pkg.scripts?.build || ""),
+            /check-packaging\.mjs/,
+            "npm run build must run scripts/check-packaging.mjs"
+        );
+        assert.equal(
+            fs.existsSync("scripts/check-packaging.mjs"),
+            true,
+            "scripts/check-packaging.mjs must exist"
+        );
 
         const checkOut = execFileSync(process.execPath, ["scripts/check-packaging.mjs", "--require-python"], {
             encoding: "utf8",
@@ -761,7 +889,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(checkOut, /python wheel OK/i);
 
         // Clean repo must never pack tests, load-test, scratch, db, .env, or preload files in npm or python
-        const { findForbiddenPackEntries, assertValidPackEntries } = await import("../scripts/check-packaging.mjs");
+        const { findForbiddenPackEntries, assertValidPackEntries } =
+            await import("../scripts/check-packaging.mjs");
         for (const forbidden of [
             "load-test/soak_audit.mjs",
             "scratch/debug.txt",
@@ -776,11 +905,16 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         ]) {
             const hits = findForbiddenPackEntries([forbidden]);
             assert.equal(hits.length, 1, `Expected ${forbidden} to be rejected`);
-            assert.throws(() => assertValidPackEntries("test-pkg", ["dist/index.js", forbidden]), /forbidden/i);
+            assert.throws(
+                () => assertValidPackEntries("test-pkg", ["dist/index.js", forbidden]),
+                /forbidden/i
+            );
         }
 
         // Check Python sdist + wheel archives built cleanly without tests/ and include LICENSE + NOTICE
-        const manifestIn = fs.existsSync("sdk/python/MANIFEST.in") ? fs.readFileSync("sdk/python/MANIFEST.in", "utf8") : "";
+        const manifestIn = fs.existsSync("sdk/python/MANIFEST.in")
+            ? fs.readFileSync("sdk/python/MANIFEST.in", "utf8")
+            : "";
         assert.match(manifestIn, /prune tests/);
         const pyToml = fs.readFileSync("sdk/python/pyproject.toml", "utf8");
         assert.match(pyToml, /license-files\s*=\s*\[[^\]]*LICENSE[^\]]*NOTICE/);
@@ -792,10 +926,22 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const { checkPythonPackages } = await import("../scripts/check-packaging.mjs");
         const pyPkg = checkPythonPackages(process.cwd(), { requirePython: true });
         assert.equal(pyPkg.skipped, false);
-        assert.ok(pyPkg.sdistFiles!.some((f: string) => f.endsWith("/LICENSE")), "Python sdist must include LICENSE");
-        assert.ok(pyPkg.sdistFiles!.some((f: string) => f.endsWith("/NOTICE")), "Python sdist must include NOTICE");
-        assert.ok(pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)LICENSE$/.test(f)), "Python wheel must include LICENSE");
-        assert.ok(pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)NOTICE$/.test(f)), "Python wheel must include NOTICE");
+        assert.ok(
+            pyPkg.sdistFiles!.some((f: string) => f.endsWith("/LICENSE")),
+            "Python sdist must include LICENSE"
+        );
+        assert.ok(
+            pyPkg.sdistFiles!.some((f: string) => f.endsWith("/NOTICE")),
+            "Python sdist must include NOTICE"
+        );
+        assert.ok(
+            pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)LICENSE$/.test(f)),
+            "Python wheel must include LICENSE"
+        );
+        assert.ok(
+            pyPkg.wheelFiles!.some((f: string) => /(?:^|\/)NOTICE$/.test(f)),
+            "Python wheel must include NOTICE"
+        );
 
         // Simulate build failure on a temp package containing forbidden files in package.json files[]
         const tmpPkgDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-pack-fail-"));
@@ -807,23 +953,35 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             fs.writeFileSync(path.join(tmpPkgDir, ".env.secret"), "SECRET=1\n");
             fs.writeFileSync(
                 path.join(tmpPkgDir, "package.json"),
-                JSON.stringify({
-                    name: "agentguard-pack-fail-test",
-                    version: "4.0.0",
-                    files: ["dist", "tests", ".env.secret"],
-                }, null, 2)
+                JSON.stringify(
+                    {
+                        name: "agentguard-pack-fail-test",
+                        version: "4.0.0",
+                        files: ["dist", "tests", ".env.secret"],
+                    },
+                    null,
+                    2
+                )
             );
             let failed = false;
             try {
-                execFileSync(process.execPath, [path.resolve("scripts/check-packaging.mjs"), "--npm-only", "--cwd", tmpPkgDir], {
-                    encoding: "utf8",
-                    stdio: "pipe",
-                });
+                execFileSync(
+                    process.execPath,
+                    [path.resolve("scripts/check-packaging.mjs"), "--npm-only", "--cwd", tmpPkgDir],
+                    {
+                        encoding: "utf8",
+                        stdio: "pipe",
+                    }
+                );
             } catch (err: any) {
                 failed = err.status !== 0;
                 assert.match(`${err.stdout || ""}${err.stderr || ""}`, /forbidden/i);
             }
-            assert.equal(failed, true, "Packaging check must fail non-zero when tests/ or .env* are included");
+            assert.equal(
+                failed,
+                true,
+                "Packaging check must fail non-zero when tests/ or .env* are included"
+            );
         } finally {
             fs.rmSync(tmpPkgDir, { recursive: true, force: true });
         }
@@ -831,7 +989,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
     it("pins all CI/release actions to full commit SHAs, quotes test glob with >=150 floor, enforces main+CI gate, and publishes exact tested tarball via OIDC", async () => {
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-        assert.match(String(pkg.scripts?.test || ""), /"tests\/\*\*\/\*\.test\.ts"/, "package.json test script must quote tests/**/*.test.ts");
+        assert.match(
+            String(pkg.scripts?.test || ""),
+            /"tests\/\*\*\/\*\.test\.ts"/,
+            "package.json test script must quote tests/**/*.test.ts"
+        );
 
         for (const wfPath of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
             const content = fs.readFileSync(wfPath, "utf8");
@@ -868,12 +1030,25 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(releaseYml, /name:\s*npm-dist/);
         assert.match(releaseYml, /download-artifact@/);
         assert.match(releaseYml, /npm publish[^\n]*\.tgz[^\n]*--provenance/);
-        assert.doesNotMatch(releaseYml, /NODE_AUTH_TOKEN|NPM_TOKEN/, "npm publish should use OIDC trusted publishing without static NPM_TOKEN");
+        assert.doesNotMatch(
+            releaseYml,
+            /NODE_AUTH_TOKEN|NPM_TOKEN/,
+            "npm publish should use OIDC trusted publishing without static NPM_TOKEN"
+        );
 
-        assert.equal(fs.existsSync("scripts/verify-release-ci.mjs"), true, "scripts/verify-release-ci.mjs must exist");
-        assert.equal(fs.existsSync("scripts/run-tests-with-min.mjs"), true, "scripts/run-tests-with-min.mjs must exist");
+        assert.equal(
+            fs.existsSync("scripts/verify-release-ci.mjs"),
+            true,
+            "scripts/verify-release-ci.mjs must exist"
+        );
+        assert.equal(
+            fs.existsSync("scripts/run-tests-with-min.mjs"),
+            true,
+            "scripts/run-tests-with-min.mjs must exist"
+        );
 
-        const { evaluateCiRunStatus, parseTestSummaryCount } = await import("../scripts/verify-release-ci.mjs");
+        const { evaluateCiRunStatus, parseTestSummaryCount } =
+            await import("../scripts/verify-release-ci.mjs");
         assert.equal(parseTestSummaryCount("ℹ tests 160\nℹ pass 160"), 160);
         assert.throws(
             () =>
@@ -955,7 +1130,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             valMod.validateStartupEnv({ NODE_ENV: "production", AGENTGUARD_ALLOW_INSECURE: "true" })
         );
 
-        assert.equal(typeof valMod.warnUnprotectedSecurityKeys, "function", "warnUnprotectedSecurityKeys must exist");
+        assert.equal(
+            typeof valMod.warnUnprotectedSecurityKeys,
+            "function",
+            "warnUnprotectedSecurityKeys must exist"
+        );
         const warnsBoth: string[] = [];
         valMod.warnUnprotectedSecurityKeys({ NODE_ENV: "development" }, (msg: string) => warnsBoth.push(msg));
         assert.match(warnsBoth.join("\n"), /AGENTGUARD_WEBHOOK_KEK/);
@@ -984,7 +1163,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 const timer = setTimeout(() => {
                     try {
                         child.kill("SIGKILL");
-                    } catch { /* ignore */ }
+                    } catch {
+                        /* ignore */
+                    }
                     resolve();
                 }, 2000);
                 child.once("exit", () => {
@@ -1033,8 +1214,12 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 stdio: ["ignore", "pipe", "pipe"],
             });
             let devLogs = "";
-            devChild.stdout.on("data", (d) => { devLogs += d.toString(); });
-            devChild.stderr.on("data", (d) => { devLogs += d.toString(); });
+            devChild.stdout.on("data", (d) => {
+                devLogs += d.toString();
+            });
+            devChild.stderr.on("data", (d) => {
+                devLogs += d.toString();
+            });
             const deadline = Date.now() + 8000;
             while (
                 Date.now() < deadline &&
@@ -1064,24 +1249,135 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 stdio: ["ignore", "pipe", "pipe"],
             });
             let prodAllowLogs = "";
-            insecureProd.stdout.on("data", (d) => { prodAllowLogs += d.toString(); });
-            insecureProd.stderr.on("data", (d) => { prodAllowLogs += d.toString(); });
+            insecureProd.stdout.on("data", (d) => {
+                prodAllowLogs += d.toString();
+            });
+            insecureProd.stderr.on("data", (d) => {
+                prodAllowLogs += d.toString();
+            });
             const deadline2 = Date.now() + 8000;
             let readyOk = false;
             while (Date.now() < deadline2 && insecureProd.exitCode === null && !readyOk) {
                 try {
                     const r = await fetch(`http://127.0.0.1:${prodPort}/readyz`);
                     if (r.status === 200) readyOk = true;
-                } catch { /* wait */ }
+                } catch {
+                    /* wait */
+                }
                 if (!readyOk) await new Promise((r) => setTimeout(r, 100));
             }
             await stopChild(insecureProd);
-            assert.equal(readyOk, true, `Production server with AGENTGUARD_ALLOW_INSECURE=true must become ready (logs: ${prodAllowLogs})`);
+            assert.equal(
+                readyOk,
+                true,
+                `Production server with AGENTGUARD_ALLOW_INSECURE=true must become ready (logs: ${prodAllowLogs})`
+            );
             assert.match(prodAllowLogs, /AGENTGUARD_ALLOW_INSECURE=true/);
             assert.match(prodAllowLogs, /AGENTGUARD_WEBHOOK_KEK/);
             assert.match(prodAllowLogs, /AGENTGUARD_AUDIT_KEY/);
         } finally {
             for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
         }
+    });
+
+    it("enforces cleanup: no Wait comments, package.json-derived versions/User-Agents, updated SECURITY.md, pruned audit packs, ESLint+Prettier+CI lint, and no any in src/utils", async () => {
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+
+        // 1. validateToolResponse.ts has no Wait: comments
+        const vtrSrc = fs.readFileSync("src/tools/validateToolResponse.ts", "utf8");
+        assert.equal(
+            /\bWait:/i.test(vtrSrc),
+            false,
+            "Remove stale 'Wait:' comments from validateToolResponse.ts"
+        );
+
+        // 2. Runtime versions & User-Agents derive from package.json
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        const versionMod: any = await import("../src/utils/version.js");
+        assert.equal(versionMod.PACKAGE_VERSION, pkg.version);
+        const indexSrc = fs.readFileSync("src/index.ts", "utf8");
+        assert.equal(
+            indexSrc.includes(`"${pkg.version}"`),
+            false,
+            "src/index.ts must derive SERVER_VERSION from package.json"
+        );
+        const ssrfSrc = fs.readFileSync("src/utils/ssrfGuard.ts", "utf8");
+        const whDispSrc = fs.readFileSync("src/utils/webhookDispatcher.ts", "utf8");
+        assert.equal(
+            /AgentGuard-SSRFGuard\/3\.2/.test(ssrfSrc),
+            false,
+            "ssrfGuard User-Agent must derive version from package.json"
+        );
+        assert.equal(
+            /AgentGuard-MCP-Webhook\/4\.0\.0/.test(whDispSrc),
+            false,
+            "webhookDispatcher User-Agent must derive version from package.json"
+        );
+        assert.match(ssrfSrc, /PACKAGE_VERSION/);
+        assert.match(whDispSrc, /PACKAGE_VERSION/);
+
+        // 3. Updated SECURITY.md (current ReDoS approach, supported versions table, private reporting, response times, no personal email)
+        const secDoc = fs.readFileSync("SECURITY.md", "utf8");
+        assert.equal(
+            secDoc.includes("sjith310@gmail.com"),
+            false,
+            "SECURITY.md must not expose personal email"
+        );
+        assert.match(secDoc, /re2/i);
+        assert.match(secDoc, /worker/i);
+        assert.match(secDoc, /\|\s*Version\s*\|/i);
+        assert.match(secDoc, /GitHub Security Advisories/i);
+        assert.match(secDoc, /Response/i);
+
+        // 4. Stale REVIEW_PACK_1..4, AUDIT_REPORT.md, and docs/audit removed; docs/SECURITY_AUDIT_SUMMARY.md present
+        for (const removed of [
+            "AUDIT_REPORT.md",
+            "REVIEW_PACK_1.md",
+            "REVIEW_PACK_2.md",
+            "REVIEW_PACK_3.md",
+            "REVIEW_PACK_4.md",
+            "docs/audit",
+        ]) {
+            assert.equal(fs.existsSync(removed), false, `Expected ${removed} to be removed from tree`);
+        }
+        assert.equal(
+            fs.existsSync("docs/SECURITY_AUDIT_SUMMARY.md"),
+            true,
+            "Expected docs/SECURITY_AUDIT_SUMMARY.md to exist"
+        );
+
+        // 5. ESLint (@typescript-eslint) + Prettier configured and wired into CI
+        assert.equal(typeof pkg.devDependencies?.eslint, "string");
+        assert.equal(typeof pkg.devDependencies?.prettier, "string");
+        assert.ok(
+            typeof pkg.devDependencies?.["typescript-eslint"] === "string" ||
+                typeof pkg.devDependencies?.["@typescript-eslint/eslint-plugin"] === "string",
+            "Expected @typescript-eslint in devDependencies"
+        );
+        assert.equal(fs.existsSync("eslint.config.mjs") || fs.existsSync("eslint.config.js"), true);
+        assert.equal(
+            fs.existsSync(".prettierrc") ||
+                fs.existsSync(".prettierrc.json") ||
+                fs.existsSync("prettier.config.mjs"),
+            true
+        );
+        assert.match(String(pkg.scripts?.lint || ""), /eslint/i);
+        assert.equal(typeof pkg.scripts?.["format:check"], "string");
+        const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ci, /npm run lint/);
+        assert.match(ci, /npm run format:check/);
+
+        // 6. Zero explicit `any` type usage in src/utils/*.ts
+        const utilFiles = fs.readdirSync("src/utils").filter((f) => f.endsWith(".ts"));
+        for (const f of utilFiles) {
+            const content = fs.readFileSync(path.join("src/utils", f), "utf8");
+            assert.equal(
+                /(?::\s*any\b|\bas\s+any\b|<any>|Array<any>|\bany\[\])/.test(content),
+                false,
+                `Unexpected 'any' type in src/utils/${f}`
+            );
+        }
+        execFileSync("npx", ["--no-install", "eslint", "src/utils"], { encoding: "utf8" });
     });
 });

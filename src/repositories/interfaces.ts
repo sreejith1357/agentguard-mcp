@@ -19,7 +19,7 @@ export class CircuitLimitError extends Error {
     constructor(tenantId: string, limit: number) {
         super(
             `Tenant "${tenantId}" has reached the maximum of ${limit} circuit breakers ` +
-            `(MAX_CIRCUITS_PER_TENANT=${limit}). Delete unused circuits or raise MAX_CIRCUITS_PER_TENANT.`
+                `(MAX_CIRCUITS_PER_TENANT=${limit}). Delete unused circuits or raise MAX_CIRCUITS_PER_TENANT.`
         );
         this.name = "CircuitLimitError";
         this.tenantId = tenantId;
@@ -34,7 +34,7 @@ export class BaselineLimitError extends Error {
     constructor(tenantId: string, limit: number) {
         super(
             `Tenant "${tenantId}" has reached the maximum of ${limit} metric baselines ` +
-            `(MAX_BASELINES_PER_TENANT=${limit}). Delete unused baselines with hard_delete=true or raise MAX_BASELINES_PER_TENANT.`
+                `(MAX_BASELINES_PER_TENANT=${limit}). Delete unused baselines with hard_delete=true or raise MAX_BASELINES_PER_TENANT.`
         );
         this.name = "BaselineLimitError";
         this.tenantId = tenantId;
@@ -101,9 +101,20 @@ export interface AtomicCircuitResetResult {
 }
 
 export interface ICircuitBreakerRepository {
-    get(name: string, tenantId?: string, projectId?: string): Promise<CircuitRow | undefined> | CircuitRow | undefined;
-    upsert(name: string, data: Partial<CircuitRow>, tenantId?: string, projectId?: string): Promise<void> | void;
-    recordResultAtomic(params: AtomicCircuitRecordParams): Promise<AtomicCircuitRecordResult> | AtomicCircuitRecordResult;
+    get(
+        name: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<CircuitRow | undefined> | CircuitRow | undefined;
+    upsert(
+        name: string,
+        data: Partial<CircuitRow>,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> | void;
+    recordResultAtomic(
+        params: AtomicCircuitRecordParams
+    ): Promise<AtomicCircuitRecordResult> | AtomicCircuitRecordResult;
     tryTransitionOpenToHalfOpen(
         name: string,
         cooldownSeconds: number,
@@ -150,24 +161,68 @@ export interface AtomicBaselineUpdateResult {
 }
 
 export interface IBaselineRepository {
-    get(metricName: string, tenantId?: string, projectId?: string): Promise<BaselineRow | undefined> | BaselineRow | undefined;
-    upsert(metricName: string, data: Partial<BaselineRow>, tenantId?: string, projectId?: string): Promise<void> | void;
-    recordObservation(metricName: string, value: number, tenantId?: string, projectId?: string): Promise<void> | void;
-    recordAndUpdateBaselineAtomic(params: AtomicBaselineUpdateParams): Promise<AtomicBaselineUpdateResult> | AtomicBaselineUpdateResult;
-    reset(metricName: string, hardDelete?: boolean, tenantId?: string, projectId?: string): Promise<void> | void;
-    getRecentObservations(metricName: string, limit: number, tenantId?: string, projectId?: string): Promise<ObservationRow[]> | ObservationRow[];
+    get(
+        metricName: string,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<BaselineRow | undefined> | BaselineRow | undefined;
+    upsert(
+        metricName: string,
+        data: Partial<BaselineRow>,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> | void;
+    recordObservation(
+        metricName: string,
+        value: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> | void;
+    recordAndUpdateBaselineAtomic(
+        params: AtomicBaselineUpdateParams
+    ): Promise<AtomicBaselineUpdateResult> | AtomicBaselineUpdateResult;
+    reset(
+        metricName: string,
+        hardDelete?: boolean,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void> | void;
+    getRecentObservations(
+        metricName: string,
+        limit: number,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<ObservationRow[]> | ObservationRow[];
     getObservationCount(metricName: string, tenantId?: string, projectId?: string): Promise<number> | number;
-    getStats(tenantId?: string, projectId?: string): Promise<{ total_metrics_tracked: number; confident_baselines: number }> | { total_metrics_tracked: number; confident_baselines: number };
+    getStats(
+        tenantId?: string,
+        projectId?: string
+    ):
+        | Promise<{ total_metrics_tracked: number; confident_baselines: number }>
+        | { total_metrics_tracked: number; confident_baselines: number };
     clearCache?(): void;
 }
 
 export interface ICausalTraceRepository {
-    append<T extends object>(sessionId: string, record: T, tenantId?: string, projectId?: string): Promise<void>;
+    append<T extends object>(
+        sessionId: string,
+        record: T,
+        tenantId?: string,
+        projectId?: string
+    ): Promise<void>;
     readAll<T = CheckpointEntry>(sessionId: string, tenantId?: string, projectId?: string): Promise<T[]>;
     queryHistory(options: QueryHistoryOptions): Promise<QueryHistoryResult> | QueryHistoryResult;
-    getLineageForFailures(sessionId: string, failedCheckpointIds: string[], tenantId?: string, projectId?: string): Promise<CheckpointEntry[]> | CheckpointEntry[];
+    getLineageForFailures(
+        sessionId: string,
+        failedCheckpointIds: string[],
+        tenantId?: string,
+        projectId?: string
+    ): Promise<CheckpointEntry[]> | CheckpointEntry[];
     countRecords(sessionId: string, tenantId?: string, projectId?: string): Promise<number>;
-    getStats(tenantId?: string, projectId?: string): Promise<{ total_sessions: number; total_checkpoints: number }>;
+    getStats(
+        tenantId?: string,
+        projectId?: string
+    ): Promise<{ total_sessions: number; total_checkpoints: number }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +341,9 @@ export interface ControlPlaneMaintenanceResult {
 
 export interface IControlPlaneRepository {
     // API Keys & Tenants
-    verifyApiKeyByHash(keyHash: string): Promise<ControlPlaneVerifiedKey | null> | ControlPlaneVerifiedKey | null;
+    verifyApiKeyByHash(
+        keyHash: string
+    ): Promise<ControlPlaneVerifiedKey | null> | ControlPlaneVerifiedKey | null;
     touchApiKeyLastUsed(keyId: string, usedAt: string): Promise<void> | void;
     insertApiKey(record: {
         id: string;
@@ -299,7 +356,9 @@ export interface IControlPlaneRepository {
         created_at: string;
     }): Promise<void> | void;
     listApiKeys(tenant_id?: string): Promise<ControlPlaneApiKeyRow[]> | ControlPlaneApiKeyRow[];
-    revokeApiKey(keyId: string): Promise<{ revoked: boolean; key_hash?: string }> | { revoked: boolean; key_hash?: string };
+    revokeApiKey(
+        keyId: string
+    ): Promise<{ revoked: boolean; key_hash?: string }> | { revoked: boolean; key_hash?: string };
     upsertTenant(record: {
         tenant_id: string;
         name: string;
@@ -341,9 +400,18 @@ export interface IControlPlaneRepository {
     // Call Logs & Analytics
     insertCallLog(entry: ControlPlaneCallLogInput): Promise<void> | void;
     getMonthlyCallCount(tenant_id: string, month_key: string): Promise<number> | number;
-    getUsageStats(tenant_id: string, month_key: string): Promise<ControlPlaneUsageStats> | ControlPlaneUsageStats;
-    getAllTenantsStats(month_key: string): Promise<{ tenant_id: string; total_calls: number }[]> | { tenant_id: string; total_calls: number }[];
-    getMonthlyUsageSummary(month_key: string): Promise<{ total_calls_this_month: number; active_tenants_this_month: number }> | { total_calls_this_month: number; active_tenants_this_month: number };
+    getUsageStats(
+        tenant_id: string,
+        month_key: string
+    ): Promise<ControlPlaneUsageStats> | ControlPlaneUsageStats;
+    getAllTenantsStats(
+        month_key: string
+    ): Promise<{ tenant_id: string; total_calls: number }[]> | { tenant_id: string; total_calls: number }[];
+    getMonthlyUsageSummary(
+        month_key: string
+    ):
+        | Promise<{ total_calls_this_month: number; active_tenants_this_month: number }>
+        | { total_calls_this_month: number; active_tenants_this_month: number };
 
     // Webhooks & Deliveries
     insertWebhook(record: {
@@ -357,11 +425,19 @@ export interface IControlPlaneRepository {
     listWebhooks(tenant_id?: string): Promise<ControlPlaneWebhookRow[]> | ControlPlaneWebhookRow[];
     deleteWebhook(hookId: string): Promise<boolean> | boolean;
     insertWebhookDelivery(record: ControlPlaneWebhookDelivery): Promise<void> | void;
-    listWebhookDeliveries(tenant_id?: string, limit?: number): Promise<ControlPlaneWebhookDelivery[]> | ControlPlaneWebhookDelivery[];
+    listWebhookDeliveries(
+        tenant_id?: string,
+        limit?: number
+    ): Promise<ControlPlaneWebhookDelivery[]> | ControlPlaneWebhookDelivery[];
 
     // Admin Audit Logs
     insertAdminAuditLog(record: ControlPlaneAuditLog): Promise<void> | void;
-    listAdminAuditLogs(opts: { limit: number; action?: string; tenant_id?: string; since?: string }): Promise<ControlPlaneAuditLog[]> | ControlPlaneAuditLog[];
+    listAdminAuditLogs(opts: {
+        limit: number;
+        action?: string;
+        tenant_id?: string;
+        since?: string;
+    }): Promise<ControlPlaneAuditLog[]> | ControlPlaneAuditLog[];
 
     // Retention Maintenance
     runMaintenance(cutoffs: {

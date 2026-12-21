@@ -125,8 +125,8 @@ export function computeNextBaselineRow(
     const status: BaselineStatus = degradation.degraded
         ? "degraded"
         : observation_count >= params.minActiveSamples
-        ? "active"
-        : "learning";
+          ? "active"
+          : "learning";
 
     const row: BaselineRow = {
         tenant_id: params.tenant_id,
@@ -244,11 +244,7 @@ export async function getRecentObservationsAsync(
     return await getBaselineRepository().getRecentObservations(metric_name, limit, tenantId, projectId);
 }
 
-export function getObservationCount(
-    metric_name: string,
-    tenantId?: string,
-    projectId?: string
-): number {
+export function getObservationCount(metric_name: string, tenantId?: string, projectId?: string): number {
     const res = getBaselineRepository().getObservationCount(metric_name, tenantId, projectId);
     return res instanceof Promise ? 0 : res;
 }

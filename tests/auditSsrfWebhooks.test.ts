@@ -81,30 +81,48 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const keyPath = path.join(tmpDir, "key.pem");
         const certPath = path.join(tmpDir, "cert.pem");
 
-        execFileSync("openssl", [
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", keyPath, "-out", certPath,
-            "-days", "1", "-subj", "/CN=pinned-tls.test",
-            "-addext", "subjectAltName=DNS:pinned-tls.test,IP:127.0.0.1",
-        ], { stdio: "ignore" });
+        execFileSync(
+            "openssl",
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                keyPath,
+                "-out",
+                certPath,
+                "-days",
+                "1",
+                "-subj",
+                "/CN=pinned-tls.test",
+                "-addext",
+                "subjectAltName=DNS:pinned-tls.test,IP:127.0.0.1",
+            ],
+            { stdio: "ignore" }
+        );
 
         const key = fs.readFileSync(keyPath);
         const cert = fs.readFileSync(certPath);
         let observedSni = "";
         let observedHost = "";
 
-        const tlsServer = https.createServer({
-            key,
-            cert,
-            SNICallback: (servername, cb) => {
-                observedSni = servername;
-                cb(null, tls.createSecureContext({ key, cert }));
+        const tlsServer = https.createServer(
+            {
+                key,
+                cert,
+                SNICallback: (servername, cb) => {
+                    observedSni = servername;
+                    cb(null, tls.createSecureContext({ key, cert }));
+                },
             },
-        }, (req, res) => {
-            observedHost = String(req.headers.host || "");
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true }));
-        });
+            (req, res) => {
+                observedHost = String(req.headers.host || "");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true }));
+            }
+        );
 
         await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve()));
         const tlsPort = (tlsServer.address() as any).port;
@@ -117,14 +135,22 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // Without trusted CA, TLS cert verification must reject self-signed cert
             await assert.rejects(
-                () => executeSSRFRequest(`https://pinned-tls.test:${tlsPort}/check`, { allowLoopback: true, allowedPorts: [tlsPort] }),
+                () =>
+                    executeSSRFRequest(`https://pinned-tls.test:${tlsPort}/check`, {
+                        allowLoopback: true,
+                        allowedPorts: [tlsPort],
+                    }),
                 (err: any) => err?.code === "DEPTH_ZERO_SELF_SIGNED_CERT"
             );
 
             // With trusted CA in NODE_EXTRA_CA_CERTS, verify SNI & Host preservation over pinned IP
-            const child = spawn(process.execPath, [
-                "--import", "tsx", "-e",
-                `
+            const child = spawn(
+                process.execPath,
+                [
+                    "--import",
+                    "tsx",
+                    "-e",
+                    `
                 import dns from "node:dns/promises";
                 import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
                 dns.resolve4 = async () => ["127.0.0.1"];
@@ -132,10 +158,14 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 const res = await executeSSRFRequest("https://pinned-tls.test:${tlsPort}/check", { allowLoopback: true, allowedPorts: [${tlsPort}], captureBody: true });
                 console.log(JSON.stringify(res));
                 `,
-            ], { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } });
+                ],
+                { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } }
+            );
 
             let stdout = "";
-            child.stdout.on("data", (d) => { stdout += d; });
+            child.stdout.on("data", (d) => {
+                stdout += d;
+            });
             const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
             assert.equal(code, 0);
             const parsed = JSON.parse(stdout.trim());
@@ -176,7 +206,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
     });
 
     it("enforces scheme restrictions, redirect limits, maxBodyBytes capture, timeouts, and ignores HTTP_PROXY", async () => {
-        for (const badSchemeUrl of ["file:///etc/passwd", "ftp://example.com/", "gopher://127.0.0.1:6379/_INFO"]) {
+        for (const badSchemeUrl of [
+            "file:///etc/passwd",
+            "ftp://example.com/",
+            "gopher://127.0.0.1:6379/_INFO",
+        ]) {
             await assert.rejects(
                 () => executeSSRFRequest(badSchemeUrl),
                 (err: any) => err instanceof SSRFBlockError
@@ -247,7 +281,12 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // Max redirects enforced
             await assert.rejects(
-                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/hop1`, { allowLoopback: true, allowedPorts: [appPort], maxRedirects: 1 }),
+                () =>
+                    executeSSRFRequest(`http://127.0.0.1:${appPort}/hop1`, {
+                        allowLoopback: true,
+                        allowedPorts: [appPort],
+                        maxRedirects: 1,
+                    }),
                 /TOO_MANY_REDIRECTS/
             );
 
@@ -262,13 +301,21 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             // timeoutMs triggers TIMEOUT error on stalled server
             await assert.rejects(
-                () => executeSSRFRequest(`http://127.0.0.1:${appPort}/stall`, { allowLoopback: true, allowedPorts: [appPort], timeoutMs: 120 }),
+                () =>
+                    executeSSRFRequest(`http://127.0.0.1:${appPort}/stall`, {
+                        allowLoopback: true,
+                        allowedPorts: [appPort],
+                        timeoutMs: 120,
+                    }),
                 /TIMEOUT/
             );
         } finally {
-            if (origHttpProxy === undefined) delete process.env.HTTP_PROXY; else process.env.HTTP_PROXY = origHttpProxy;
-            if (origHttpsProxy === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = origHttpsProxy;
-            if (origAllProxy === undefined) delete process.env.ALL_PROXY; else process.env.ALL_PROXY = origAllProxy;
+            if (origHttpProxy === undefined) delete process.env.HTTP_PROXY;
+            else process.env.HTTP_PROXY = origHttpProxy;
+            if (origHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+            else process.env.HTTPS_PROXY = origHttpsProxy;
+            if (origAllProxy === undefined) delete process.env.ALL_PROXY;
+            else process.env.ALL_PROXY = origAllProxy;
             await Promise.all([
                 new Promise<void>((r) => proxySrv.close(() => r())),
                 new Promise<void>((r) => appSrv.close(() => r())),
@@ -331,7 +378,10 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             assert.equal(delivered, true);
             assert.equal(receivedSigVersion, "v2");
             const parts = Object.fromEntries(receivedSig.split(",").map((s) => s.split("=")));
-            const expectedHmac = crypto.createHmac("sha256", created.secret).update(`${parts.t}.${receivedBody}`).digest("hex");
+            const expectedHmac = crypto
+                .createHmac("sha256", created.secret)
+                .update(`${parts.t}.${receivedBody}`)
+                .digest("hex");
             assert.equal(parts.v2, expectedHmac);
         } finally {
             await new Promise<void>((r) => hookSrv.close(() => r()));
@@ -339,8 +389,18 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
     });
 
     it("AG-008: blocks trailing-dot hostnames/IPs in getSSRFBlockCategory and private DNS resolution in createWebhookAsync", async () => {
-        for (const host of ["localhost.", "metadata.google.internal.", "svc.local.", "127.0.0.1.", "169.254.169.254."]) {
-            assert.notEqual(getSSRFBlockCategory(host), null, `Expected trailing-dot host ${host} to be blocked`);
+        for (const host of [
+            "localhost.",
+            "metadata.google.internal.",
+            "svc.local.",
+            "127.0.0.1.",
+            "169.254.169.254.",
+        ]) {
+            assert.notEqual(
+                getSSRFBlockCategory(host),
+                null,
+                `Expected trailing-dot host ${host} to be blocked`
+            );
         }
 
         const tid = `wh-ag008-${Date.now()}`;
@@ -364,12 +424,27 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-ssrf-downgrade-"));
         const keyPath = path.join(tmpDir, "key.pem");
         const certPath = path.join(tmpDir, "cert.pem");
-        execFileSync("openssl", [
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", keyPath, "-out", certPath,
-            "-days", "1", "-subj", "/CN=localhost",
-            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-        ], { stdio: "ignore" });
+        execFileSync(
+            "openssl",
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                keyPath,
+                "-out",
+                certPath,
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            ],
+            { stdio: "ignore" }
+        );
 
         let httpHit = false;
         const plainSrv = http.createServer((_req, res) => {
@@ -380,20 +455,27 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         await new Promise<void>((r) => plainSrv.listen(0, "127.0.0.1", r));
         const plainPort = (plainSrv.address() as any).port;
 
-        const tlsSrv = https.createServer({
-            key: fs.readFileSync(keyPath),
-            cert: fs.readFileSync(certPath),
-        }, (_req, res) => {
-            res.writeHead(302, { Location: `http://127.0.0.1:${plainPort}/downgraded` });
-            res.end();
-        });
+        const tlsSrv = https.createServer(
+            {
+                key: fs.readFileSync(keyPath),
+                cert: fs.readFileSync(certPath),
+            },
+            (_req, res) => {
+                res.writeHead(302, { Location: `http://127.0.0.1:${plainPort}/downgraded` });
+                res.end();
+            }
+        );
         await new Promise<void>((r) => tlsSrv.listen(0, "127.0.0.1", r));
         const tlsPort = (tlsSrv.address() as any).port;
 
         try {
-            const child = spawn(process.execPath, [
-                "--import", "tsx", "-e",
-                `
+            const child = spawn(
+                process.execPath,
+                [
+                    "--import",
+                    "tsx",
+                    "-e",
+                    `
                 import { executeSSRFRequest } from "./src/utils/ssrfGuard.js";
                 try {
                     await executeSSRFRequest("https://127.0.0.1:${tlsPort}/start", { allowLoopback: true, allowedPorts: [${tlsPort}, ${plainPort}] });
@@ -402,9 +484,13 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                     console.log(err.code || err.name || err.message);
                 }
                 `,
-            ], { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } });
+                ],
+                { env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath } }
+            );
             let stdout = "";
-            child.stdout.on("data", (d) => { stdout += d; });
+            child.stdout.on("data", (d) => {
+                stdout += d;
+            });
             const code = await new Promise<number | null>((r) => child.on("close", r));
             assert.equal(code, 0);
             assert.equal(httpHit, false, "Expected HTTPS->HTTP redirect target not to be contacted");
@@ -479,7 +565,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             });
             await new Promise((r) => setTimeout(r, 30));
             assert.equal(capped.body?.length, 128);
-            assert.equal(infiniteAbortedEarly, true, `Expected early socket abort, sent ${infiniteChunksSent} chunks`);
+            assert.equal(
+                infiniteAbortedEarly,
+                true,
+                `Expected early socket abort, sent ${infiniteChunksSent} chunks`
+            );
 
             await assert.rejects(
                 () =>
@@ -498,22 +588,30 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
     it("AG-034: canonicalizes integer, octal, hex, and shorthand IPv4 inputs directly inside SSRF helpers", async () => {
         const directIpBypassInputs: Array<[string, string]> = [
-            ["2130706433", "ipv4_loopback"],       // 127.0.0.1 decimal
-            ["0177.0.0.1", "ipv4_loopback"],       // 127.0.0.1 octal
-            ["0x7f000001", "ipv4_loopback"],       // 127.0.0.1 hex
-            ["0x7f.0.0.1.", "ipv4_loopback"],      // hex + trailing dot
-            ["127.1", "ipv4_loopback"],            // shorthand IPv4
-            ["0", "ipv4_loopback"],                // 0.0.0.0
-            ["2852039166", "ipv4_link_local"],     // 169.254.169.254 decimal
+            ["2130706433", "ipv4_loopback"], // 127.0.0.1 decimal
+            ["0177.0.0.1", "ipv4_loopback"], // 127.0.0.1 octal
+            ["0x7f000001", "ipv4_loopback"], // 127.0.0.1 hex
+            ["0x7f.0.0.1.", "ipv4_loopback"], // hex + trailing dot
+            ["127.1", "ipv4_loopback"], // shorthand IPv4
+            ["0", "ipv4_loopback"], // 0.0.0.0
+            ["2852039166", "ipv4_link_local"], // 169.254.169.254 decimal
             ["0251.0376.0251.0376", "ipv4_link_local"], // 169.254.169.254 octal
-            ["0xa9fea9fe", "ipv4_link_local"],     // 169.254.169.254 hex
-            ["167772161", "ipv4_private"],         // 10.0.0.1 decimal
+            ["0xa9fea9fe", "ipv4_link_local"], // 169.254.169.254 hex
+            ["167772161", "ipv4_private"], // 10.0.0.1 decimal
             ["user:pass@127.0.0.1", "ipv4_loopback"],
         ];
 
         for (const [host, category] of directIpBypassInputs) {
-            assert.equal(getSSRFBlockCategory(host), category, `Expected getSSRFBlockCategory("${host}") -> ${category}`);
-            assert.equal(isPrivateOrReservedIP(host), true, `Expected isPrivateOrReservedIP("${host}") -> true`);
+            assert.equal(
+                getSSRFBlockCategory(host),
+                category,
+                `Expected getSSRFBlockCategory("${host}") -> ${category}`
+            );
+            assert.equal(
+                isPrivateOrReservedIP(host),
+                true,
+                `Expected isPrivateOrReservedIP("${host}") -> true`
+            );
         }
 
         await assert.rejects(
@@ -559,9 +657,21 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const webhookCrypto: any = await import("../src/utils/webhookCrypto.js");
         const schemaMod: any = await import("../src/db/schema.js");
 
-        assert.equal(typeof webhookDisp.verifyWebhookSignature, "function", "Expected verifyWebhookSignature export");
-        assert.equal(typeof webhookCrypto.encryptWebhookSecret, "function", "Expected encryptWebhookSecret export");
-        assert.equal(typeof webhookCrypto.decryptWebhookSecret, "function", "Expected decryptWebhookSecret export");
+        assert.equal(
+            typeof webhookDisp.verifyWebhookSignature,
+            "function",
+            "Expected verifyWebhookSignature export"
+        );
+        assert.equal(
+            typeof webhookCrypto.encryptWebhookSecret,
+            "function",
+            "Expected encryptWebhookSecret export"
+        );
+        assert.equal(
+            typeof webhookCrypto.decryptWebhookSecret,
+            "function",
+            "Expected decryptWebhookSecret export"
+        );
 
         // 1. Signature v2 (`X-AgentGuard-Signature-Version: v2`, `t=...,v2=...`) + backward-compatible v1 receivers
         const secret = "whsec_ag036_test_signing_key_123456";
@@ -570,22 +680,104 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const goodSig = crypto.createHmac("sha256", secret).update(`${nowSec}.${body}`).digest("hex");
         const legacyBodyOnlySig = crypto.createHmac("sha256", secret).update(body).digest("hex");
 
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec + 100, "v2"), true);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec},v2=${goodSig}`,
+                secret,
+                300,
+                nowSec + 100,
+                "v2"
+            ),
+            true
+        );
         // Reject tampered timestamp even with same v2
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec + 1},v2=${goodSig}`, secret, 300, nowSec + 100, "v2"), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec + 1},v2=${goodSig}`,
+                secret,
+                300,
+                nowSec + 100,
+                "v2"
+            ),
+            false
+        );
         // Reject downgrade when header asserts v2 but payload only carries v1
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100, "v2"), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec},v1=${goodSig}`,
+                secret,
+                300,
+                nowSec + 100,
+                "v2"
+            ),
+            false
+        );
         // Backward compatibility: still accept v1 (timestamped and legacy body-only) when version header is absent or v1
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100), true);
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `v1=${legacyBodyOnlySig}`, secret, 300, nowSec + 100, "v1"), true);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v1=${goodSig}`, secret, 300, nowSec + 100),
+            true
+        );
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `v1=${legacyBodyOnlySig}`,
+                secret,
+                300,
+                nowSec + 100,
+                "v1"
+            ),
+            true
+        );
         // Reject tampered timestamp even with same v1
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec + 1},v1=${goodSig}`, secret, 300, nowSec + 100), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec + 1},v1=${goodSig}`,
+                secret,
+                300,
+                nowSec + 100
+            ),
+            false
+        );
         // Reject stale timestamp past tolerance
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec + 301, "v2"), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec},v2=${goodSig}`,
+                secret,
+                300,
+                nowSec + 301,
+                "v2"
+            ),
+            false
+        );
         // Reject far-future timestamp past tolerance
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${goodSig}`, secret, 300, nowSec - 301, "v2"), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec},v2=${goodSig}`,
+                secret,
+                300,
+                nowSec - 301,
+                "v2"
+            ),
+            false
+        );
         // Reject wrong HMAC
-        assert.equal(webhookDisp.verifyWebhookSignature(body, `t=${nowSec},v2=${"0".repeat(64)}`, secret, 300, nowSec, "v2"), false);
+        assert.equal(
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${nowSec},v2=${"0".repeat(64)}`,
+                secret,
+                300,
+                nowSec,
+                "v2"
+            ),
+            false
+        );
 
         // 2. AES-256-GCM secret encryption at rest + plaintext row migration
         const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
@@ -621,8 +813,13 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             assert.ok(created.secret.startsWith("whsec_"), "Returned secret on creation should be plaintext");
 
             const db = schemaMod.default;
-            const rawRow = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(created.id) as { secret: string };
-            assert.ok(rawRow.secret.startsWith("enc:v2:"), `Expected AAD-bound enc:v2 encrypted secret in DB, got: ${rawRow.secret}`);
+            const rawRow = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(created.id) as {
+                secret: string;
+            };
+            assert.ok(
+                rawRow.secret.startsWith("enc:v2:"),
+                `Expected AAD-bound enc:v2 encrypted secret in DB, got: ${rawRow.secret}`
+            );
             assert.notEqual(rawRow.secret, created.secret);
             assert.equal(webhookCrypto.decryptWebhookSecret(rawRow.secret, created.id), created.secret);
 
@@ -678,7 +875,10 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                     { maxRetries: 1, allowLoopback: true, allowedPorts: [hookPort] }
                 );
                 assert.equal(deliveredV2Only, true);
-                assert.equal(legacyV1Verify((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret), false);
+                assert.equal(
+                    legacyV1Verify((hookSrv as any).lastBody, (hookSrv as any).lastSig, created.secret),
+                    false
+                );
                 assert.equal(
                     webhookDisp.verifyWebhookSignature(
                         (hookSrv as any).lastBody,
@@ -700,16 +900,31 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             const legacySecret = "whsec_legacy_plaintext_secret_987654";
             db.prepare(
                 "INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
-            ).run(legacyId, tid, "https://93.184.216.34/legacy", legacySecret, '["circuit.tripped"]', new Date().toISOString());
+            ).run(
+                legacyId,
+                tid,
+                "https://93.184.216.34/legacy",
+                legacySecret,
+                '["circuit.tripped"]',
+                new Date().toISOString()
+            );
 
             const migratedCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
             assert.ok(migratedCount >= 1);
-            const firstCiphertext = (db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string }).secret;
+            const firstCiphertext = (
+                db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string }
+            ).secret;
             const secondCount = webhookCrypto.migrateWebhookSecretsSqlite(db);
             assert.equal(secondCount, 0, "Migration must be idempotent");
 
-            const migratedRaw = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as { secret: string };
-            assert.equal(migratedRaw.secret, firstCiphertext, "Second migration must not double-encrypt or rewrite ciphertext");
+            const migratedRaw = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(legacyId) as {
+                secret: string;
+            };
+            assert.equal(
+                migratedRaw.secret,
+                firstCiphertext,
+                "Second migration must not double-encrypt or rewrite ciphertext"
+            );
             assert.ok(migratedRaw.secret.startsWith("enc:v2:"));
             assert.equal(webhookCrypto.decryptWebhookSecret(migratedRaw.secret, legacyId), legacySecret);
 
@@ -725,7 +940,12 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 /AGENTGUARD_WEBHOOK_KEK.*required to migrate/i
             );
             await assert.rejects(
-                () => webhookCrypto.migrateWebhookSecretsPostgres({ async query() { return { rows: [], rowCount: 0 }; } }),
+                () =>
+                    webhookCrypto.migrateWebhookSecretsPostgres({
+                        async query() {
+                            return { rows: [], rowCount: 0 };
+                        },
+                    }),
                 /AGENTGUARD_WEBHOOK_KEK.*required to migrate/i
             );
             assert.throws(
@@ -746,20 +966,35 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
             const testKek2 = crypto.randomBytes(32).toString("hex");
             // Wrong old KEK fails atomically without altering rows
-            assert.throws(
-                () => webhookCrypto.rotateWebhookSecretsSqlite(rotDb, testKek2, crypto.randomBytes(32).toString("hex"))
+            assert.throws(() =>
+                webhookCrypto.rotateWebhookSecretsSqlite(
+                    rotDb,
+                    testKek2,
+                    crypto.randomBytes(32).toString("hex")
+                )
             );
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
             assert.equal(
-                webhookCrypto.decryptWebhookSecret((rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret, "wh_rot_1"),
+                webhookCrypto.decryptWebhookSecret(
+                    (
+                        rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as {
+                            secret: string;
+                        }
+                    ).secret,
+                    "wh_rot_1"
+                ),
                 plainA
             );
 
             // Key rotation: valid KEK_1 -> KEK_2 + zero-downtime AGENTGUARD_WEBHOOK_PREVIOUS_KEK fallback
             const rotatedCount = webhookCrypto.rotateWebhookSecretsSqlite(rotDb, testKek2, testKek);
             assert.equal(rotatedCount, 2);
-            const rotatedRaw = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }).secret;
-            const rotatedPlainB = (rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_2'").get() as { secret: string }).secret;
+            const rotatedRaw = (
+                rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_1'").get() as { secret: string }
+            ).secret;
+            const rotatedPlainB = (
+                rotDb.prepare("SELECT secret FROM webhooks WHERE id = 'wh_rot_2'").get() as { secret: string }
+            ).secret;
             assert.notEqual(rotatedRaw, encA);
             assert.ok(rotatedPlainB.startsWith("enc:v2:"));
 
@@ -798,7 +1033,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             };
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek;
             assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 1);
-            assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec), 0, "Postgres migration must be idempotent");
+            assert.equal(
+                await webhookCrypto.migrateWebhookSecretsPostgres(mockPgExec),
+                0,
+                "Postgres migration must be idempotent"
+            );
             assert.ok(pgSecret.startsWith("enc:v2:"));
             assert.equal(webhookCrypto.decryptWebhookSecret(pgSecret, "wh_pg_1"), "whsec_pg_plain_123");
 
@@ -827,7 +1066,9 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             const txPool = {
                 async query(text: string, values?: unknown[]) {
                     if (text.includes("WHERE secret NOT LIKE")) {
-                        const out = [...rows.entries()].filter(([, s]) => !s.startsWith("enc:v2:")).map(([id, secret]) => ({ id, secret }));
+                        const out = [...rows.entries()]
+                            .filter(([, s]) => !s.startsWith("enc:v2:"))
+                            .map(([id, secret]) => ({ id, secret }));
                         return { rows: out, rowCount: out.length };
                     }
                     if (text.includes("SELECT id, secret FROM webhooks")) {
@@ -868,8 +1109,15 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             // Mixed table (wh_tx_1 under oldKek, wh_tx_2 already under newKek2): rotates only wh_tx_1 (count=1) inside BEGIN/COMMIT
             assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(txPool, testKek2, testKek), 1);
             assert.ok(txLog.includes("BEGIN"), "Expected rotateWebhookSecretsPostgres to open transaction");
-            assert.ok(txLog.includes("COMMIT"), "Expected rotateWebhookSecretsPostgres to commit transaction");
-            assert.equal(rows.get("wh_tx_2"), encAlreadyNew, "Expected already-rotated row to remain untouched");
+            assert.ok(
+                txLog.includes("COMMIT"),
+                "Expected rotateWebhookSecretsPostgres to commit transaction"
+            );
+            assert.equal(
+                rows.get("wh_tx_2"),
+                encAlreadyNew,
+                "Expected already-rotated row to remain untouched"
+            );
             assert.equal(await webhookCrypto.rotateWebhookSecretsPostgres(txPool, testKek2, testKek), 0);
 
             // migrateWebhookSecretsPostgres wraps plaintext updates in BEGIN/COMMIT and skips encrypted rows
@@ -878,7 +1126,10 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             process.env.AGENTGUARD_WEBHOOK_KEK = testKek2;
             assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(txPool), 1);
             assert.ok(txLog.includes("BEGIN"), "Expected migrateWebhookSecretsPostgres to open transaction");
-            assert.ok(txLog.includes("COMMIT"), "Expected migrateWebhookSecretsPostgres to commit transaction");
+            assert.ok(
+                txLog.includes("COMMIT"),
+                "Expected migrateWebhookSecretsPostgres to commit transaction"
+            );
             assert.equal(await webhookCrypto.migrateWebhookSecretsPostgres(txPool), 0);
 
             const runbook = fs.readFileSync("docs/RUNBOOK_BACKUP_RESTORE.md", "utf8");
@@ -904,21 +1155,53 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
 
         // Captured v1 signature paired with a forged fresh timestamp is accepted by legacy v1 fallback
         assert.equal(
-            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v1=${capturedV1}`, secret, 300, forgedNowSec, undefined, false),
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${forgedNowSec},v1=${capturedV1}`,
+                secret,
+                300,
+                forgedNowSec,
+                undefined,
+                false
+            ),
             true
         );
         // With requireV2 = true, captured v1 with forged `t` MUST be rejected!
         assert.equal(
-            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v1=${capturedV1}`, secret, 300, forgedNowSec, undefined, true),
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${forgedNowSec},v1=${capturedV1}`,
+                secret,
+                300,
+                forgedNowSec,
+                undefined,
+                true
+            ),
             false
         );
         // With requireV2 = true, valid v2 at forgedNowSec succeeds (and version="v1" downgrade is rejected)
         assert.equal(
-            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`, secret, 300, forgedNowSec, "v2", true),
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`,
+                secret,
+                300,
+                forgedNowSec,
+                "v2",
+                true
+            ),
             true
         );
         assert.equal(
-            webhookDisp.verifyWebhookSignature(body, `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`, secret, 300, forgedNowSec, "v1", true),
+            webhookDisp.verifyWebhookSignature(
+                body,
+                `t=${forgedNowSec},v2=${validV2},v1=${capturedV1}`,
+                secret,
+                300,
+                forgedNowSec,
+                "v1",
+                true
+            ),
             false
         );
         assert.equal(capturedSec < forgedNowSec, true);
@@ -952,8 +1235,24 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 is_active: true,
                 created_at: new Date().toISOString(),
             };
-            assert.equal(await webhookDisp.deliverWebhookWithRetry(wh, "circuit.tripped", { tool: "t1" }, { allowLoopback: true, allowedPorts: [port] }), true);
-            assert.equal(await webhookDisp.deliverWebhookWithRetry(wh, "circuit.tripped", { tool: "t2" }, { allowLoopback: true, allowedPorts: [port] }), true);
+            assert.equal(
+                await webhookDisp.deliverWebhookWithRetry(
+                    wh,
+                    "circuit.tripped",
+                    { tool: "t1" },
+                    { allowLoopback: true, allowedPorts: [port] }
+                ),
+                true
+            );
+            assert.equal(
+                await webhookDisp.deliverWebhookWithRetry(
+                    wh,
+                    "circuit.tripped",
+                    { tool: "t2" },
+                    { allowLoopback: true, allowedPorts: [port] }
+                ),
+                true
+            );
             assert.equal(seenDeliveries.length, 2);
             for (const d of seenDeliveries) {
                 assert.match(d.headerId, /^[0-9a-f-]{36}$/i);
@@ -1023,11 +1322,22 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             assert.equal(webhookCrypto.decryptWebhookSecret(devCt, "wh_dev_1"), "whsec_dev_scrypt");
             // Verify scrypt (not plain sha256) was used by decrypting manually with scryptSync
             const parts = devCt.slice("enc:v2:".length).split(":");
-            const scryptDerived = crypto.scryptSync(passphrase, "agentguard-mcp:webhook-kek:v1", 32, { N: 16384, r: 8, p: 1 });
-            const decipher = crypto.createDecipheriv("aes-256-gcm", scryptDerived, Buffer.from(parts[0], "base64url"));
+            const scryptDerived = crypto.scryptSync(passphrase, "agentguard-mcp:webhook-kek:v1", 32, {
+                N: 16384,
+                r: 8,
+                p: 1,
+            });
+            const decipher = crypto.createDecipheriv(
+                "aes-256-gcm",
+                scryptDerived,
+                Buffer.from(parts[0], "base64url")
+            );
             decipher.setAAD(Buffer.from("wh_dev_1", "utf8"));
             decipher.setAuthTag(Buffer.from(parts[1], "base64url"));
-            const manualPlain = Buffer.concat([decipher.update(Buffer.from(parts[2], "base64url")), decipher.final()]).toString("utf8");
+            const manualPlain = Buffer.concat([
+                decipher.update(Buffer.from(parts[2], "base64url")),
+                decipher.final(),
+            ]).toString("utf8");
             assert.equal(manualPlain, "whsec_dev_scrypt");
 
             // 4. Re-encryption migration upgrades legacy enc:v1 (no AAD) and plaintext -> AAD-bound enc:v2
@@ -1037,11 +1347,21 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             const dbMem = new DatabaseMod(":memory:");
             dbMem.exec("CREATE TABLE webhooks (id TEXT PRIMARY KEY, secret TEXT NOT NULL)");
             dbMem.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_mig_v1", legacyV1Cipher);
-            dbMem.prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)").run("wh_mig_plain", "whsec_plain_secret");
+            dbMem
+                .prepare("INSERT INTO webhooks (id, secret) VALUES (?, ?)")
+                .run("wh_mig_plain", "whsec_plain_secret");
 
             assert.equal(webhookCrypto.migrateWebhookSecretsSqlite(dbMem), 2);
-            const rowV1 = (dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_v1'").get() as { secret: string }).secret;
-            const rowPlain = (dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_plain'").get() as { secret: string }).secret;
+            const rowV1 = (
+                dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_v1'").get() as {
+                    secret: string;
+                }
+            ).secret;
+            const rowPlain = (
+                dbMem.prepare("SELECT secret FROM webhooks WHERE id = 'wh_mig_plain'").get() as {
+                    secret: string;
+                }
+            ).secret;
             assert.ok(rowV1.startsWith("enc:v2:"));
             assert.ok(rowPlain.startsWith("enc:v2:"));
             assert.equal(webhookCrypto.decryptWebhookSecret(rowV1, "wh_mig_v1"), "whsec_legacy_v1_secret");
@@ -1063,7 +1383,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const { createTenant } = await import("../src/utils/apiKeyStore.js");
         const schemaMod: any = await import("../src/db/schema.js");
         const { encryptWebhookSecret } = await import("../src/utils/webhookCrypto.js");
-        assert.equal(typeof webhookDisp.getWebhookDispatchStats, "function", "Expected getWebhookDispatchStats export");
+        assert.equal(
+            typeof webhookDisp.getWebhookDispatchStats,
+            "function",
+            "Expected getWebhookDispatchStats export"
+        );
 
         const defaults = webhookDisp.getWebhookDispatchStats();
         assert.equal(defaults.per_tenant_concurrency_max, 5);
@@ -1097,7 +1421,14 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
         const storedSecret = encryptWebhookSecret("whsec_cap_secret_1234", whId);
         db.prepare(
             "INSERT INTO webhooks (id, tenant_id, url, secret, events_json, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
-        ).run(whId, tid, `http://127.0.0.1:${port}/hook`, storedSecret, '["circuit.tripped"]', new Date().toISOString());
+        ).run(
+            whId,
+            tid,
+            `http://127.0.0.1:${port}/hook`,
+            storedSecret,
+            '["circuit.tripped"]',
+            new Date().toISOString()
+        );
 
         try {
             webhookDisp.resetWebhookDispatchStats();
@@ -1118,7 +1449,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
             ) {
                 await new Promise((r) => setTimeout(r, 25));
             }
-            assert.equal(totalReceived, 12, `Expected all 12 queued webhooks to deliver cleanly, got ${totalReceived}`);
+            assert.equal(
+                totalReceived,
+                12,
+                `Expected all 12 queued webhooks to deliver cleanly, got ${totalReceived}`
+            );
             assert.ok(maxInFlight <= 5, `Expected max in-flight per tenant <= 5, observed ${maxInFlight}`);
 
             // 2. Bounded queue overflow drops excess dispatches and tracks counts
@@ -1135,7 +1470,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 );
             }
             const statsImmediate = webhookDisp.getWebhookDispatchStats();
-            assert.equal(statsImmediate.dropped_total, 6, `Expected 6 overflow drops from queue_max=4, got ${statsImmediate.dropped_total}`);
+            assert.equal(
+                statsImmediate.dropped_total,
+                6,
+                `Expected 6 overflow drops from queue_max=4, got ${statsImmediate.dropped_total}`
+            );
             assert.equal(statsImmediate.dropped_by_tenant[tid], 6);
 
             const waitDeadline2 = Date.now() + 3000;
@@ -1143,7 +1482,11 @@ describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
                 await new Promise((r) => setTimeout(r, 25));
             }
             await new Promise((r) => setTimeout(r, 100));
-            assert.equal(totalReceived, 4, `Expected exactly 4 queued webhooks delivered, got ${totalReceived}`);
+            assert.equal(
+                totalReceived,
+                4,
+                `Expected exactly 4 queued webhooks delivered, got ${totalReceived}`
+            );
             assert.equal(maxInFlight, 1);
         } finally {
             db.prepare("DELETE FROM webhooks WHERE id = ?").run(whId);

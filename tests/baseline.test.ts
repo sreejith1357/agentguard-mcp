@@ -75,7 +75,8 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 // Update baseline with dampened value
                 const newMean = alpha * effectiveValue + (1 - alpha) * oldMean;
-                const newVariance = alpha * Math.pow(effectiveValue - oldMean, 2) + (1 - alpha) * initial.ema_variance;
+                const newVariance =
+                    alpha * Math.pow(effectiveValue - oldMean, 2) + (1 - alpha) * initial.ema_variance;
 
                 upsertBaseline(metricName, {
                     ema_mean: newMean,
@@ -86,7 +87,10 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 const updated = getBaseline(metricName)!;
                 assert.equal(updated.winsorized_count, 1);
-                assert.ok(updated.ema_mean < 110, "Mean should remain close to 100 instead of skyrocketing to ~570");
+                assert.ok(
+                    updated.ema_mean < 110,
+                    "Mean should remain close to 100 instead of skyrocketing to ~570"
+                );
             });
         });
     });
@@ -111,9 +115,10 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
                 assert.equal(row.status, "learning");
 
                 // Update to 50 samples -> active
-                const status50 = 50 >= 50 ? "active" : "learning";
+                const obsCount = 50;
+                const status50 = obsCount >= 50 ? "active" : "learning";
                 upsertBaseline(metricName, {
-                    observation_count: 50,
+                    observation_count: obsCount,
                     status: status50,
                 });
 

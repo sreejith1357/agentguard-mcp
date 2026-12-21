@@ -18,11 +18,7 @@ import { scanForPromptInjection } from "../utils/injectionDetector.js";
 import { getTenantContext } from "../utils/auth.js";
 import { parseEnvInt } from "../utils/validation.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
-import type {
-    ValidationResult,
-    ExpectedFieldType,
-    FieldValidationResult,
-} from "../types/index.js";
+import type { ValidationResult, ExpectedFieldType, FieldValidationResult } from "../types/index.js";
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const MAX_REGEX_PATTERN_LEN = 256;
@@ -61,7 +57,10 @@ async function resolveLinearRegexEngine(): Promise<{ kind: "re2" | "re2-wasm"; c
     }
 
     try {
-        const mod = (await import("re2-wasm" as string)) as { RE2?: Re2Ctor; default?: { RE2?: Re2Ctor } | Re2Ctor };
+        const mod = (await import("re2-wasm" as string)) as {
+            RE2?: Re2Ctor;
+            default?: { RE2?: Re2Ctor } | Re2Ctor;
+        };
         const ctor =
             (mod?.RE2 as Re2Ctor | undefined) ??
             (typeof mod?.default === "function" ? (mod.default as Re2Ctor) : mod?.default?.RE2);
@@ -179,7 +178,13 @@ async function evaluateRegexInWorker(
             worker.postMessage({ id: jobId, pattern, input });
         };
 
-        const onMessage = (msg: { type?: string; id?: number; ok?: boolean; matched?: boolean; error?: string }) => {
+        const onMessage = (msg: {
+            type?: string;
+            id?: number;
+            ok?: boolean;
+            matched?: boolean;
+            error?: string;
+        }) => {
             if (settled) return;
             if (msg?.type === "ready" && !entry.ready) {
                 entry.ready = true;
@@ -329,10 +334,7 @@ const CustomRuleSchema = z.object({
 });
 
 const SchemaMapSchema = z
-    .record(
-        z.string().min(1).max(128),
-        z.enum(["string", "number", "boolean", "array", "object", "null"])
-    )
+    .record(z.string().min(1).max(128), z.enum(["string", "number", "boolean", "array", "object", "null"]))
     .refine((obj) => Object.keys(obj).length <= 100, {
         message: "schema supports at most 100 field entries",
     })
@@ -371,9 +373,7 @@ function validateRequiredFields(
         const present = value !== undefined && value !== null;
         results[`required:${field}`] = {
             passed: present,
-            reason: present
-                ? `Field "${field}" is present`
-                : `Required field "${field}" is missing or null`,
+            reason: present ? `Field "${field}" is present` : `Required field "${field}" is missing or null`,
         };
         if (!present) {
             errors.push(`Required field "${field}" is missing or null`);
@@ -408,9 +408,7 @@ function validateSchema(
                 : `"${field}" expected ${expectedType}, got ${actualType}`,
         };
         if (!passed) {
-            errors.push(
-                `Type mismatch on "${field}": expected ${expectedType}, got ${actualType}`
-            );
+            errors.push(`Type mismatch on "${field}": expected ${expectedType}, got ${actualType}`);
         }
     }
 
@@ -447,9 +445,7 @@ function validateAge(
             passed: false,
             reason: "No timestamp field found — cannot verify freshness",
         };
-        warnings.push(
-            "max_age_seconds was specified but no timestamp field found in data"
-        );
+        warnings.push("max_age_seconds was specified but no timestamp field found in data");
         return { ageSeconds: undefined, ageCheck: "no_timestamp", warnings, results };
     }
 
@@ -483,8 +479,8 @@ function validateAge(
         reason: stale
             ? `Data is ${ageSeconds.toFixed(1)}s old (max: ${maxAgeSeconds}s) — STALE`
             : inFuture
-            ? `Data timestamp is ${Math.abs(ageSeconds).toFixed(1)}s in the future`
-            : `Data is ${ageSeconds.toFixed(1)}s old (max: ${maxAgeSeconds}s) ✓`,
+              ? `Data timestamp is ${Math.abs(ageSeconds).toFixed(1)}s in the future`
+              : `Data is ${ageSeconds.toFixed(1)}s old (max: ${maxAgeSeconds}s) ✓`,
     };
 
     if (inFuture) {
@@ -536,16 +532,13 @@ async function validateCustomRules(
             continue;
         }
 
-        
         if (rule.min !== undefined || rule.max !== undefined) {
             if (typeof value !== "number") {
                 results[`rule:${rule.field}:numeric`] = {
                     passed: false,
                     reason: `Cannot apply numeric bounds to non-number field "${rule.field}" (got ${typeof value})`,
                 };
-                errors.push(
-                    `Field "${rule.field}" is not a number — cannot apply min/max bounds`
-                );
+                errors.push(`Field "${rule.field}" is not a number — cannot apply min/max bounds`);
             } else {
                 const belowMin = rule.min !== undefined && value < rule.min;
                 const aboveMax = rule.max !== undefined && value > rule.max;
@@ -594,9 +587,12 @@ async function validateCustomRules(
             if (evalRes.timedOut) {
                 results[`rule:${rule.field}:pattern`] = {
                     passed: false,
-                    reason: evalRes.error || `Regex execution timed out (ReDoS protection): "${rule.pattern}"`,
+                    reason:
+                        evalRes.error || `Regex execution timed out (ReDoS protection): "${rule.pattern}"`,
                 };
-                errors.push(`Custom rule for "${rule.field}" exceeded regex timeout and was terminated for ReDoS protection`);
+                errors.push(
+                    `Custom rule for "${rule.field}" exceeded regex timeout and was terminated for ReDoS protection`
+                );
                 continue;
             }
             const passed = evalRes.matched;
@@ -634,7 +630,8 @@ export function validateToolResponseTool(server: McpServer): void {
                         z.array(z.unknown()).max(1000),
                     ])
                     .describe(
-                        "The raw tool response to validate. Can be a JSON string, plain text, object, or array."
+                        "The raw tool response to validate. Can be a JSON string, plain text, object, or array. " +
+                            "Plain-text non-JSON strings fail when structural checks (schema, required_fields, max_age_seconds, custom_rules) are supplied or when they appear to be malformed JSON (starting with '{' or '['); otherwise only prompt-injection scanning runs."
                     ),
                 schema: SchemaMapSchema.optional().describe(
                     "Map of field name to expected type. Supports dot notation for nested fields (e.g. 'meta.id')."
@@ -651,24 +648,29 @@ export function validateToolResponseTool(server: McpServer): void {
                     .positive()
                     .max(315_360_000)
                     .optional()
-                    .describe(
-                        "If set, checks that data timestamp field is not older than this many seconds"
-                    ),
+                    .describe("If set, checks that data timestamp field is not older than this many seconds"),
                 custom_rules: z
                     .array(CustomRuleSchema)
                     .max(50)
                     .refine(
-                        (rules) => rules.filter((r) => r.pattern !== undefined).length <= MAX_REGEX_RULES_PER_CALL,
-                        { message: `custom_rules may include at most ${MAX_REGEX_RULES_PER_CALL} pattern rules per call` }
+                        (rules) =>
+                            rules.filter((r) => r.pattern !== undefined).length <= MAX_REGEX_RULES_PER_CALL,
+                        {
+                            message: `custom_rules may include at most ${MAX_REGEX_RULES_PER_CALL} pattern rules per call`,
+                        }
                     )
                     .optional()
                     .default([])
-                    .describe("Per-field sanity rules: numeric bounds (max 50 rules) and regex patterns (max 5 pattern rules / 100ms total regex budget per call)"),
+                    .describe(
+                        "Per-field sanity rules: numeric bounds (max 50 rules) and regex patterns (max 5 pattern rules / 100ms total regex budget per call)"
+                    ),
                 check_prompt_injection: z
                     .boolean()
                     .optional()
                     .default(true)
-                    .describe("Scan text fields for prompt injection, delimiter spoofing, and exfiltration directives (default: true)"),
+                    .describe(
+                        "Scan text fields for prompt injection, delimiter spoofing, and exfiltration directives (default: true)"
+                    ),
                 tool_name: z
                     .string()
                     .max(128)
@@ -676,7 +678,15 @@ export function validateToolResponseTool(server: McpServer): void {
                     .describe("Optional source tool name for security telemetry and webhook alerts"),
             },
         },
-        async ({ data, schema, required_fields, max_age_seconds, custom_rules, check_prompt_injection, tool_name }) => {
+        async ({
+            data,
+            schema,
+            required_fields,
+            max_age_seconds,
+            custom_rules,
+            check_prompt_injection,
+            tool_name,
+        }) => {
             try {
                 const runInjectionCheck = check_prompt_injection ?? true;
                 let parsed: Record<string, unknown>;
@@ -749,9 +759,8 @@ export function validateToolResponseTool(server: McpServer): void {
                             };
                         }
 
-                        // Backward-compatible behavior: if structural checks weren't requested and text is clean, still reject non-JSON if no injection check passed? Wait: preserve exact JSON-parse error when string isn't JSON unless plain-text injection check was explicitly all that was asked?
-                        // Wait: if caller only passes raw string (e.g. from README example), without structural rules, non-JSON clean string shouldn't fail unless JSON expected, OR wait: existing behavior returned valid: false for any non-JSON string! Keeping valid: false when non-JSON unless parsed, wait: README example passes raw_response string without schema! If valid text has no injection and no schema/required_fields, returning valid: !injectionDetected for plain text? Let's check: if schema or required_fields is empty AND no injection found, wait — what if a test passes invalid JSON expecting valid: false?
-                        // Let's keep JSON parse error if `hasStructuralRequirements` OR if `data.trim().startsWith("{")` or `data.trim().startsWith("[")`. For plain text without JSON brackets and without structural checks, return `valid: !injectionScan.prompt_injection_detected`! That handles BOTH malformed JSON tests AND plain-text prompt-injection checks cleanly!
+                        // Reject non-JSON strings that look like malformed JSON objects/arrays when no structural checks were requested;
+                        // otherwise allow plain-text responses to pass when clean of prompt-injection signatures.
                         const looksLikeJson = data.trim().startsWith("{") || data.trim().startsWith("[");
                         if (!hasStructuralRequirements && looksLikeJson) {
                             errors.push("data is a string but could not be parsed as JSON");

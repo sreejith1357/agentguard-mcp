@@ -35,7 +35,10 @@ export function isSqliteOpened(): boolean {
 }
 
 function resolveDbPath(): string {
-    const rawDbPath = process.env.AGENTGUARD_DB_PATH || process.env.DB_PATH || path.resolve(__dirname, "..", "..", "agentguard.db");
+    const rawDbPath =
+        process.env.AGENTGUARD_DB_PATH ||
+        process.env.DB_PATH ||
+        path.resolve(__dirname, "..", "..", "agentguard.db");
     let targetPath = rawDbPath;
     if (fs.existsSync(rawDbPath) && fs.statSync(rawDbPath).isDirectory()) {
         targetPath = path.join(rawDbPath, "agentguard.sqlite");
@@ -84,15 +87,18 @@ function ensureColumnsExist(
 
         for (const col of columns) {
             if (tableInfo.length > 0 && !existing.has(col.name)) {
-                const nullClause = col.notNull && col.defaultVal !== undefined
-                    ? ` NOT NULL DEFAULT '${col.defaultVal}'`
-                    : col.defaultVal !== undefined
-                        ? ` DEFAULT '${col.defaultVal}'`
-                        : "";
+                const nullClause =
+                    col.notNull && col.defaultVal !== undefined
+                        ? ` NOT NULL DEFAULT '${col.defaultVal}'`
+                        : col.defaultVal !== undefined
+                          ? ` DEFAULT '${col.defaultVal}'`
+                          : "";
                 database.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.type}${nullClause}`);
             }
         }
-    } catch { /* ignore if table doesn't exist yet */ }
+    } catch {
+        /* ignore if table doesn't exist yet */
+    }
 }
 
 function migrateLegacyCircuitBreakers(database: Database.Database): void {
@@ -100,7 +106,8 @@ function migrateLegacyCircuitBreakers(database: Database.Database): void {
     if (cbInfo.length === 0 || cbInfo.some((c) => c.name === "tenant_id")) return;
 
     const cols = new Set(cbInfo.map((c) => c.name));
-    const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+    const sel = (name: string, fallbackSql: string): string =>
+        cols.has(name) ? name : `${fallbackSql} AS ${name}`;
 
     database.exec(`
         DROP TABLE IF EXISTS circuit_breakers_v2;
@@ -153,7 +160,8 @@ function migrateLegacyMetricBaselines(database: Database.Database): void {
     if (mbInfo.length === 0 || mbInfo.some((c) => c.name === "tenant_id")) return;
 
     const cols = new Set(mbInfo.map((c) => c.name));
-    const sel = (name: string, fallbackSql: string): string => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+    const sel = (name: string, fallbackSql: string): string =>
+        cols.has(name) ? name : `${fallbackSql} AS ${name}`;
 
     database.exec(`
         DROP TABLE IF EXISTS metric_baselines_v2;
@@ -200,7 +208,8 @@ function migrateLegacyMetricBaselines(database: Database.Database): void {
 const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     {
         version: "001_legacy_tenant_backfill",
-        description: "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
+        description:
+            "Backfill legacy single-tenant circuit_breakers and metric_baselines rows to default-tenant",
         transactional: true,
         up(database) {
             migrateLegacyCircuitBreakers(database);
@@ -220,7 +229,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.0",
-        description: "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
+        description:
+            "Enterprise control plane schema with key expiry/scopes, webhook deliveries, circuit telemetry, retention indexes, and rate limit buckets",
         transactional: true,
         up(database) {
             database.exec(`
@@ -241,10 +251,14 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 { name: "notes", type: "TEXT" },
             ]);
 
-            database.prepare(`
+            database
+                .prepare(
+                    `
                 INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at)
                 VALUES ('default-tenant', 'Default Tenant', 'pro', 500000, 'active', ?)
-            `).run(new Date().toISOString());
+            `
+                )
+                .run(new Date().toISOString());
 
             database.exec(`
                 CREATE TABLE IF NOT EXISTS session_checkpoints (
@@ -520,11 +534,15 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.1_tenant_foreign_keys",
-        description: "Ensure tenant_id foreign keys on all tenant-owned tables via non-destructive copy-and-rename",
+        description:
+            "Ensure tenant_id foreign keys on all tenant-owned tables via non-destructive copy-and-rename",
         transactional: false,
         up(database) {
             const hasTenantFk = (table: string): boolean => {
-                const fks = database.prepare(`PRAGMA foreign_key_list(${table})`).all() as { table: string; from: string }[];
+                const fks = database.prepare(`PRAGMA foreign_key_list(${table})`).all() as {
+                    table: string;
+                    from: string;
+                }[];
                 return fks.some((fk) => fk.table === "tenants" && fk.from === "tenant_id");
             };
 
@@ -695,17 +713,23 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                             database.prepare(`PRAGMA table_info(${spec.name}_v2)`).all() as { name: string }[]
                         ).map((c) => c.name);
                         const sourceSet = new Set(
-                            (database.prepare(`PRAGMA table_info(${spec.name})`).all() as { name: string }[]).map((c) => c.name)
+                            (
+                                database.prepare(`PRAGMA table_info(${spec.name})`).all() as {
+                                    name: string;
+                                }[]
+                            ).map((c) => c.name)
                         );
                         const copyCols = targetCols.filter((c) => sourceSet.has(c));
                         const selectExprs = copyCols.map((c) =>
                             c === "tenant_id"
                                 ? `COALESCE(NULLIF(tenant_id, ''), 'default-tenant')`
                                 : c === "project_id"
-                                    ? `COALESCE(NULLIF(project_id, ''), 'default-project')`
-                                    : c
+                                  ? `COALESCE(NULLIF(project_id, ''), 'default-project')`
+                                  : c
                         );
-                        database.exec(`INSERT INTO ${spec.name}_v2 (${copyCols.join(", ")}) SELECT ${selectExprs.join(", ")} FROM ${spec.name}`);
+                        database.exec(
+                            `INSERT INTO ${spec.name}_v2 (${copyCols.join(", ")}) SELECT ${selectExprs.join(", ")} FROM ${spec.name}`
+                        );
                         database.exec(`DROP TABLE ${spec.name}`);
                         database.exec(`ALTER TABLE ${spec.name}_v2 RENAME TO ${spec.name}`);
                         if (spec.indexes) database.exec(spec.indexes);
@@ -718,7 +742,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.2_encrypt_webhook_secrets",
-        description: "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
+        description:
+            "Encrypt existing plaintext webhooks.secret rows at rest when AGENTGUARD_WEBHOOK_KEK is configured",
         up(database) {
             if (hasWebhookEncryptionKey()) {
                 migrateWebhookSecretsSqlite(database);
@@ -727,23 +752,27 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.3_sliding_outlier_window",
-        description: "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
+        description:
+            "Add outlier_window column to metric_baselines for sliding-window outlier ratio degradation",
         up(database) {
-            const cols = (database.prepare("PRAGMA table_info(metric_baselines)").all() as { name: string }[]).map(
-                (c) => c.name
-            );
+            const cols = (
+                database.prepare("PRAGMA table_info(metric_baselines)").all() as { name: string }[]
+            ).map((c) => c.name);
             if (!cols.includes("outlier_window")) {
-                database.exec("ALTER TABLE metric_baselines ADD COLUMN outlier_window TEXT NOT NULL DEFAULT ''");
+                database.exec(
+                    "ALTER TABLE metric_baselines ADD COLUMN outlier_window TEXT NOT NULL DEFAULT ''"
+                );
             }
         },
     },
     {
         version: "3.2.4_audit_log_hash_chain",
-        description: "Add SHA-256 prev_hash/entry_hash chaining columns to admin_audit_logs and backfill existing entries",
+        description:
+            "Add SHA-256 prev_hash/entry_hash chaining columns to admin_audit_logs and backfill existing entries",
         up(database) {
-            const cols = (database.prepare("PRAGMA table_info(admin_audit_logs)").all() as { name: string }[]).map(
-                (c) => c.name
-            );
+            const cols = (
+                database.prepare("PRAGMA table_info(admin_audit_logs)").all() as { name: string }[]
+            ).map((c) => c.name);
             if (!cols.includes("prev_hash")) {
                 database.exec("ALTER TABLE admin_audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''");
             }
@@ -751,19 +780,23 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                 database.exec("ALTER TABLE admin_audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''");
             }
             const unchained = database
-                .prepare("SELECT rowid, id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs ORDER BY rowid ASC")
+                .prepare(
+                    "SELECT rowid, id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs ORDER BY rowid ASC"
+                )
                 .all() as Array<{
-                    rowid: number;
-                    id: string;
-                    action: string;
-                    tenant_id: string | null;
-                    details: string | null;
-                    ip_address: string | null;
-                    created_at: string;
-                    prev_hash: string;
-                    entry_hash: string;
-                }>;
-            const upd = database.prepare("UPDATE admin_audit_logs SET prev_hash = ?, entry_hash = ? WHERE rowid = ?");
+                rowid: number;
+                id: string;
+                action: string;
+                tenant_id: string | null;
+                details: string | null;
+                ip_address: string | null;
+                created_at: string;
+                prev_hash: string;
+                entry_hash: string;
+            }>;
+            const upd = database.prepare(
+                "UPDATE admin_audit_logs SET prev_hash = ?, entry_hash = ? WHERE rowid = ?"
+            );
             let prevHash = AUDIT_CHAIN_GENESIS;
             for (const row of unchained) {
                 if (row.entry_hash && row.prev_hash) {
@@ -778,7 +811,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.5_audit_chain_checkpoints",
-        description: "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
+        description:
+            "Add audit_chain_checkpoints table to store signed genesis anchors across retention pruning",
         up(database) {
             database.exec(`
                 CREATE TABLE IF NOT EXISTS audit_chain_checkpoints (
@@ -797,7 +831,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.6_tenant_monthly_quotas",
-        description: "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
+        description:
+            "Create atomic tenant_monthly_quotas counter table and backfill counts from existing call_logs",
         up(database) {
             database.exec(`
                 CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
@@ -842,7 +877,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.7_metric_obs_trim_index",
-        description: "Add covering (tenant_id, project_id, metric_name, id) index on metric_observations to eliminate temp B-tree sort during cap trimming",
+        description:
+            "Add covering (tenant_id, project_id, metric_name, id) index on metric_observations to eliminate temp B-tree sort during cap trimming",
         up(database) {
             database.exec(`
                 CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant_metric_id
@@ -852,7 +888,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.2.8_call_log_hourly_rollup",
-        description: "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
+        description:
+            "Create call_log_hourly_rollup table and backfill historical hourly call/error/latency rollups from call_logs",
         up(database) {
             database.exec(`
                 CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
@@ -904,7 +941,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.3.0_per_tenant_caps_indexes",
-        description: "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
+        description:
+            "Add covering per-tenant trim indexes on session_checkpoints, metric_observations, and call_logs",
         up(database) {
             database.exec(`
                 CREATE INDEX IF NOT EXISTS idx_session_checkpoints_tenant_created
@@ -918,7 +956,8 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     },
     {
         version: "3.3.2_reencrypt_webhook_secrets_aad",
-        description: "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
+        description:
+            "Upgrade legacy enc:v1 and plaintext webhooks.secret rows to AAD-bound enc:v2 ciphertext",
         up(database) {
             if (hasWebhookEncryptionKey()) {
                 migrateWebhookSecretsSqlite(database);
@@ -938,9 +977,7 @@ export function initializeDatabase(force: boolean = false): void {
 }
 
 /** Execute a SQLite WAL checkpoint safely (no-op if DB is unopened or closed). */
-export function runWalCheckpoint(
-    mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"
-): void {
+export function runWalCheckpoint(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"): void {
     if (!_db) return;
     try {
         _db.pragma(`wal_checkpoint(${mode})`);
@@ -950,4 +987,3 @@ export function runWalCheckpoint(
 }
 
 export default db;
-

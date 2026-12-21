@@ -17,6 +17,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { URL } from "node:url";
+import { PACKAGE_VERSION } from "./version.js";
 
 // ---------------------------------------------------------------------------
 // SSRF Block Categories
@@ -323,10 +324,7 @@ export async function resolveAndValidateTarget(
     const staticCategory = getSSRFBlockCategory(normalizedHost);
     if (
         staticCategory &&
-        !(
-            options.allowLoopback &&
-            (staticCategory === "ipv4_loopback" || staticCategory === "ipv6_loopback")
-        )
+        !(options.allowLoopback && (staticCategory === "ipv4_loopback" || staticCategory === "ipv6_loopback"))
     ) {
         throw new SSRFBlockError(
             `Hostname/IP "${hostname}" is in a private/reserved range (${staticCategory})`,
@@ -371,10 +369,7 @@ export async function resolveAndValidateTarget(
         const category = getSSRFBlockCategory(ip);
         if (
             category &&
-            !(
-                options.allowLoopback &&
-                (category === "ipv4_loopback" || category === "ipv6_loopback")
-            )
+            !(options.allowLoopback && (category === "ipv4_loopback" || category === "ipv6_loopback"))
         ) {
             throw new SSRFBlockError(
                 `Hostname "${hostname}" resolved to restricted IP "${ip}" (${category})`,
@@ -399,7 +394,7 @@ function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
     return async (
         hostname: string,
         _opts: LookupOptions,
-        callback: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void
+        callback: (err: NodeJS.ErrnoException | null, address: string, family?: number) => void
     ) => {
         try {
             const safeIps = await resolveAndValidateTarget(hostname, options);
@@ -496,7 +491,7 @@ export async function executeSSRFRequest(
     let currentUrlStr = targetUrlStr;
     let currentMethod = method.toUpperCase();
     let currentBody = body;
-    let currentHeaders: Record<string, string> = { ...headers };
+    const currentHeaders: Record<string, string> = { ...headers };
     let redirectCount = 0;
     const totalStartTime = Date.now();
     const requestDeadline = totalStartTime + timeoutMs;
@@ -512,10 +507,7 @@ export async function executeSSRFRequest(
             const parsed = new URL(currentUrlStr);
 
             if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-                throw new SSRFBlockError(
-                    `Protocol "${parsed.protocol}" is not allowed`,
-                    "hostname_reserved"
-                );
+                throw new SSRFBlockError(`Protocol "${parsed.protocol}" is not allowed`, "hostname_reserved");
             }
 
             const isHttps = parsed.protocol === "https:";
@@ -538,12 +530,16 @@ export async function executeSSRFRequest(
             const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
 
             const reqHeaders: Record<string, string> = {
-                "User-Agent": "AgentGuard-SSRFGuard/3.2",
+                "User-Agent": `AgentGuard-SSRFGuard/${PACKAGE_VERSION}`,
                 ...currentHeaders,
                 Host: hostHeader,
             };
 
-            if (currentBody !== undefined && reqHeaders["Content-Length"] === undefined && reqHeaders["content-length"] === undefined) {
+            if (
+                currentBody !== undefined &&
+                reqHeaders["Content-Length"] === undefined &&
+                reqHeaders["content-length"] === undefined
+            ) {
                 reqHeaders["Content-Length"] = String(Buffer.byteLength(currentBody));
             }
 
@@ -573,14 +569,13 @@ export async function executeSSRFRequest(
                 location?: string;
             }>((resolve, reject) => {
                 let settled = false;
-                let req: http.ClientRequest;
+                let timerHandle: ReturnType<typeof setTimeout> | null = null;
 
-                const deadlineTimer = setTimeout(() => {
-                    if (settled) return;
-                    settled = true;
-                    req?.destroy();
-                    reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
-                }, remainingMs);
+                const clearTimer = () => {
+                    if (timerHandle !== null) {
+                        clearTimeout(timerHandle);
+                    }
+                };
 
                 const finishResolve = (val: {
                     status: number;
@@ -591,18 +586,18 @@ export async function executeSSRFRequest(
                 }) => {
                     if (settled) return;
                     settled = true;
-                    clearTimeout(deadlineTimer);
+                    clearTimer();
                     resolve(val);
                 };
 
                 const finishReject = (err: unknown) => {
                     if (settled) return;
                     settled = true;
-                    clearTimeout(deadlineTimer);
+                    clearTimer();
                     reject(err);
                 };
 
-                req = client.request(requestOptions, (res) => {
+                const req = client.request(requestOptions, (res) => {
                     const resHeaders: Record<string, string> = {};
                     for (const [k, v] of Object.entries(res.headers)) {
                         if (v) resHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
@@ -656,6 +651,13 @@ export async function executeSSRFRequest(
                     res.on("error", (err) => finishReject(err));
                 });
 
+                timerHandle = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    req.destroy();
+                    reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
+                }, remainingMs);
+
                 req.on("error", (err) => finishReject(err));
                 req.on("timeout", () => {
                     req.destroy();
@@ -677,7 +679,11 @@ export async function executeSSRFRequest(
                 }
 
                 const redirectUrl = new URL(response.location, currentUrlStr);
-                if (!allowSchemeDowngrade && parsed.protocol === "https:" && redirectUrl.protocol === "http:") {
+                if (
+                    !allowSchemeDowngrade &&
+                    parsed.protocol === "https:" &&
+                    redirectUrl.protocol === "http:"
+                ) {
                     throw new SSRFBlockError(
                         `SCHEME_DOWNGRADE: Blocked redirect downgrade from https: to http: (${redirectUrl.origin})`,
                         "hostname_reserved",
@@ -687,12 +693,20 @@ export async function executeSSRFRequest(
                 if (redirectUrl.origin !== parsed.origin) {
                     for (const k of Object.keys(currentHeaders)) {
                         const lower = k.toLowerCase();
-                        if (lower === "authorization" || lower === "cookie" || lower === "proxy-authorization") {
+                        if (
+                            lower === "authorization" ||
+                            lower === "cookie" ||
+                            lower === "proxy-authorization"
+                        ) {
                             delete currentHeaders[k];
                         }
                     }
                 }
-                if ((response.status === 301 || response.status === 302 || response.status === 303) && currentMethod !== "GET" && currentMethod !== "HEAD") {
+                if (
+                    (response.status === 301 || response.status === 302 || response.status === 303) &&
+                    currentMethod !== "GET" &&
+                    currentMethod !== "HEAD"
+                ) {
                     currentMethod = "GET";
                     currentBody = undefined;
                     for (const k of Object.keys(currentHeaders)) {

@@ -220,7 +220,11 @@ function buildToolCallSteps(sessionPrefix: string): Array<{
 }
 
 function parseMcpToolText(rpcResponse: any, toolName: string): any {
-    assert.equal(rpcResponse.error, undefined, `${toolName} JSON-RPC error: ${JSON.stringify(rpcResponse.error)}`);
+    assert.equal(
+        rpcResponse.error,
+        undefined,
+        `${toolName} JSON-RPC error: ${JSON.stringify(rpcResponse.error)}`
+    );
     assert.notEqual(
         rpcResponse.result?.isError,
         true,
@@ -306,7 +310,11 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
             new Promise<any>((resolve, reject) => {
                 const timeout = setTimeout(() => {
                     waiters.delete(id);
-                    reject(new Error(`Timed out waiting for stdio response id=${id} (${method}); stderr=${stderr}`));
+                    reject(
+                        new Error(
+                            `Timed out waiting for stdio response id=${id} (${method}); stderr=${stderr}`
+                        )
+                    );
                 }, 8000);
                 if (responses.has(id)) {
                     clearTimeout(timeout);

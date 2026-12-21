@@ -4,7 +4,6 @@
  * Central contract types used across all tools and utilities.
  */
 
-
 // Health Check
 // ---------------------------------------------------------------------------
 
@@ -70,13 +69,7 @@ export interface ValidationResult {
 // ---------------------------------------------------------------------------
 
 export type CheckpointType =
-    | "reasoning"
-    | "decision"
-    | "tool_call"
-    | "error"
-    | "milestone"
-    | "observation"
-    | string;
+    "reasoning" | "decision" | "tool_call" | "error" | "milestone" | "observation" | string;
 
 export interface CheckpointEntry {
     id: string;
@@ -237,4 +230,3 @@ export interface ObservationRow {
     value: number;
     recorded_at: string;
 }
-

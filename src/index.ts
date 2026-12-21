@@ -76,11 +76,16 @@ import {
     dispatchWebhookEvent,
 } from "./utils/webhookDispatcher.js";
 import { logAdminActionAsync, listAdminAuditLogsAsync } from "./utils/auditLogger.js";
-import { attachMcpCallTelemetry, enforceHttpMcpGovernance, isToolAllowedByScopes } from "./middleware/requestLogger.js";
+import {
+    attachMcpCallTelemetry,
+    enforceHttpMcpGovernance,
+    isToolAllowedByScopes,
+} from "./middleware/requestLogger.js";
 import { parseEnvInt, validateStartupEnv, warnUnprotectedSecurityKeys } from "./utils/validation.js";
+import { PACKAGE_VERSION } from "./utils/version.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
-export const SERVER_VERSION = "4.0.0";
+export const SERVER_VERSION = PACKAGE_VERSION;
 const START_TIME = Date.now();
 let isShuttingDown = false;
 
@@ -197,7 +202,9 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                                 isSuccess = false;
                                 errorCode = String(parsed.error || parsed._error);
                             }
-                        } catch { /* ignore */ }
+                        } catch {
+                            /* ignore */
+                        }
                     }
                 }
                 return res;
@@ -341,7 +348,8 @@ export function createMcpServer(): McpServer {
         "pre_flight_check",
         {
             title: "Pre-Flight Tool Governance Check",
-            description: "Guided workflow to verify circuit breaker state and endpoint health before invoking an external tool.",
+            description:
+                "Guided workflow to verify circuit breaker state and endpoint health before invoking an external tool.",
             argsSchema: {
                 tool_name: z.string().describe("Name of the external tool or API"),
                 url: z.string().optional().describe("Optional HTTP/HTTPS endpoint URL to probe"),
@@ -356,7 +364,9 @@ export function createMcpServer(): McpServer {
                         text:
                             `Run a pre-flight safety check before calling "${tool_name}":\n` +
                             `1. Call get_circuit_state with tool_name="${tool_name}". If state is OPEN, abort and use a fallback.\n` +
-                            (url ? `2. Call health_check on url="${url}". If unhealthy, do not proceed.\n` : "") +
+                            (url
+                                ? `2. Call health_check on url="${url}". If unhealthy, do not proceed.\n`
+                                : "") +
                             `3. After executing "${tool_name}", always call report_tool_result and validate_tool_response.`,
                     },
                 },
@@ -482,7 +492,10 @@ app.use((req: Request, res: Response, next: NextFunction) => {
         ? configuredOrigin === "*"
             ? "*"
             : configuredOrigin.includes(",")
-              ? configuredOrigin.split(",").map((s) => s.trim()).filter(Boolean)
+              ? configuredOrigin
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean)
               : configuredOrigin
         : false;
     cors({ origin: resolvedOrigin })(req, res, next);
@@ -622,8 +635,8 @@ app.get("/mcp", (_req: Request, res: Response) => {
             url: "/mcp",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": "Bearer <your-api-key>",
+                Accept: "application/json, text/event-stream",
+                Authorization: "Bearer <your-api-key>",
             },
         },
         sse_endpoint: "/sse",
@@ -886,7 +899,8 @@ app.get("/admin/app.css", (req: Request, res: Response) => {
     if (!adminConfigured && !isDevLocalhostAllowed(req)) {
         res.status(401).json({
             error: "Unauthorized",
-            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            message:
+                "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
             timestamp: new Date().toISOString(),
         });
         return;
@@ -901,7 +915,8 @@ app.get("/admin/app.js", (req: Request, res: Response) => {
     if (!adminConfigured && !isDevLocalhostAllowed(req)) {
         res.status(401).json({
             error: "Unauthorized",
-            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            message:
+                "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
             timestamp: new Date().toISOString(),
         });
         return;
@@ -916,7 +931,8 @@ app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
     if (!adminConfigured && !isDevLocalhostAllowed(req)) {
         res.status(401).json({
             error: "Unauthorized",
-            message: "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
+            message:
+                "Admin access disabled: set AGENTGUARD_ADMIN_KEY (or set AGENTGUARD_DEV_MODE=true on localhost).",
             timestamp: new Date().toISOString(),
         });
         return;
@@ -963,7 +979,11 @@ app.use("/admin", requireAdminAuth);
 
 // Zod schemas for Admin REST endpoints
 const CreateTenantBodySchema = z.object({
-    tenant_id: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/, "tenant_id must be alphanumeric with dashes/underscores"),
+    tenant_id: z
+        .string()
+        .min(1)
+        .max(64)
+        .regex(/^[a-zA-Z0-9_-]+$/, "tenant_id must be alphanumeric with dashes/underscores"),
     name: z.string().min(1).max(128),
     plan: z.enum(["free", "starter", "pro", "team"]).optional(),
     email: z.string().email().max(254).optional().or(z.literal("")),
@@ -992,8 +1012,12 @@ const CreateWebhookBodySchema = z.object({
 });
 
 app.get("/admin/usage", async (req: Request, res: Response) => {
-    const tenant_id = typeof req.query.tenant_id === "string" && req.query.tenant_id ? req.query.tenant_id : "all";
-    const month = typeof req.query.month === "string" && req.query.month ? req.query.month : new Date().toISOString().slice(0, 7);
+    const tenant_id =
+        typeof req.query.tenant_id === "string" && req.query.tenant_id ? req.query.tenant_id : "all";
+    const month =
+        typeof req.query.month === "string" && req.query.month
+            ? req.query.month
+            : new Date().toISOString().slice(0, 7);
     if (!/^\d{4}-\d{2}$/.test(month)) {
         res.status(400).json({
             error: "INVALID_QUERY_PARAMETER",
@@ -1065,7 +1089,13 @@ app.patch("/admin/tenants/:id", async (req: Request, res: Response) => {
         return;
     }
     const { status, plan, notes, email } = parsed.data;
-    const updated = await updateTenantStatusAsync({ tenant_id, status, plan, notes, email: email === "" ? undefined : email });
+    const updated = await updateTenantStatusAsync({
+        tenant_id,
+        status,
+        plan,
+        notes,
+        email: email === "" ? undefined : email,
+    });
     if (!updated) {
         res.status(404).json({ error: "Tenant not found" });
         return;
@@ -1102,7 +1132,10 @@ app.delete("/admin/tenants/:id", async (req: Request, res: Response) => {
             details: `Permanently deleted tenant '${existing.name}' (${tenant_id})`,
             ip_address: req.ip || req.socket.remoteAddress,
         });
-        res.json({ message: `Tenant '${tenant_id}' deleted successfully.`, timestamp: new Date().toISOString() });
+        res.json({
+            message: `Tenant '${tenant_id}' deleted successfully.`,
+            timestamp: new Date().toISOString(),
+        });
     } catch (err: any) {
         res.status(500).json({ error: err.message || "Failed to delete tenant" });
     }
@@ -1167,7 +1200,10 @@ app.get("/admin/webhooks/deliveries", async (req: Request, res: Response) => {
     const tenant_id = req.query.tenant_id as string;
     const rawLimit = parseInt(String(req.query.limit ?? "50"), 10);
     const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 50, 1), 1000);
-    res.json({ deliveries: await listWebhookDeliveriesAsync(tenant_id, limit), timestamp: new Date().toISOString() });
+    res.json({
+        deliveries: await listWebhookDeliveriesAsync(tenant_id, limit),
+        timestamp: new Date().toISOString(),
+    });
 });
 
 app.post("/admin/webhooks", async (req: Request, res: Response) => {
@@ -1267,13 +1303,15 @@ app.post("/admin/maintenance", async (req: Request, res: Response) => {
 
 app.get("/admin/health", async (_req: Request, res: Response) => {
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
-    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
-        healthy: false,
-        backend: RepositoryFactory.getInstance().getBackend(),
-        connection_pooled: false,
-        latency_ms: -1,
-        error: String(err),
-    }));
+    const dbHealth = await RepositoryFactory.getInstance()
+        .getDatabaseHealth()
+        .catch((err) => ({
+            healthy: false,
+            backend: RepositoryFactory.getInstance().getBackend(),
+            connection_pooled: false,
+            latency_ms: -1,
+            error: String(err),
+        }));
 
     const storage = await getStorageStats().catch(() => ({
         total_sessions: -1,
@@ -1288,7 +1326,9 @@ app.get("/admin/health", async (_req: Request, res: Response) => {
         total_circuits = circuits.length;
         open_circuits = circuits.filter((c) => c.state === "OPEN").length;
         half_open_circuits = circuits.filter((c) => c.state === "HALF_OPEN").length;
-    } catch { /* non-fatal */ }
+    } catch {
+        /* non-fatal */
+    }
 
     let total_metrics_tracked = 0;
     let confident_baselines = 0;
@@ -1296,12 +1336,16 @@ app.get("/admin/health", async (_req: Request, res: Response) => {
         const baselineStats = await getBaselineStatsAsync();
         total_metrics_tracked = baselineStats.total_metrics_tracked;
         confident_baselines = baselineStats.confident_baselines;
-    } catch { /* non-fatal */ }
+    } catch {
+        /* non-fatal */
+    }
 
     let usageSummary = { total_calls_this_month: 0, active_tenants_this_month: 0 };
     try {
         usageSummary = await getMonthlyUsageSummaryAsync();
-    } catch { /* non-fatal */ }
+    } catch {
+        /* non-fatal */
+    }
 
     res.status(dbHealth.healthy ? 200 : 503).json({
         status: dbHealth.healthy ? "ok" : "degraded",
@@ -1360,13 +1404,15 @@ app.get("/readyz", async (_req: Request, res: Response) => {
         });
         return;
     }
-    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
-        healthy: false,
-        backend: RepositoryFactory.getInstance().getBackend(),
-        connection_pooled: false,
-        latency_ms: -1,
-        error: String(err),
-    }));
+    const dbHealth = await RepositoryFactory.getInstance()
+        .getDatabaseHealth()
+        .catch((err) => ({
+            healthy: false,
+            backend: RepositoryFactory.getInstance().getBackend(),
+            connection_pooled: false,
+            latency_ms: -1,
+            error: String(err),
+        }));
     res.status(dbHealth.healthy ? 200 : 503).json({
         status: dbHealth.healthy ? "ready" : "not_ready",
         database_health: dbHealth,
@@ -1386,13 +1432,15 @@ app.get("/health", async (_req: Request, res: Response) => {
     }
     const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
 
-    const dbHealth = await RepositoryFactory.getInstance().getDatabaseHealth().catch((err) => ({
-        healthy: false,
-        backend: RepositoryFactory.getInstance().getBackend(),
-        connection_pooled: false,
-        latency_ms: -1,
-        error: String(err),
-    }));
+    const dbHealth = await RepositoryFactory.getInstance()
+        .getDatabaseHealth()
+        .catch((err) => ({
+            healthy: false,
+            backend: RepositoryFactory.getInstance().getBackend(),
+            connection_pooled: false,
+            latency_ms: -1,
+            error: String(err),
+        }));
 
     res.status(dbHealth.healthy ? 200 : 503).json({
         status: dbHealth.healthy ? "ok" : "degraded",
@@ -1457,11 +1505,12 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
         });
         return;
     }
-    const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600
-        ? err.status
-        : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
-            ? err.statusCode
-            : 500;
+    const status =
+        typeof err?.status === "number" && err.status >= 400 && err.status < 600
+            ? err.status
+            : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 500;
     console.error("[AgentGuard] Unhandled Express error:", err?.message || String(err));
     res.status(status).json({
         error: status >= 500 ? "INTERNAL_SERVER_ERROR" : "REQUEST_ERROR",
@@ -1547,16 +1596,17 @@ async function startHttpMode(): Promise<void> {
     await ensureStartupTenantSeeded("default-tenant");
     const activeBackend = repoFactory.getBackend();
     console.log(`[AgentGuard] Storage schema verified (active backend: ${activeBackend.toUpperCase()})`);
-    runDatabaseMaintenance().catch((err) =>
-        console.error("[AgentGuard] Maintenance error:", err)
-    );
+    runDatabaseMaintenance().catch((err) => console.error("[AgentGuard] Maintenance error:", err));
 
     // Periodic maintenance every 6 hours
-    const maintenanceInterval = setInterval(() => {
-        runDatabaseMaintenance().catch((err) =>
-            console.error("[AgentGuard] Scheduled maintenance error:", err)
-        );
-    }, 6 * 60 * 60 * 1000);
+    const maintenanceInterval = setInterval(
+        () => {
+            runDatabaseMaintenance().catch((err) =>
+                console.error("[AgentGuard] Scheduled maintenance error:", err)
+            );
+        },
+        6 * 60 * 60 * 1000
+    );
     maintenanceInterval.unref();
 
     // Periodic SQLite WAL checkpoint to prevent unbounded WAL growth between maintenance runs
@@ -1601,9 +1651,13 @@ async function startHttpMode(): Promise<void> {
 
         if (!process.env.AGENTGUARD_API_KEY) {
             if (isDevLocalhostAllowed()) {
-                console.warn("[AgentGuard] ⚠️  AGENTGUARD_API_KEY not set — unauthenticated localhost access enabled via AGENTGUARD_DEV_MODE=true.");
+                console.warn(
+                    "[AgentGuard] ⚠️  AGENTGUARD_API_KEY not set — unauthenticated localhost access enabled via AGENTGUARD_DEV_MODE=true."
+                );
             } else {
-                console.warn("[AgentGuard] 🔒 AGENTGUARD_API_KEY not set — unauthenticated /mcp requests are REFUSED (only DB API keys accepted).");
+                console.warn(
+                    "[AgentGuard] 🔒 AGENTGUARD_API_KEY not set — unauthenticated /mcp requests are REFUSED (only DB API keys accepted)."
+                );
             }
         } else {
             console.log("[AgentGuard] ✅  API key authentication enabled");
@@ -1611,9 +1665,13 @@ async function startHttpMode(): Promise<void> {
 
         if (!process.env.AGENTGUARD_ADMIN_KEY) {
             if (isDevLocalhostAllowed()) {
-                console.warn("[AgentGuard] ⚠️  AGENTGUARD_ADMIN_KEY not set — Admin Console open on localhost via AGENTGUARD_DEV_MODE=true.");
+                console.warn(
+                    "[AgentGuard] ⚠️  AGENTGUARD_ADMIN_KEY not set — Admin Console open on localhost via AGENTGUARD_DEV_MODE=true."
+                );
             } else {
-                console.warn("[AgentGuard] 🔒 AGENTGUARD_ADMIN_KEY not set — /admin access is REFUSED by default.");
+                console.warn(
+                    "[AgentGuard] 🔒 AGENTGUARD_ADMIN_KEY not set — /admin access is REFUSED by default."
+                );
             }
         } else {
             console.log("[AgentGuard] ✅  Admin Console protected by AGENTGUARD_ADMIN_KEY");
@@ -1636,11 +1694,15 @@ async function startHttpMode(): Promise<void> {
         const drainGraceMs = parseEnvInt("SHUTDOWN_GRACE_MS", 0, 0, 30_000);
         const closeHttpServer = () => {
             httpServer.close(async (err) => {
-                await RepositoryFactory.getInstance().close().catch(() => {});
+                await RepositoryFactory.getInstance()
+                    .close()
+                    .catch(() => {});
                 if (isSqliteOpened()) {
                     try {
                         db.close();
-                    } catch { /* ignore if already closed */ }
+                    } catch {
+                        /* ignore if already closed */
+                    }
                 }
                 if (err) {
                     console.error("[AgentGuard] Error during shutdown:", err);
@@ -1667,7 +1729,9 @@ async function startHttpMode(): Promise<void> {
                     if (isSqliteOpened()) {
                         try {
                             db.close();
-                        } catch { /* ignore */ }
+                        } catch {
+                            /* ignore */
+                        }
                     }
                     process.exit(1);
                 });
@@ -1687,7 +1751,10 @@ if (require.main === module) {
         });
     } else {
         startHttpMode().catch((err) => {
-            console.error("[AgentGuard] Fatal startup error:", err instanceof Error ? err.message : String(err));
+            console.error(
+                "[AgentGuard] Fatal startup error:",
+                err instanceof Error ? err.message : String(err)
+            );
             process.exit(1);
         });
     }

@@ -30,12 +30,14 @@ export interface AuditChainVerificationReport {
 /**
  * Verifies the stored `admin_audit_logs` hash chain directly from the configured SQLite database.
  */
-export function verifySqliteAuditLogChain(options: {
-    dbPath?: string;
-    dbInstance?: Database.Database;
-    requireGenesis?: boolean;
-    checkpointKey?: string;
-} = {}): AuditChainVerificationReport {
+export function verifySqliteAuditLogChain(
+    options: {
+        dbPath?: string;
+        dbInstance?: Database.Database;
+        requireGenesis?: boolean;
+        checkpointKey?: string;
+    } = {}
+): AuditChainVerificationReport {
     const requireGenesis = options.requireGenesis !== false;
     let targetDb: Database.Database;
     let shouldClose = false;
@@ -55,13 +57,14 @@ export function verifySqliteAuditLogChain(options: {
         let checkpointVerified: boolean | undefined;
 
         const cpTable = targetDb
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'")
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain_checkpoints'"
+            )
             .get() as { name: string } | undefined;
 
         if (cpTable) {
-            const cp = targetDb
-                .prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'")
-                .get() as AuditChainCheckpoint | undefined;
+            const cp = targetDb.prepare("SELECT * FROM audit_chain_checkpoints WHERE id = 'latest'").get() as
+                AuditChainCheckpoint | undefined;
             if (cp) {
                 const cpRes = verifyAuditChainCheckpoint(cp, options.checkpointKey);
                 if (!cpRes.valid) {
@@ -111,7 +114,9 @@ export async function verifyPostgresAuditLogChain(
     options: {
         requireGenesis?: boolean;
         checkpointKey?: string;
-        executor?: { query: <R = any>(text: string, values?: unknown[]) => Promise<{ rows: R[] }> };
+        executor?: {
+            query: <R = Record<string, unknown>>(text: string, values?: unknown[]) => Promise<{ rows: R[] }>;
+        };
     } = {}
 ): Promise<AuditChainVerificationReport> {
     const requireGenesis = options.requireGenesis !== false;
@@ -160,8 +165,8 @@ export async function verifyPostgresAuditLogChain(
             requireGenesis,
         };
     } finally {
-        if (ownsPool && "end" in pool && typeof (pool as any).end === "function") {
-            await (pool as any).end();
+        if (ownsPool && "end" in pool && typeof (pool as { end?: () => Promise<void> }).end === "function") {
+            await (pool as { end: () => Promise<void> }).end();
         }
     }
 }

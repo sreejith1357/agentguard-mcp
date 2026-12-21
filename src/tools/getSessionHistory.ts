@@ -20,11 +20,7 @@ export function getSessionHistoryTool(server: McpServer): void {
                 "Retrieve prior reasoning checkpoints and tool call history for a session, giving your agent persistent memory across sessions. " +
                 "Supports filtering by checkpoint type, time range, tags (AND/OR), and cursor/offset pagination.",
             inputSchema: {
-                session_id: z
-                    .string()
-                    .min(1)
-                    .max(128)
-                    .describe("The session ID to retrieve history for"),
+                session_id: z.string().min(1).max(128).describe("The session ID to retrieve history for"),
                 limit: z
                     .number()
                     .int()
@@ -39,13 +35,17 @@ export function getSessionHistoryTool(server: McpServer): void {
                     .min(0)
                     .optional()
                     .default(0)
-                    .describe("Number of matching entries to skip from the start for chronological pagination (default 0)."),
+                    .describe(
+                        "Number of matching entries to skip from the start for chronological pagination (default 0)."
+                    ),
                 checkpoint_type: z
                     .string()
                     .min(1)
                     .max(64)
                     .optional()
-                    .describe("Filter entries by checkpoint type (e.g. 'reasoning', 'decision', 'tool_call', 'error', 'milestone', 'observation'). Omit for all."),
+                    .describe(
+                        "Filter entries by checkpoint type (e.g. 'reasoning', 'decision', 'tool_call', 'error', 'milestone', 'observation'). Omit for all."
+                    ),
                 since_timestamp: z
                     .string()
                     .max(64)
@@ -55,7 +55,9 @@ export function getSessionHistoryTool(server: McpServer): void {
                     .string()
                     .max(64)
                     .optional()
-                    .describe("ISO 8601 datetime string. Only return entries created at or before this time."),
+                    .describe(
+                        "ISO 8601 datetime string. Only return entries created at or before this time."
+                    ),
                 tags: z
                     .array(z.string().min(1).max(64))
                     .max(50)
@@ -65,10 +67,21 @@ export function getSessionHistoryTool(server: McpServer): void {
                     .enum(["all", "any"])
                     .optional()
                     .default("all")
-                    .describe("How tags are matched: 'all' requires every tag (default), 'any' requires at least one tag."),
+                    .describe(
+                        "How tags are matched: 'all' requires every tag (default), 'any' requires at least one tag."
+                    ),
             },
         },
-        async ({ session_id, limit, offset, checkpoint_type, since_timestamp, until_timestamp, tags, tag_match }) => {
+        async ({
+            session_id,
+            limit,
+            offset,
+            checkpoint_type,
+            since_timestamp,
+            until_timestamp,
+            tags,
+            tag_match,
+        }) => {
             try {
                 if (since_timestamp) {
                     const sinceDate = new Date(since_timestamp);
@@ -98,7 +111,11 @@ export function getSessionHistoryTool(server: McpServer): void {
                 const effectiveOffset = offset ?? 0;
                 const effectiveTagMatch = tag_match ?? "all";
 
-                const { entries: paginated, totalFound, hasMore } = await querySessionHistoryAsync({
+                const {
+                    entries: paginated,
+                    totalFound,
+                    hasMore,
+                } = await querySessionHistoryAsync({
                     session_id,
                     limit: effectiveLimit,
                     offset: effectiveOffset,

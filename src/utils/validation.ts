@@ -12,12 +12,9 @@ export const MAX_SAFE_VALUE = 1e15;
 export const safeNumericSchema = z
     .number()
     .finite()
-    .refine(
-        (val) => !Number.isNaN(val) && Number.isFinite(val) && Math.abs(val) <= MAX_SAFE_VALUE,
-        {
-            message: `Value must be a finite double-precision number within range [-${MAX_SAFE_VALUE}, ${MAX_SAFE_VALUE}]`,
-        }
-    );
+    .refine((val) => !Number.isNaN(val) && Number.isFinite(val) && Math.abs(val) <= MAX_SAFE_VALUE, {
+        message: `Value must be a finite double-precision number within range [-${MAX_SAFE_VALUE}, ${MAX_SAFE_VALUE}]`,
+    });
 
 /**
  * Safely parse a positive integer environment variable with fallback and optional bounds.
@@ -207,4 +204,3 @@ export function validateStartupEnv(env: NodeJS.ProcessEnv = process.env): Valida
         DATABASE_URL: parsed.data.DATABASE_URL || parsed.data.POSTGRES_URL,
     };
 }
-

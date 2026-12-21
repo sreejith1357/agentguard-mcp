@@ -55,8 +55,14 @@ describe("Authentication & API Key Hardening", () => {
         delete process.env.AGENTGUARD_DEV_MODE;
         process.env.HOST = "127.0.0.1";
 
-        const localReq = { headers: { host: "127.0.0.1:3000" }, socket: { localAddress: "127.0.0.1" } } as unknown as Request;
-        const publicReq = { headers: { host: "127.0.0.1:3000" }, socket: { localAddress: "192.0.2.10" } } as unknown as Request;
+        const localReq = {
+            headers: { host: "127.0.0.1:3000" },
+            socket: { localAddress: "127.0.0.1" },
+        } as unknown as Request;
+        const publicReq = {
+            headers: { host: "127.0.0.1:3000" },
+            socket: { localAddress: "192.0.2.10" },
+        } as unknown as Request;
 
         // Safe default: refuse both /admin and /mcp without explicit dev flag
         assert.equal(verifyAdminKey(undefined, localReq), false);
@@ -84,11 +90,17 @@ describe("Authentication & API Key Hardening", () => {
         process.env.HOST = "127.0.0.1";
 
         // No header -> dev open mode allowed on localhost
-        const openReq = { headers: { host: "127.0.0.1:3000" }, socket: { localAddress: "127.0.0.1" } } as unknown as Request;
+        const openReq = {
+            headers: { host: "127.0.0.1:3000" },
+            socket: { localAddress: "127.0.0.1" },
+        } as unknown as Request;
         assert.equal(authenticateRequest(openReq).authenticated, true);
 
         // Explicit invalid Bearer header -> MUST reject
-        const badReq = { headers: { host: "127.0.0.1:3000", authorization: "Bearer ag_live_invalid_token" }, socket: { localAddress: "127.0.0.1" } } as unknown as Request;
+        const badReq = {
+            headers: { host: "127.0.0.1:3000", authorization: "Bearer ag_live_invalid_token" },
+            socket: { localAddress: "127.0.0.1" },
+        } as unknown as Request;
         const badRes = authenticateRequest(badReq);
         assert.equal(badRes.authenticated, false);
     });
@@ -143,14 +155,18 @@ describe("Authentication & API Key Hardening", () => {
             });
 
             const beforeCount = (
-                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
+                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as {
+                    cnt: number;
+                }
             ).cnt;
             assert.equal(beforeCount, 1);
 
             assert.equal(deleteTenant(tid), true);
 
             const afterCount = (
-                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as { cnt: number }
+                db.prepare("SELECT COUNT(*) as cnt FROM call_logs WHERE tenant_id = ?").get(tid) as {
+                    cnt: number;
+                }
             ).cnt;
             assert.equal(afterCount, 0);
         } finally {
@@ -236,4 +252,3 @@ describe("Authentication & API Key Hardening", () => {
         assert.equal(optedInRes.identity?.project_id, "proj1");
     });
 });
-
