@@ -532,6 +532,33 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             process.env.AGENTGUARD_AUDIT_KEY = "unrelated_key_3_secret";
             delete process.env.AGENTGUARD_AUDIT_PREVIOUS_KEY;
             assert.throws(() => rotateSqliteAuditCheckpointKey({ dbInstance: db }), /mismatch|verify/i);
+
+            // 6. Previously unsigned valid checkpoint gets signed cleanly by audit:rotate even without PREVIOUS_KEY
+            const { computeAuditCheckpointHash, resolveAuditCheckpointKey } = await import("./src/utils/auditHash.js");
+            delete process.env.AGENTGUARD_AUDIT_KEY;
+            delete process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY;
+            process.env.NODE_ENV = "development";
+            process.env.AGENTGUARD_ADMIN_KEY = "adm_never_audit_signing_key";
+            assert.equal(resolveAuditCheckpointKey(), "", "ADMIN_KEY fallback must not be used for audit checkpoint signing");
+
+            process.env.AGENTGUARD_AUDIT_KEY = ${JSON.stringify(k2)};
+            db.prepare("UPDATE audit_chain_checkpoints SET hmac_signature = '' WHERE id = 'latest'").run();
+            const rotUnsigned = rotateSqliteAuditCheckpointKey({ dbInstance: db });
+            assert.equal(rotUnsigned.rotated, 1);
+            assert.equal(verifySqliteAuditLogChain({ dbInstance: db }).valid, true);
+
+            // Unsigned checkpoint with tampered hash still fails closed on rotate
+            db.prepare("UPDATE audit_chain_checkpoints SET hmac_signature = '', checkpoint_hash = ? WHERE id = 'latest'").run(
+                computeAuditCheckpointHash({
+                    prev_checkpoint_hash: "0".repeat(64),
+                    last_pruned_id: "tampered",
+                    last_pruned_created_at: "2020-01-01T00:00:00.000Z",
+                    last_pruned_entry_hash: "0".repeat(64),
+                    pruned_count: 99,
+                    updated_at: "2020-01-01T00:00:00.000Z",
+                })
+            );
+            assert.throws(() => rotateSqliteAuditCheckpointKey({ dbInstance: db }), /hash mismatch|verify/i);
         `;
 
         try {

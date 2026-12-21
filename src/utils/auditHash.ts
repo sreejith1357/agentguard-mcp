@@ -33,7 +33,6 @@ export function resolveAuditCheckpointKey(options: { requiredInProduction?: bool
     return (
         auditKey ||
         process.env.AGENTGUARD_AUDIT_CHECKPOINT_KEY ||
-        process.env.AGENTGUARD_ADMIN_KEY ||
         ""
     ).trim();
 }

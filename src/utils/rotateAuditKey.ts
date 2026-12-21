@@ -9,6 +9,7 @@ import Database from "better-sqlite3";
 import path from "node:path";
 import defaultDb, { initializeDatabase } from "../db/schema.js";
 import {
+    computeAuditCheckpointHash,
     computeAuditCheckpointHmac,
     verifyAuditChainCheckpoint,
     type AuditChainCheckpoint,
@@ -37,6 +38,27 @@ function planCheckpointResign(
     targetKey: string,
     prevKey: string
 ): { action: "keep" | "resign"; nextHmac?: string } {
+    // Sign previously unsigned checkpoints only after verifying structural checkpoint_hash integrity
+    if (!cp.hmac_signature) {
+        const expectedHash = computeAuditCheckpointHash({
+            prev_checkpoint_hash: cp.prev_checkpoint_hash,
+            last_pruned_id: cp.last_pruned_id,
+            last_pruned_created_at: cp.last_pruned_created_at,
+            last_pruned_entry_hash: cp.last_pruned_entry_hash,
+            pruned_count: Number(cp.pruned_count),
+            updated_at: cp.updated_at,
+        });
+        if (!cp.last_pruned_entry_hash || !cp.checkpoint_hash || cp.checkpoint_hash !== expectedHash) {
+            throw new Error(
+                `Unsigned checkpoint "${cp.id}" failed integrity verification (checkpoint hash mismatch)`
+            );
+        }
+        return {
+            action: "resign",
+            nextHmac: computeAuditCheckpointHmac(cp.checkpoint_hash, targetKey),
+        };
+    }
+
     // Already verified under targetKey -> idempotent skip
     const withNew = verifyAuditChainCheckpoint(cp, targetKey);
     if (withNew.valid) {
