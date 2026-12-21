@@ -154,14 +154,22 @@ export function isDevLocalhostAllowed(req?: Request): boolean {
     }
 
     if (req) {
+        const headers = req.headers ?? {};
+        if (
+            headers["x-forwarded-for"] !== undefined ||
+            headers["x-forwarded-host"] !== undefined ||
+            headers["x-forwarded-proto"] !== undefined
+        ) {
+            return false;
+        }
         const socketLocal = req.socket?.localAddress;
         if (socketLocal && !isLoopbackAddress(socketLocal)) {
             return false;
         }
-        if (!isAllowedLocalHostHeader(req.headers?.host)) {
+        if (!isAllowedLocalHostHeader(headers.host)) {
             return false;
         }
-        if (req.headers?.origin !== undefined && !isAllowedLocalOriginHeader(req.headers.origin)) {
+        if (headers.origin !== undefined && !isAllowedLocalOriginHeader(headers.origin)) {
             return false;
         }
     }

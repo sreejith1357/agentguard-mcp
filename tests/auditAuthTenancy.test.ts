@@ -1021,4 +1021,67 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         const denyJson = (await mcpDeny.json()) as any;
         assert.equal(denyJson.error, "FORBIDDEN_SCOPE");
     });
+
+    it("refuses dev-mode bypass when X-Forwarded-For, X-Forwarded-Host, or X-Forwarded-Proto headers are present", async () => {
+        const prevDev = process.env.AGENTGUARD_DEV_MODE;
+        const prevHost = process.env.HOST;
+        const prevApi = process.env.AGENTGUARD_API_KEY;
+        const prevAdmin = process.env.AGENTGUARD_ADMIN_KEY;
+
+        process.env.AGENTGUARD_DEV_MODE = "true";
+        process.env.HOST = "127.0.0.1";
+        delete process.env.AGENTGUARD_API_KEY;
+        delete process.env.AGENTGUARD_ADMIN_KEY;
+        authMod.setServerListenHost("127.0.0.1");
+
+        try {
+            const port = new URL(baseUrl).port;
+            const localHost = `127.0.0.1:${port}`;
+            assert.equal(
+                authMod.isDevLocalhostAllowed({ headers: { host: localHost }, socket: { localAddress: "127.0.0.1" } } as any),
+                true
+            );
+            for (const hdr of [
+                { "x-forwarded-for": "203.0.113.10" },
+                { "x-forwarded-host": "evil.example" },
+                { "x-forwarded-proto": "https" },
+            ]) {
+                assert.equal(
+                    authMod.isDevLocalhostAllowed({
+                        headers: { host: localHost, ...hdr },
+                        socket: { localAddress: "127.0.0.1" },
+                    } as any),
+                    false,
+                    `Expected isDevLocalhostAllowed to refuse ${Object.keys(hdr)[0]}`
+                );
+
+                const mcpRes = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        ...hdr,
+                    },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+                });
+                assert.equal(mcpRes.status, 401, `Expected /mcp to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`);
+
+                const adminRes = await fetch(`${baseUrl}/admin/tenants`, { headers: hdr });
+                assert.equal(adminRes.status, 401, `Expected /admin/tenants to refuse dev-mode bypass with ${Object.keys(hdr)[0]}`);
+            }
+
+            // Control without X-Forwarded-* still allowed in localhost dev mode
+            const okAdmin = await fetch(`${baseUrl}/admin/tenants`);
+            assert.equal(okAdmin.status, 200);
+        } finally {
+            if (prevDev === undefined) delete process.env.AGENTGUARD_DEV_MODE;
+            else process.env.AGENTGUARD_DEV_MODE = prevDev;
+            if (prevHost === undefined) delete process.env.HOST;
+            else process.env.HOST = prevHost;
+            if (prevApi === undefined) delete process.env.AGENTGUARD_API_KEY;
+            else process.env.AGENTGUARD_API_KEY = prevApi;
+            if (prevAdmin === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+            else process.env.AGENTGUARD_ADMIN_KEY = prevAdmin;
+        }
+    });
 });
