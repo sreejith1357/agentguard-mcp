@@ -47,6 +47,7 @@ import {
     setServerListenHost,
     tenantContextStorage,
     verifyAdminKey,
+    type AuthResult,
     type TenantIdentity,
 } from "./utils/auth.js";
 import { runDatabaseMaintenance } from "./utils/maintenance.js";
@@ -502,6 +503,109 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
 
+// ---------------------------------------------------------------------------
+// Liveness, Readiness & Health endpoints (mounted BEFORE global IP rate limiter)
+// ---------------------------------------------------------------------------
+
+app.get("/livez", (_req: Request, res: Response) => {
+    res.status(200).json({
+        status: "ok",
+        uptime_seconds: Math.floor((Date.now() - START_TIME) / 1000),
+        timestamp: new Date().toISOString(),
+    });
+});
+
+app.get("/readyz", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const dbHealth = await RepositoryFactory.getInstance()
+        .getDatabaseHealth()
+        .catch((err) => ({
+            healthy: false,
+            backend: RepositoryFactory.getInstance().getBackend(),
+            connection_pooled: false,
+            latency_ms: -1,
+            error: String(err),
+        }));
+    res.status(dbHealth.healthy ? 200 : 503).json({
+        status: dbHealth.healthy ? "ready" : "not_ready",
+        database_health: dbHealth,
+        timestamp: new Date().toISOString(),
+    });
+});
+
+app.get("/health", async (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+        res.status(503).json({
+            status: "draining",
+            server: SERVER_NAME,
+            version: SERVER_VERSION,
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
+
+    const dbHealth = await RepositoryFactory.getInstance()
+        .getDatabaseHealth()
+        .catch((err) => ({
+            healthy: false,
+            backend: RepositoryFactory.getInstance().getBackend(),
+            connection_pooled: false,
+            latency_ms: -1,
+            error: String(err),
+        }));
+
+    res.status(dbHealth.healthy ? 200 : 503).json({
+        status: dbHealth.healthy ? "ok" : "degraded",
+        server: SERVER_NAME,
+        version: SERVER_VERSION,
+        uptime_seconds: uptimeSeconds,
+        database_health: dbHealth,
+        timestamp: new Date().toISOString(),
+    });
+});
+
+// Global IP rate limiter (mounted BEFORE express.json; exempts authenticated POST /mcp & /messages
+// because tenant RPM and monthly quota already apply there, while keeping unauthenticated routes & /admin limited).
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX = parseEnvInt("RATE_LIMIT_MAX", 5000, 1);
+const GLOBAL_IP_EXEMPT_MCP_PATHS = new Set(["/mcp", "/messages"]);
+
+app.use(
+    rateLimit({
+        windowMs: RATE_LIMIT_WINDOW_MS,
+        max: RATE_LIMIT_MAX,
+        standardHeaders: true,
+        legacyHeaders: false,
+        skip: async (req: Request): Promise<boolean> => {
+            if (req.method !== "POST" || !GLOBAL_IP_EXEMPT_MCP_PATHS.has(req.path)) {
+                return false;
+            }
+            try {
+                const authResult = await authenticateRequestAsync(req);
+                (req as Request & { _cachedAuthResult?: AuthResult })._cachedAuthResult = authResult;
+                return authResult.authenticated;
+            } catch {
+                return false;
+            }
+        },
+        handler: (_req: Request, res: Response) => {
+            res.status(429).json({
+                error: "Too Many Requests",
+                message: `Rate limit exceeded: ${RATE_LIMIT_MAX} requests per 15 minutes per IP`,
+                retry_after_seconds: Math.ceil(RATE_LIMIT_WINDOW_MS / 1000),
+                timestamp: new Date().toISOString(),
+            });
+        },
+    })
+);
+
 const MAX_JSON_BODY_DEPTH = 64;
 
 function exceedsJsonNestingDepth(buf: Buffer, maxDepth: number): boolean {
@@ -563,34 +667,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     next();
 });
 
-// Global IP rate limiter
-const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
-const RATE_LIMIT_MAX = parseEnvInt("RATE_LIMIT_MAX", 500, 1);
-
-app.use(
-    rateLimit({
-        windowMs: RATE_LIMIT_WINDOW_MS,
-        max: RATE_LIMIT_MAX,
-        standardHeaders: true,
-        legacyHeaders: false,
-        handler: (_req: Request, res: Response) => {
-            res.status(429).json({
-                error: "Too Many Requests",
-                message: `Rate limit exceeded: ${RATE_LIMIT_MAX} requests per 15 minutes per IP`,
-                retry_after_seconds: Math.ceil(RATE_LIMIT_WINDOW_MS / 1000),
-                timestamp: new Date().toISOString(),
-            });
-        },
-    })
-);
-
 // ---------------------------------------------------------------------------
 // Auth & Quota Helper for MCP Endpoints
 // ---------------------------------------------------------------------------
 
 async function enforceMcpAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-        const result = await authenticateRequestAsync(req);
+        const cached = (req as Request & { _cachedAuthResult?: AuthResult })._cachedAuthResult;
+        const result = cached ?? (await authenticateRequestAsync(req));
         if (!result.authenticated) {
             res.status(401).json({
                 error: "UNAUTHORIZED",
@@ -1380,74 +1464,6 @@ app.get("/admin/health", async (_req: Request, res: Response) => {
             : isDevLocalhostAllowed()
               ? "dev-localhost"
               : "fail-closed (db-keys-only)",
-        timestamp: new Date().toISOString(),
-    });
-});
-
-// ---------------------------------------------------------------------------
-// Liveness, Readiness & Health endpoints
-// ---------------------------------------------------------------------------
-
-app.get("/livez", (_req: Request, res: Response) => {
-    res.status(200).json({
-        status: "ok",
-        uptime_seconds: Math.floor((Date.now() - START_TIME) / 1000),
-        timestamp: new Date().toISOString(),
-    });
-});
-
-app.get("/readyz", async (_req: Request, res: Response) => {
-    if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-    const dbHealth = await RepositoryFactory.getInstance()
-        .getDatabaseHealth()
-        .catch((err) => ({
-            healthy: false,
-            backend: RepositoryFactory.getInstance().getBackend(),
-            connection_pooled: false,
-            latency_ms: -1,
-            error: String(err),
-        }));
-    res.status(dbHealth.healthy ? 200 : 503).json({
-        status: dbHealth.healthy ? "ready" : "not_ready",
-        database_health: dbHealth,
-        timestamp: new Date().toISOString(),
-    });
-});
-
-app.get("/health", async (_req: Request, res: Response) => {
-    if (isShuttingDown) {
-        res.status(503).json({
-            status: "draining",
-            server: SERVER_NAME,
-            version: SERVER_VERSION,
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-    const uptimeSeconds = Math.floor((Date.now() - START_TIME) / 1000);
-
-    const dbHealth = await RepositoryFactory.getInstance()
-        .getDatabaseHealth()
-        .catch((err) => ({
-            healthy: false,
-            backend: RepositoryFactory.getInstance().getBackend(),
-            connection_pooled: false,
-            latency_ms: -1,
-            error: String(err),
-        }));
-
-    res.status(dbHealth.healthy ? 200 : 503).json({
-        status: dbHealth.healthy ? "ok" : "degraded",
-        server: SERVER_NAME,
-        version: SERVER_VERSION,
-        uptime_seconds: uptimeSeconds,
-        database_health: dbHealth,
         timestamp: new Date().toISOString(),
     });
 });

@@ -23,7 +23,7 @@ Invalid startup values for `STORAGE_BACKEND`, `PORT`, `HOST`, `RATE_LIMIT_FAIL_M
 | `AGENTGUARD_WEBHOOK_SECRET_KEY` | *(unset)* | Non-empty secret string | Legacy fallback alias for `AGENTGUARD_WEBHOOK_KEK` if `AGENTGUARD_WEBHOOK_KEK` is unset. |
 | `WEBHOOK_SIGNATURE_V1` | `"true"` | `"true"` \| `"false"` | Emits both `v2` (`${t}.${body}`) and legacy `v1` (`body`) tags in `X-AgentGuard-Signature` by default; set `"false"` to disable `v1`. |
 | `CORS_ORIGIN` | `false` *(disabled)* | Comma-separated origins or `"false"` | Configures Express CORS `origin`. Disabled (`false`) by default in all environments, including dev mode. |
-| `TRUST_PROXY` | `false` *(HTTPS/HTTP default)* | `"true"`, `"false"`, or integer `[0, 10]` | Express `trust proxy` hops setting (`parseEnvInt` range `0..10` when numeric; defaults to `false`). |
+| `TRUST_PROXY` | `false` *(HTTPS/HTTP default)* | `"true"`, `"false"`, or integer `[0, 10]` | Express `trust proxy` hops setting (`parseEnvInt` range `0..10` when numeric; defaults to `false`). When deployed behind a reverse proxy or load balancer, set `TRUST_PROXY` accurately (e.g., `1`) so IP rate limiting (`RATE_LIMIT_MAX` / `/admin` limiters) evaluates the real client IP instead of bucketing all users under the proxy IP; never enable `TRUST_PROXY=true` directly exposed to untrusted clients without a proxy stripping forged `X-Forwarded-For` headers. |
 | `API_KEY_CACHE_TTL_MS` | `5000` | Integer `[0, 60000]` | In-memory API key lookup cache TTL (ms). Set `0` to disable caching for immediate revocation visibility. |
 | `ADMIN_AUTH_FAIL_MAX` | `10` | Integer `[1, 1000]` | Maximum failed `/admin/*` authentication attempts per IP per 60s window before `429`. |
 
@@ -81,7 +81,7 @@ Only applied when `MCP_TRANSPORT=stdio` or `--stdio` CLI flag is passed (never i
 
 | Variable | Default | Valid Values / Range | Description |
 | --- | --- | --- | --- |
-| `RATE_LIMIT_MAX` | `500` | Integer `>= 1` | Global Express HTTP IP rate limit max requests per 60s window (`healthRateLimiter` uses 60s public `/health` cap). |
+| `RATE_LIMIT_MAX` | `5000` | Integer `>= 1` | Global Express HTTP IP rate limit max requests per 15-minute window for unauthenticated routes and `/admin/*` (runs before `express.json`). `/livez`, `/readyz`, `/health`, and authenticated `POST /mcp` / `POST /messages` calls are exempt because tenant RPM (`TENANT_RPM_LIMIT`) and monthly quota already apply. Note: configure `TRUST_PROXY` behind a reverse proxy so `req.ip` reflects client IPs rather than the proxy IP. |
 | `TENANT_RPM_LIMIT` | `600` | Integer `>= 1` | Default per-tenant requests-per-minute quota ceiling when no tenant override is stored (`RATE_LIMIT_RPM` fallback alias). Evaluated before monthly quota reservation so `429` RPM rejections do not consume monthly quota. |
 | `RATE_LIMIT_FAIL_MODE` | `"closed"` | `"closed"` \| `"fallback"` | Behavior when storage quota checks fail: `"closed"` rejects with fail-closed error; `"fallback"` uses in-process memory counters. |
 | `QUOTA_RETENTION_MONTHS` | `13` | Integer `>= 1` | Months of `tenant_monthly_quotas` history retained during maintenance (rows older than `13` months are pruned). **Quota accounting:** admitted `tools/call` executions consume `1` unit per `tools/call` item (including JSON-RPC batches and calls whose tool execution returns an error); rejected `401` (invalid/suspended tenant), `403` scope errors, `429` RPM limits, and `429` quota-exceeded calls consume `0` units. |

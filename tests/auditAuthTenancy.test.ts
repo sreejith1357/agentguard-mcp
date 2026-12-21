@@ -1263,4 +1263,105 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             else process.env.AGENTGUARD_ADMIN_KEY = prevAdmin;
         }
     });
+
+    it("mounts /livez, /readyz, /health before global IP limiter, places limiter before express.json, exempts authenticated /mcp & /messages, raises default RATE_LIMIT_MAX to 5000, and handles 2000 /mcp + 1000 probe calls", async () => {
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+
+        // Verify source middleware ordering, default 5000, and TRUST_PROXY documentation
+        const indexSrc = fs.readFileSync(path.join(process.cwd(), "src/index.ts"), "utf8");
+        const probePos = indexSrc.indexOf('app.get("/livez"');
+        const limiterPos = indexSrc.indexOf("rateLimit(");
+        const jsonPos = indexSrc.indexOf("express.json(");
+        assert.ok(probePos !== -1 && limiterPos !== -1 && jsonPos !== -1);
+        assert.ok(
+            probePos < limiterPos,
+            "Probes (/livez, /readyz, /health) must be mounted BEFORE global IP limiter"
+        );
+        assert.ok(limiterPos < jsonPos, "Global IP limiter must be mounted BEFORE express.json");
+        assert.match(indexSrc, /parseEnvInt\("RATE_LIMIT_MAX",\s*5000/);
+
+        const cfgRef = fs.readFileSync(path.join(process.cwd(), "docs/CONFIG_REFERENCE.md"), "utf8");
+        assert.match(cfgRef, /`RATE_LIMIT_MAX`\s*\|\s*`5000`/);
+        assert.match(cfgRef, /TRUST_PROXY.*reverse proxy|reverse proxy.*TRUST_PROXY/is);
+
+        // 1,000 probe calls (/livez, /readyz, /health) from same IP under default config must never return 429
+        const probes = ["/livez", "/readyz", "/health"];
+        for (let batch = 0; batch < 25; batch++) {
+            const resList = await Promise.all(
+                Array.from({ length: 40 }, (_, i) => fetch(`${baseUrl}${probes[(batch * 40 + i) % 3]}`))
+            );
+            for (const r of resList) {
+                assert.notEqual(r.status, 429, `Probe returned 429 unexpectedly`);
+            }
+        }
+
+        // 2,000 authenticated /mcp calls from one IP succeed under default config
+        const tenants: Array<{ tid: string; key: string }> = [];
+        for (let i = 0; i < 4; i++) {
+            const tid = `rl-exempt-${Date.now()}-${i}`;
+            createTenant({ tenant_id: tid, name: `RL Exempt ${i}`, plan: "pro" });
+            const k = createApiKey({ tenant_id: tid, name: "RL Key" });
+            tenants.push({ tid, key: k.key });
+        }
+
+        const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+        let okCount = 0;
+        for (let batch = 0; batch < 50; batch++) {
+            const resList = await Promise.all(
+                Array.from({ length: 40 }, (_, j) => {
+                    const t = tenants[(batch * 40 + j) % tenants.length];
+                    return fetch(`${baseUrl}/mcp`, {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            Accept: "application/json, text/event-stream",
+                            Authorization: `Bearer ${t.key}`,
+                        },
+                        body: payload,
+                    });
+                })
+            );
+            for (const r of resList) {
+                assert.equal(
+                    r.status,
+                    200,
+                    `Expected 200 for authenticated /mcp call #${okCount + 1}, got ${r.status}`
+                );
+                okCount++;
+            }
+        }
+        // Verify probes (/health, /livez, /readyz) do not emit IP RateLimit headers (before global limiter)
+        // and authenticated POST /messages is exempt, whereas /admin and unauthenticated routes carry RateLimit-Limit: 5000
+        const probeRes = await fetch(`${baseUrl}/health`);
+        assert.equal(probeRes.headers.get("ratelimit-limit"), null);
+
+        const authMsgRes = await fetch(`${baseUrl}/messages?sessionId=missing-session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${tenants[0].key}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+        assert.equal(authMsgRes.status, 404);
+        assert.equal(authMsgRes.headers.get("ratelimit-limit"), null);
+
+        const expectedIpLimit = String(
+            process.env.RATE_LIMIT_MAX ? Number.parseInt(process.env.RATE_LIMIT_MAX, 10) || 5000 : 5000
+        );
+
+        const unauthMcpRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+            body: payload,
+        });
+        assert.equal(unauthMcpRes.status, 401);
+        assert.equal(unauthMcpRes.headers.get("ratelimit-limit"), expectedIpLimit);
+
+        const adminRateRes = await fetch(`${baseUrl}/admin/tenants`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(adminRateRes.status, 200);
+        assert.equal(adminRateRes.headers.get("ratelimit-limit"), "120");
+
+        assert.equal(okCount, 2000);
+    });
 });

@@ -140,7 +140,7 @@ AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npm start
       "command": "npx",
       "args": ["-y", "agentguard-mcp-server", "--stdio"],
       "env": {
-        "RATE_LIMIT_MAX": "500"
+        "RATE_LIMIT_MAX": "5000"
       }
     }
   }
