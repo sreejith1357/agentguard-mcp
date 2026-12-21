@@ -1485,4 +1485,85 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             await new Promise((r) => setTimeout(r, 30));
         }
     });
+
+    it("returns 409 on POST /admin/tenants for an existing tenant_id without altering status or created_at, while PATCH updates", async () => {
+        const tid = `dup-tenant-${Date.now()}`;
+
+        const createRes = await fetch(`${baseUrl}/admin/tenants`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${ADMIN_KEY}`,
+            },
+            body: JSON.stringify({
+                tenant_id: tid,
+                name: "Original Corp",
+                plan: "pro",
+                email: "orig@example.com",
+                notes: "original notes",
+            }),
+        });
+        assert.equal(createRes.status, 200);
+        const createdBody = (await createRes.json()) as {
+            tenant: { tenant_id: string; status: string; created_at: string; plan: string; name: string };
+        };
+        const originalCreatedAt = createdBody.tenant.created_at;
+        assert.equal(createdBody.tenant.status, "active");
+
+        // Suspend via PATCH (the update path)
+        const patchRes = await fetch(`${baseUrl}/admin/tenants/${encodeURIComponent(tid)}`, {
+            method: "PATCH",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${ADMIN_KEY}`,
+            },
+            body: JSON.stringify({ status: "suspended", notes: "patched notes" }),
+        });
+        assert.equal(patchRes.status, 200);
+        const patchedBody = (await patchRes.json()) as {
+            tenant: { status: string; created_at: string; notes: string | null };
+        };
+        assert.equal(patchedBody.tenant.status, "suspended");
+        assert.equal(patchedBody.tenant.created_at, originalCreatedAt);
+        assert.equal(patchedBody.tenant.notes, "patched notes");
+
+        // Duplicate POST with different values must return 409 and never alter status, created_at, name, or plan
+        const dupRes = await fetch(`${baseUrl}/admin/tenants`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${ADMIN_KEY}`,
+            },
+            body: JSON.stringify({
+                tenant_id: tid,
+                name: "Overwritten Corp",
+                plan: "free",
+                email: "new@example.com",
+                notes: "overwritten",
+            }),
+        });
+        assert.equal(dupRes.status, 409);
+
+        const listRes = await fetch(`${baseUrl}/admin/tenants`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(listRes.status, 200);
+        const listBody = (await listRes.json()) as {
+            tenants: Array<{
+                tenant_id: string;
+                name: string;
+                plan: string;
+                status: string;
+                created_at: string;
+                notes: string | null;
+            }>;
+        };
+        const stored = listBody.tenants.find((t) => t.tenant_id === tid);
+        assert.ok(stored, "Expected tenant to still exist");
+        assert.equal(stored.status, "suspended");
+        assert.equal(stored.created_at, originalCreatedAt);
+        assert.equal(stored.name, "Original Corp");
+        assert.equal(stored.plan, "pro");
+        assert.equal(stored.notes, "patched notes");
+    });
 });

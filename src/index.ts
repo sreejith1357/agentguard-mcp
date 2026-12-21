@@ -1171,6 +1171,14 @@ app.post("/admin/tenants", async (req: Request, res: Response) => {
         return;
     }
     const { tenant_id, name, plan, email, notes } = parsed.data;
+    const existing = await getTenantAsync(tenant_id);
+    if (existing) {
+        res.status(409).json({
+            error: "TENANT_ALREADY_EXISTS",
+            message: `Tenant '${tenant_id}' already exists. Use PATCH /admin/tenants/${encodeURIComponent(tenant_id)} to update.`,
+        });
+        return;
+    }
     const tenant = await createTenantAsync({ tenant_id, name, plan, email: email || undefined, notes });
     await logAdminActionAsync({
         action: "CREATE_TENANT",
