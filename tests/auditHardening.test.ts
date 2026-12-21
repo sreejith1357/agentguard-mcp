@@ -1540,4 +1540,123 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             }
         }
     });
+
+    it("aggregates ADMIN_AUTH_FAILED audit logs to at most one row per IP per minute with count and <=200 char details", async (t) => {
+        const { app, resetAdminAuthFailLimiter } = await import("../src/index.js");
+        const auditLoggerMod: any = await import("../src/utils/auditLogger.js");
+        const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
+        const { default: db } = await import("../src/db/schema.js");
+
+        assert.equal(
+            typeof auditLoggerMod.flushAdminAuthFailedAuditLogs,
+            "function",
+            "Expected flushAdminAuthFailedAuditLogs helper"
+        );
+
+        const prevAdmin = process.env.AGENTGUARD_ADMIN_KEY;
+        const prevFailMax = process.env.ADMIN_AUTH_FAIL_MAX;
+        process.env.AGENTGUARD_ADMIN_KEY = "item8-admin-secret";
+        process.env.ADMIN_AUTH_FAIL_MAX = "50";
+        await resetAdminAuthFailLimiter();
+        const baselineRow = db
+            .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_id FROM admin_audit_logs")
+            .get() as {
+            max_id: number;
+        };
+        const minRowId = baselineRow.max_id;
+
+        const srv = await new Promise<import("node:http").Server>((resolve) => {
+            const s = app.listen(0, "127.0.0.1", () => resolve(s));
+        });
+        const port = (srv.address() as { port: number }).port;
+        try {
+            // 1. Send 5 rejected /admin requests with >400-char URLs in the same minute
+            const longQuery = "x".repeat(450);
+            for (let i = 0; i < 5; i++) {
+                const res = await fetch(`http://127.0.0.1:${port}/admin/tenants?q=${longQuery}&i=${i}`, {
+                    headers: { Authorization: "Bearer wrong-admin-key" },
+                });
+                assert.equal(res.status, 401);
+            }
+            await auditLoggerMod.flushAdminAuthFailedAuditLogs();
+
+            const rows = db
+                .prepare(
+                    "SELECT * FROM admin_audit_logs WHERE action = 'ADMIN_AUTH_FAILED' AND rowid > ? ORDER BY rowid ASC"
+                )
+                .all(minRowId) as Array<{ ip_address: string; details: string; created_at: string }>;
+            assert.equal(rows.length, 1, `Expected 1 aggregated ADMIN_AUTH_FAILED row, got ${rows.length}`);
+            assert.match(rows[0].details, /count=5;/);
+            assert.equal(
+                rows[0].details.length <= 200,
+                true,
+                `Expected details length <= 200, got ${rows[0].details.length}`
+            );
+
+            // 2. Auto-flush across minute boundaries per IP
+            t.mock.timers.enable({
+                apis: ["Date", "setTimeout"],
+                now: Date.parse("2026-12-21T12:00:05.000Z"),
+            });
+            try {
+                for (let i = 0; i < 4; i++) {
+                    auditLoggerMod.recordAdminAuthFailure({
+                        ip_address: "198.51.100.10",
+                        details: `Rejected GET /admin/secrets/${"a".repeat(300)}`,
+                    });
+                }
+                // Advance into next minute -> auto-flushes minute 1 bucket
+                t.mock.timers.tick(60_000);
+                await new Promise((r) => setImmediate(r));
+
+                for (let i = 0; i < 2; i++) {
+                    auditLoggerMod.recordAdminAuthFailure({
+                        ip_address: "198.51.100.10",
+                        details: "Rejected POST /admin/api-keys",
+                    });
+                }
+                for (let i = 0; i < 3; i++) {
+                    auditLoggerMod.recordAdminAuthFailure({
+                        ip_address: "198.51.100.20",
+                        details: "Rejected DELETE /admin/tenants/t1",
+                    });
+                }
+                t.mock.timers.tick(60_000);
+                await new Promise((r) => setImmediate(r));
+            } finally {
+                t.mock.timers.reset();
+            }
+
+            await auditLoggerMod.flushAdminAuthFailedAuditLogs();
+            const timerRows = db
+                .prepare(
+                    "SELECT * FROM admin_audit_logs WHERE action = 'ADMIN_AUTH_FAILED' AND ip_address IN ('198.51.100.10', '198.51.100.20') ORDER BY rowid ASC"
+                )
+                .all() as Array<{ ip_address: string; details: string; created_at: string }>;
+            assert.equal(
+                timerRows.length,
+                3,
+                `Expected 3 aggregated IP/minute rows, got ${timerRows.length}`
+            );
+            for (const r of timerRows) {
+                assert.equal(
+                    r.details.length <= 200,
+                    true,
+                    `Row details exceeded 200 chars: ${r.details.length}`
+                );
+            }
+            assert.equal(timerRows.filter((r) => r.ip_address === "198.51.100.10").length, 2);
+            assert.equal(timerRows.filter((r) => r.ip_address === "198.51.100.20").length, 1);
+
+            const chainCheck = verifySqliteAuditLogChain(db, { requireGenesis: false });
+            assert.equal(chainCheck.valid, true, `Hash chain failed: ${chainCheck.reason}`);
+        } finally {
+            if (prevAdmin === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+            else process.env.AGENTGUARD_ADMIN_KEY = prevAdmin;
+            if (prevFailMax === undefined) delete process.env.ADMIN_AUTH_FAIL_MAX;
+            else process.env.ADMIN_AUTH_FAIL_MAX = prevFailMax;
+            await resetAdminAuthFailLimiter();
+            await new Promise<void>((r) => srv.close(() => r()));
+        }
+    });
 });

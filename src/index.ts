@@ -76,7 +76,12 @@ import {
     listWebhookDeliveriesAsync,
     dispatchWebhookEvent,
 } from "./utils/webhookDispatcher.js";
-import { logAdminActionAsync, listAdminAuditLogsAsync } from "./utils/auditLogger.js";
+import {
+    logAdminActionAsync,
+    listAdminAuditLogsAsync,
+    recordAdminAuthFailure,
+    flushAdminAuthFailedAuditLogs,
+} from "./utils/auditLogger.js";
 import {
     attachMcpCallTelemetry,
     enforceHttpMcpGovernance,
@@ -1047,11 +1052,10 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
     }
     const auth = req.headers.authorization;
     if (!verifyAdminKey(auth, req)) {
-        void logAdminActionAsync({
-            action: "ADMIN_AUTH_FAILED",
+        recordAdminAuthFailure({
             details: `Rejected ${req.method} ${req.originalUrl || req.path}`,
             ip_address: req.ip || req.socket.remoteAddress,
-        }).catch(() => {});
+        });
         res.status(401).json({
             error: "Unauthorized",
             message: "Invalid or missing Admin API Key",
@@ -1738,6 +1742,7 @@ export async function startHttpMode(): Promise<void> {
         const drainGraceMs = parseEnvInt("SHUTDOWN_GRACE_MS", 0, 0, 30_000);
         const closeHttpServer = () => {
             httpServer.close(async (err) => {
+                await flushAdminAuthFailedAuditLogs().catch(() => {});
                 await RepositoryFactory.getInstance()
                     .close()
                     .catch(() => {});
