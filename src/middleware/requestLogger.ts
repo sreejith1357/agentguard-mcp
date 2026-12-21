@@ -85,6 +85,15 @@ export async function enforceHttpMcpGovernance(
     const rateLimitCheck = await checkTenantRateLimitAsync(tenantId, units);
     if (!rateLimitCheck.allowed) {
         res.setHeader("Retry-After", String(Math.max(1, rateLimitCheck.resetAt - Math.floor(Date.now() / 1000))));
+        if (rateLimitCheck.reason === "store_unavailable") {
+            res.status(503).json({
+                error: "RATE_LIMIT_STORE_UNAVAILABLE",
+                reason: "store_unavailable",
+                message: "Rate-limit and quota store is unavailable; retry later.",
+                timestamp: new Date().toISOString(),
+            });
+            return { allowed: false, toolCallNames };
+        }
         res.setHeader("X-RateLimit-Limit", rateLimitCheck.limit);
         res.setHeader("X-RateLimit-Remaining", rateLimitCheck.remaining);
 

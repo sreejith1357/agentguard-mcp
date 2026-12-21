@@ -472,10 +472,39 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             const defB = await checkTenantRateLimitAsync("outage-default-b", 1);
             assert.equal(defA.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to default to closed");
             assert.equal(defB.allowed, false, "Expected unset RATE_LIMIT_FAIL_MODE to fail closed for Tenant B too");
+            assert.equal(defA.reason, "store_unavailable");
 
             process.env.RATE_LIMIT_FAIL_MODE = "closed";
             const closedRes = await checkTenantRateLimitAsync("outage-closed-a", 1);
             assert.equal(closedRes.allowed, false);
+            assert.equal(closedRes.reason, "store_unavailable");
+
+            // HTTP transport in closed mode during DB outage returns 503 + Retry-After + RATE_LIMIT_STORE_UNAVAILABLE
+            const prevApiKey = process.env.AGENTGUARD_API_KEY;
+            process.env.AGENTGUARD_API_KEY = "ag_master_outage_key_123456";
+            try {
+                const outageHttp = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: "Bearer ag_master_outage_key_123456",
+                    },
+                    body: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: 1,
+                        method: "tools/call",
+                        params: { name: "get_circuit_state", arguments: { tool_name: "svc" } },
+                    }),
+                });
+                assert.equal(outageHttp.status, 503, "Expected HTTP 503 during closed-mode rate limit store outage");
+                assert.ok(Number(outageHttp.headers.get("retry-after")) >= 1, "Expected Retry-After header >= 1");
+                const outageBody = (await outageHttp.json()) as any;
+                assert.equal(outageBody.error, "RATE_LIMIT_STORE_UNAVAILABLE");
+            } finally {
+                if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+                else process.env.AGENTGUARD_API_KEY = prevApiKey;
+            }
 
             // Fallback mode uses bounded per-tenant memory buckets with strict two-tenant isolation
             process.env.RATE_LIMIT_FAIL_MODE = "fallback";

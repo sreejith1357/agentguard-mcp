@@ -149,6 +149,10 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                             },
                         });
                     }
+                    const errCode =
+                        rateLimitCheck.reason === "store_unavailable"
+                            ? "RATE_LIMIT_STORE_UNAVAILABLE"
+                            : "TOO_MANY_REQUESTS";
                     await logCallAsync({
                         tenant_id: ctx.tenant_id,
                         project_id: ctx.project_id,
@@ -156,7 +160,7 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                         tool_name: name,
                         success: false,
                         response_time_ms: Date.now() - startTime,
-                        error_code: "TOO_MANY_REQUESTS",
+                        error_code: errCode,
                     });
                     return {
                         isError: true,
@@ -164,9 +168,12 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
                             {
                                 type: "text" as const,
                                 text: JSON.stringify({
-                                    error: "TOO_MANY_REQUESTS",
+                                    error: errCode,
                                     reason: rateLimitCheck.reason,
-                                    message: "Rate limit or monthly quota exceeded.",
+                                    message:
+                                        errCode === "RATE_LIMIT_STORE_UNAVAILABLE"
+                                            ? "Rate-limit and quota store is unavailable."
+                                            : "Rate limit or monthly quota exceeded.",
                                 }),
                             },
                         ],

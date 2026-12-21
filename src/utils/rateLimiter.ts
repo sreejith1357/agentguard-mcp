@@ -49,7 +49,7 @@ function consumeFallbackLimit(params: {
     if (failMode !== "fallback") {
         return formatRateLimitResult({
             allowed: false,
-            reason: "per_minute_rate_exceeded",
+            reason: "store_unavailable",
             limit: params.perMinuteLimit,
             remaining: 0,
             resetAt: Math.floor(params.resetAtMs / 1000),
@@ -158,7 +158,7 @@ async function getMonthlyCallCountAsync(tenant_id: string, monthKey?: string): P
 
 export interface RateLimitCheckResult {
     allowed: boolean;
-    reason?: "monthly_quota_exceeded" | "per_minute_rate_exceeded";
+    reason?: "monthly_quota_exceeded" | "per_minute_rate_exceeded" | "store_unavailable";
     limit: number;
     remaining: number;
     resetAt: number;
@@ -168,7 +168,7 @@ export interface RateLimitCheckResult {
 
 function formatRateLimitResult(params: {
     allowed: boolean;
-    reason?: "monthly_quota_exceeded" | "per_minute_rate_exceeded";
+    reason?: "monthly_quota_exceeded" | "per_minute_rate_exceeded" | "store_unavailable";
     limit: number;
     remaining: number;
     resetAt: number;
