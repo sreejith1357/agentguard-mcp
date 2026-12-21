@@ -5,8 +5,11 @@
  * NOTE: Detection is strictly signature-based (regular expressions, delimiter checks,
  * invisible Unicode smuggling checks, and base64-decoded payload matching). It is a
  * fast deterministic guardrail and NOT an ML/LLM semantic classifier — novel or
- * semantically rephrased attacks may evade signature matching.
+ * semantically rephrased attacks may evade signature matching. Scanning is capped at
+ * 256 KB (262,144 bytes) of text per call; oversized payloads report `scan_truncated: true`.
  */
+
+export const MAX_SCAN_BYTES = 256 * 1024; // 262,144 bytes (256 KB) per call
 
 export type InjectionSeverity = "low" | "medium" | "high" | "critical";
 
@@ -23,6 +26,7 @@ export interface InjectionScanResult {
     detection_method: "signature-based";
     limitations: string;
     risk_level: "none" | InjectionSeverity;
+    scan_truncated: boolean;
     matches: InjectionMatch[];
 }
 
@@ -186,35 +190,65 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
     }
 }
 
-function walkAndScan(value: unknown, path: string, matches: InjectionMatch[], depth: number): void {
-    if (depth > 24 || value === null || value === undefined) return;
+interface ScanState {
+    bytesScanned: number;
+    truncated: boolean;
+}
+
+function walkAndScan(
+    value: unknown,
+    path: string,
+    matches: InjectionMatch[],
+    depth: number,
+    state: ScanState
+): void {
+    if (depth > 24 || value === null || value === undefined || state.truncated) return;
 
     if (typeof value === "string") {
+        if (!value) return;
+        const remaining = MAX_SCAN_BYTES - state.bytesScanned;
+        if (remaining <= 0) {
+            state.truncated = true;
+            return;
+        }
+        const byteLen = Buffer.byteLength(value, "utf8");
+        if (byteLen > remaining) {
+            state.truncated = true;
+            state.bytesScanned = MAX_SCAN_BYTES;
+            const sliced = Buffer.from(value, "utf8").subarray(0, remaining).toString("utf8");
+            scanString(path, sliced, matches);
+            return;
+        }
+        state.bytesScanned += byteLen;
         scanString(path, value, matches);
         return;
     }
 
     if (Array.isArray(value)) {
         for (let i = 0; i < Math.min(value.length, 1000); i++) {
-            walkAndScan(value[i], `${path}[${i}]`, matches, depth + 1);
+            if (state.truncated) return;
+            walkAndScan(value[i], `${path}[${i}]`, matches, depth + 1, state);
         }
         return;
     }
 
     if (typeof value === "object") {
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (state.truncated) return;
             const nextPath = path ? `${path}.${k}` : k;
-            walkAndScan(v, nextPath, matches, depth + 1);
+            walkAndScan(v, nextPath, matches, depth + 1, state);
         }
     }
 }
 
 /**
  * Recursively scans structured or string tool responses for signature-based prompt injection patterns.
+ * Total scanned UTF-8 text is capped at MAX_SCAN_BYTES (256 KB) per call; excess text sets `scan_truncated: true`.
  */
 export function scanForPromptInjection(data: unknown): InjectionScanResult {
     const matches: InjectionMatch[] = [];
-    walkAndScan(data, "data", matches, 0);
+    const state: ScanState = { bytesScanned: 0, truncated: false };
+    walkAndScan(data, "data", matches, 0, state);
 
     let maxSeverity: "none" | InjectionSeverity = "none";
     for (const m of matches) {
@@ -227,8 +261,9 @@ export function scanForPromptInjection(data: unknown): InjectionScanResult {
         prompt_injection_detected: matches.length > 0,
         detection_method: "signature-based",
         limitations:
-            "Signature-based regex and heuristic scanning; does not guarantee detection of novel or semantic prompt injections.",
+            "Signature-based regex and heuristic scanning capped at 256 KB (262,144 bytes) of text per call; does not guarantee detection of novel, semantic, or truncated prompt injections.",
         risk_level: maxSeverity,
+        scan_truncated: state.truncated,
         matches,
     };
 }

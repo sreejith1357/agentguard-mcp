@@ -712,6 +712,7 @@ export function validateToolResponseTool(server: McpServer): void {
                                   detection_method: "signature-based" as const,
                                   limitations: "Signature-based check disabled.",
                                   risk_level: "none" as const,
+                                  scan_truncated: false,
                                   matches: [],
                               };
 

@@ -50,6 +50,7 @@ export interface SecurityScanResult {
     detection_method?: "signature-based";
     limitations?: string;
     risk_level: "none" | "low" | "medium" | "high" | "critical";
+    scan_truncated?: boolean;
     matches: SecurityScanMatch[];
 }
 
