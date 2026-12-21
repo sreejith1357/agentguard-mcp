@@ -1263,4 +1263,58 @@ describe("MCP Server End-to-End Integration", () => {
             traceRepo.append = origAppend;
         }
     });
+
+    it("/admin/circuits/:name/reset requires tenant_id & project_id (400 if missing) and does not double-decode :name", async () => {
+        // 1. Missing tenant_id or project_id returns 400
+        for (const badBody of [
+            {},
+            { tenant_id: "default-tenant" },
+            { project_id: "default-project" },
+            { tenant_id: "  ", project_id: "default-project" },
+        ]) {
+            const res = await fetch(`${baseUrl}/admin/circuits/svc-check/reset`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${ADMIN_KEY}`,
+                },
+                body: JSON.stringify(badBody),
+            });
+            assert.equal(
+                res.status,
+                400,
+                `Expected 400 for body ${JSON.stringify(badBody)}, got ${res.status}`
+            );
+        }
+
+        // 2. Single URL decode only: circuit literally named "svc%20v1" trips and is reset via encodeURIComponent("svc%20v1")
+        const tid = `circuit-nodec-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Circuit No Double Decode", plan: "pro" });
+        const keyInfo = createApiKey({ tenant_id: tid, name: "Circuit Key" });
+        const literalName = "svc%20v1";
+        for (let i = 0; i < 5; i++) {
+            await callTool(
+                "report_tool_result",
+                { tool_name: literalName, success: false, error_message: "503" },
+                keyInfo.key
+            );
+        }
+        const openState = await callTool("get_circuit_state", { tool_name: literalName }, keyInfo.key);
+        assert.equal(openState.state, "OPEN");
+
+        const resetRes = await fetch(`${baseUrl}/admin/circuits/${encodeURIComponent(literalName)}/reset`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${ADMIN_KEY}`,
+            },
+            body: JSON.stringify({ tenant_id: tid, project_id: "default-project" }),
+        });
+        assert.equal(resetRes.status, 200);
+        const resetJson = (await resetRes.json()) as any;
+        assert.match(resetJson.message, /svc%20v1/);
+
+        const closedState = await callTool("get_circuit_state", { tool_name: literalName }, keyInfo.key);
+        assert.equal(closedState.state, "CLOSED");
+    });
 });

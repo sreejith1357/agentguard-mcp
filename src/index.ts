@@ -1354,19 +1354,30 @@ app.get("/admin/circuits", async (req: Request, res: Response) => {
 
 app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {
     const circuitName = Array.isArray(req.params.name) ? req.params.name[0] : req.params.name;
-    const tenant_id = String(req.body?.tenant_id || req.query.tenant_id || "default-tenant");
-    const project_id = String(req.body?.project_id || req.query.project_id || "default-project");
+    const rawTenantId = req.body?.tenant_id ?? req.query.tenant_id;
+    const rawProjectId = req.body?.project_id ?? req.query.project_id;
+    const tenant_id = typeof rawTenantId === "string" ? rawTenantId.trim() : "";
+    const project_id = typeof rawProjectId === "string" ? rawProjectId.trim() : "";
+
+    if (!tenant_id || !project_id) {
+        res.status(400).json({
+            error: "MISSING_SCOPE",
+            message: "Both tenant_id and project_id are required to reset a circuit breaker.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+
     try {
-        const decodedName = decodeURIComponent(circuitName);
-        await resetCircuitAtomicAsync(decodedName, false, tenant_id, project_id);
+        await resetCircuitAtomicAsync(circuitName, false, tenant_id, project_id);
         await logAdminActionAsync({
             action: "RESET_CIRCUIT",
             tenant_id,
-            details: `Reset circuit breaker '${decodedName}' (${tenant_id}/${project_id}) to CLOSED`,
+            details: `Reset circuit breaker '${circuitName}' (${tenant_id}/${project_id}) to CLOSED`,
             ip_address: req.ip || req.socket.remoteAddress,
         });
         res.json({
-            message: `Circuit '${decodedName}' reset to CLOSED`,
+            message: `Circuit '${circuitName}' reset to CLOSED`,
             tenant_id,
             project_id,
             timestamp: new Date().toISOString(),
