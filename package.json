@@ -1,7 +1,7 @@
 {
   "name": "agentguard-mcp-server",
   "version": "4.0.0",
-  "description": "Self-hosted advisory MCP governance, circuit-breaker, anomaly-detection, and multi-tenant control plane for AI agents.",
+  "description": "Self-hosted MCP server with advisory guardrail tools that detect execution loops, SSRF/signature risks, circuit-breaker failures, and metric anomalies for AI agents.",
   "author": "Sreejith <sjith310@gmail.com>",
   "license": "Apache-2.0",
   "repository": {

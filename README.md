@@ -4,7 +4,7 @@
 
 # 🛡️ AgentGuard MCP (v3.2.0)
 
-**Advisory Governance & Observability Control Plane for AI Agents built on the Model Context Protocol (MCP)**
+**Self-hosted MCP server providing advisory guardrail tools that detect execution loops, circuit-breaker failures, anomalies, and signature-based risks with multi-tenant observability**
 
 [![npm version](https://img.shields.io/npm/v/agentguard-mcp-server.svg?color=cb3837&style=flat-square)](https://www.npmjs.com/package/agentguard-mcp-server)
 [![PyPI version](https://img.shields.io/pypi/v/agentguard-mcp-sdk.svg?color=3775a9&style=flat-square)](https://pypi.org/project/agentguard-mcp-sdk/)
@@ -48,7 +48,7 @@ Most AI agent observability platforms operate purely **after the fact**—loggin
 
 ## ✨ Key Features (Fully Implemented & Test-Verified)
 
-### 🛡️ Active Execution Governance
+### 🛡️ Advisory Guardrail Tools
 * **Infinite Loop & Trajectory Checkpointing**: Real-time detection of duplicate parameter patterns and recursive execution loops (`log_checkpoint`).
 * **Schema & Output Sanitization**: Validates tool payload structures, custom regex rules (using optional native linear-time `re2` when available, or an isolated Node `worker_threads` fallback killed at `REGEX_WORKER_TIMEOUT_MS`, bounded to 5 pattern rules / 100ms total regex budget per call), data freshness, and performs **signature-based** prompt injection detection (deterministic regex, delimiter, Unicode smuggling, and base64-decoded pattern matching capped at 256 KB of scanned text per call with `scan_truncated` reporting — not an ML semantic classifier) (`validate_tool_response`).
 * **Statistical Anomaly Detection**: Calculates Z-scores and Finch (2009) online Exponential Moving Averages (EMA mean & `(1 - alpha)`-scaled variance) with a `1e-6` relative epsilon floor for fractional `[0, 1]` metrics and sliding-window outlier-ratio tracking (`>30%` recent outliers marks `degraded` and auto-recovers once sustained inliers flush the window) (`detect_anomaly`, `record_observation`).
@@ -75,7 +75,7 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 ### 1. Core Governance & Security Module
 | Tool | Description | Key Inputs |
 | :--- | :--- | :--- |
-| `health_check` | Proactively tests HTTP/HTTPS target health and response latency before tool invocation. | `url`, `expected_status`, `timeout_ms` |
+| `health_check` | Probes HTTP/HTTPS target health and response latency before tool invocation. | `url`, `expected_status`, `timeout_ms` |
 | `validate_tool_response` | Inspects tool output data for schema types, required fields, freshness, and signature-based prompt injection patterns. | `data`, `schema`, `required_fields`, `max_age_seconds` |
 | `log_checkpoint` | Records agent reasoning step and checks trajectory history for infinite loops. | `session_id`, `checkpoint_type`, `content`, `tags` |
 | `detect_anomaly` | Evaluates observed metrics against baseline statistics using Z-score outlier detection. | `value`, `baseline`, `metric_name`, `sensitivity` |

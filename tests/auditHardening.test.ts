@@ -2041,4 +2041,58 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.doesNotMatch(v4Notes, /## \[3\.1\.2\]/);
         assert.throws(() => extractChangelogSection(changelog, "v99.99.99"), /not found/i);
     });
+
+    it("uses accurate advisory guardrail wording across manifests/README and removes stale audit-key fallback warning text", async () => {
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as { description: string };
+        const mcp = JSON.parse(fs.readFileSync("mcp.json", "utf8")) as {
+            description: string;
+            tools?: Array<{ description?: string }>;
+        };
+        const server = JSON.parse(fs.readFileSync("server.json", "utf8")) as { description: string };
+        const glama = JSON.parse(fs.readFileSync("glama.json", "utf8")) as { description: string };
+        const smithery = fs.readFileSync("smithery.yaml", "utf8");
+        const readme = fs.readFileSync("README.md", "utf8");
+
+        const targetFiles: Array<[string, string]> = [
+            ["package.json", pkg.description],
+            ["mcp.json", mcp.description],
+            ["server.json", server.description],
+            ["glama.json", glama.description],
+            ["smithery.yaml", smithery],
+            ["README.md", readme],
+        ];
+        const forbiddenClaims = /\b(active|prevent|prevents|prevention|protect|protects|protection)\b/i;
+
+        for (const [label, text] of targetFiles) {
+            assert.match(
+                text,
+                /advisory guardrail tools that detect/i,
+                `${label} must use "advisory guardrail tools that detect..." phrasing`
+            );
+            assert.doesNotMatch(
+                text,
+                forbiddenClaims,
+                `${label} must not claim active enforcement, prevention, or protection`
+            );
+        }
+
+        const fullMcp = fs.readFileSync("mcp.json", "utf8");
+        assert.doesNotMatch(
+            fullMcp,
+            forbiddenClaims,
+            "mcp.json must not contain active/prevention/protection claims in any field"
+        );
+
+        const valMod = await import("../src/utils/validation.js");
+        const devWarns: string[] = [];
+        valMod.warnUnprotectedSecurityKeys({ NODE_ENV: "development" }, (msg: string) => devWarns.push(msg));
+        const auditWarn = devWarns.find((w) => w.includes("AGENTGUARD_AUDIT_KEY"));
+        assert.ok(auditWarn, "Expected AGENTGUARD_AUDIT_KEY warning in development mode");
+        assert.doesNotMatch(
+            auditWarn,
+            /fallback/i,
+            "Startup warning must not mention a non-production fallback"
+        );
+        assert.match(auditWarn, /remain unsigned/i);
+    });
 });

@@ -3,7 +3,7 @@
 
 mcpServer:
   name: AgentGuard MCP
-  description: Active control plane and governance infrastructure for AI agents — prevents infinite loops, trips circuit breakers, and blocks prompt injections.
+  description: Self-hosted MCP server providing advisory guardrail tools that detect execution loops, track circuit-breaker states, flag signature-based prompt injections, and surface metric anomalies.
   version: 4.0.0
   command:
     type: docker

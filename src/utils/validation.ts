@@ -193,7 +193,7 @@ export function warnUnprotectedSecurityKeys(
     }
     if (!hasAuditKey) {
         warn(
-            "[AgentGuard] WARNING: Unprotected audit checkpoint signing — AGENTGUARD_AUDIT_KEY is not set; audit pruning checkpoints use non-production fallback or remain unsigned."
+            "[AgentGuard] WARNING: Unprotected audit checkpoint signing — AGENTGUARD_AUDIT_KEY is not set; audit pruning checkpoints remain unsigned."
         );
     }
 }
