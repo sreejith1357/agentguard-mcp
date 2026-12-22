@@ -2065,7 +2065,11 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
                 },
                 body: JSON.stringify({ jsonrpc: "2.0", id: 24, method: "tools/list", params: {} }),
             });
-            assert.equal(protoBlocked.status, 429, "Expected 4th protocol request to hit PROTOCOL_RPM_LIMIT=3");
+            assert.equal(
+                protoBlocked.status,
+                429,
+                "Expected 4th protocol request to hit PROTOCOL_RPM_LIMIT=3"
+            );
 
             // Tool calls still succeed against separate TENANT_RPM_LIMIT=5!
             const toolStillOk = await fetch(`${baseUrl}/mcp`, {
