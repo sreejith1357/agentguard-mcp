@@ -18,13 +18,27 @@
  * Returns a plain object literal to satisfy the SDK's structural type
  * (which requires an index signature in addition to `content`).
  */
+export const TOOL_FAILURE_MARKER = Symbol.for("agentguard.tool_failure");
+
+export interface BuildResponseOptions {
+    isError?: boolean;
+    errorCode?: string;
+}
+
 export function buildResponse<T extends object>(
-    payload: T
+    payload: T,
+    options?: BuildResponseOptions
 ): {
     content: { type: "text"; text: string }[];
     [key: string]: unknown;
 } {
-    return {
+    const result: {
+        content: { type: "text"; text: string }[];
+        isError?: boolean;
+        [TOOL_FAILURE_MARKER]?: string;
+        [key: string]: unknown;
+    } = {
+        ...(options?.isError ? { isError: true } : {}),
         content: [
             {
                 type: "text" as const,
@@ -32,6 +46,10 @@ export function buildResponse<T extends object>(
             },
         ],
     };
+    if (options?.errorCode) {
+        result[TOOL_FAILURE_MARKER] = options.errorCode;
+    }
+    return result;
 }
 
 function isDriverOrDbError(error: unknown, rawName: string): boolean {
@@ -71,18 +89,24 @@ export function buildErrorResponse(
     const rawMessage = error instanceof Error ? error.message : String(error);
 
     if (isDriverOrDbError(error, rawName) || containsSensitiveInternals(rawMessage)) {
-        return buildResponse({
-            tool,
-            error: "INTERNAL_ERROR",
-            message: `An internal error occurred while executing '${tool}'.`,
-            timestamp: new Date().toISOString(),
-        });
+        return buildResponse(
+            {
+                tool,
+                error: "INTERNAL_ERROR",
+                message: `An internal error occurred while executing '${tool}'.`,
+                timestamp: new Date().toISOString(),
+            },
+            { isError: true, errorCode: "INTERNAL_ERROR" }
+        );
     }
 
-    return buildResponse({
-        tool,
-        error: rawName,
-        message: rawMessage,
-        timestamp: new Date().toISOString(),
-    });
+    return buildResponse(
+        {
+            tool,
+            error: rawName,
+            message: rawMessage,
+            timestamp: new Date().toISOString(),
+        },
+        { isError: true, errorCode: rawName }
+    );
 }

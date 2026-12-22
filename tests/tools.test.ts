@@ -1603,4 +1603,139 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(results[0].fingerprint, results[1].fingerprint);
         assert.equal(results[1].fingerprint, results[2].fingerprint);
     });
+
+    it("sets isError:true on buildErrorResponse, classifies tool failures via explicit marker without substring search, never marks unhealthy health_check as tool failure, and handles checkpoint_type='error' sessions cleanly", async () => {
+        const fs = await import("node:fs");
+        const net = await import("node:net");
+        const { buildErrorResponse } = await import("../src/utils/response.js");
+
+        // 1. buildErrorResponse MUST set isError: true
+        const errResp = buildErrorResponse("log_checkpoint", new Error("boom"));
+        assert.equal(errResp.isError, true, "Expected buildErrorResponse to set isError: true");
+
+        const tid = `err-cls-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Error Classification", plan: "pro" });
+        const { key } = createApiKey({ tenant_id: tid, name: "err-cls-key" });
+
+        const prevMode = process.env.CALL_LOG_MODE;
+        process.env.CALL_LOG_MODE = "full";
+        try {
+            // 2. health_check reporting unhealthy (connection refused to closed local ephemeral port / blocked IP) is NOT a tool failure
+            const closedSrv = net.createServer();
+            await new Promise<void>((r) => closedSrv.listen(0, "127.0.0.1", () => r()));
+            const unusedPort = (closedSrv.address() as net.AddressInfo).port;
+            await new Promise<void>((r) => closedSrv.close(() => r()));
+
+            // Also spin up a real ephemeral HTTP 500 endpoint on loopback only if allowed, or test SSRF/unhealthy BLOCKED_PRIVATE_IP + invalid URL
+            // Allow unusedPort temporarily? SSRF guard blocks 127.0.0.1 regardless -> returns { healthy: false, error: "BLOCKED_PRIVATE_IP" }!
+            const hcUnhealthyRes = await callMcp(
+                "tools/call",
+                {
+                    name: "health_check",
+                    arguments: { url: `http://127.0.0.1:${unusedPort}/status` },
+                },
+                key
+            );
+            assert.equal(hcUnhealthyRes.status, 200);
+            assert.notEqual(hcUnhealthyRes.body?.result?.isError, true);
+            const hcPayload = JSON.parse(hcUnhealthyRes.body.result.content[0].text);
+            assert.equal(hcPayload.healthy, false);
+
+            // 3. Session with checkpoint_type="error" and JSON content mentioning "error" must NOT be classified as a tool failure
+            const sessId = `err-sess-${Date.now()}`;
+            const cpRes = await callMcp(
+                "tools/call",
+                {
+                    name: "log_checkpoint",
+                    arguments: {
+                        session_id: sessId,
+                        checkpoint_type: "error",
+                        content: 'Downstream returned {"error": "rate limit", "_error": true}',
+                    },
+                },
+                key
+            );
+            assert.equal(cpRes.status, 200);
+            assert.notEqual(cpRes.body?.result?.isError, true);
+            const cpJson = JSON.parse(cpRes.body.result.content[0].text);
+            assert.equal(cpJson.logged, true);
+
+            const histRes = await callMcp(
+                "tools/call",
+                {
+                    name: "get_session_history",
+                    arguments: { session_id: sessId },
+                },
+                key
+            );
+            assert.equal(histRes.status, 200);
+            assert.notEqual(histRes.body?.result?.isError, true);
+
+            const causalRes = await callMcp(
+                "tools/call",
+                {
+                    name: "analyze_causality",
+                    arguments: { session_id: sessId, failed_checkpoint_ids: [cpJson.checkpoint_id] },
+                },
+                key
+            );
+            assert.equal(causalRes.status, 200);
+            assert.notEqual(causalRes.body?.result?.isError, true);
+
+            // Verify 0 failures in call_logs & call_log_hourly_rollup for those 4 healthy MCP tool invocations
+            const failedBeforeDbErr = (
+                db
+                    .prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ? AND success = 0")
+                    .get(tid) as {
+                    c: number;
+                }
+            ).c;
+            assert.equal(
+                failedBeforeDbErr,
+                0,
+                "Expected unhealthy health_check and checkpoint_type='error' session calls to record success=1"
+            );
+
+            // 4. Actual buildErrorResponse failure (forced repo error) sets isError:true and records success=0
+            const traceRepo = RepositoryFactory.getInstance().getCausalTraceRepository();
+            const origAppend = traceRepo.append.bind(traceRepo);
+            traceRepo.append = async () => {
+                throw new Error("Simulated storage crash");
+            };
+            try {
+                const crashRes = await callMcp(
+                    "tools/call",
+                    {
+                        name: "log_checkpoint",
+                        arguments: {
+                            session_id: sessId,
+                            checkpoint_type: "reasoning",
+                            content: "trigger failure",
+                        },
+                    },
+                    key
+                );
+                assert.equal(crashRes.status, 200);
+                assert.equal(crashRes.body?.result?.isError, true);
+            } finally {
+                traceRepo.append = origAppend;
+            }
+
+            const failedAfterDbErr = (
+                db
+                    .prepare("SELECT COUNT(*) AS c FROM call_logs WHERE tenant_id = ? AND success = 0")
+                    .get(tid) as {
+                    c: number;
+                }
+            ).c;
+            assert.equal(failedAfterDbErr, 1);
+
+            const idxSrc = fs.readFileSync("src/index.ts", "utf8");
+            assert.equal(idxSrc.includes("txt.includes('\"error\"')"), false);
+            assert.equal(idxSrc.includes("txt.includes('\"_error\"')"), false);
+        } finally {
+            if (prevMode === undefined) delete process.env.CALL_LOG_MODE;
+            else process.env.CALL_LOG_MODE = prevMode;
+        }
+    });
 });

@@ -97,6 +97,7 @@ import {
     warnUnprotectedSecurityKeys,
 } from "./utils/validation.js";
 import { PACKAGE_VERSION } from "./utils/version.js";
+import { TOOL_FAILURE_MARKER } from "./utils/response.js";
 
 export const SERVER_NAME = "AgentGuard MCP";
 export const SERVER_VERSION = PACKAGE_VERSION;
@@ -199,22 +200,13 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
             let errorCode: string | undefined;
             try {
                 const res = await cb(...cbArgs);
-                if (res?.isError) {
+                const explicitErrorCode =
+                    res && typeof res === "object"
+                        ? (res as Record<symbol, unknown>)[TOOL_FAILURE_MARKER]
+                        : undefined;
+                if (res?.isError === true || typeof explicitErrorCode === "string") {
                     isSuccess = false;
-                    errorCode = "TOOL_ERROR";
-                } else {
-                    const txt = res?.content?.[0]?.text;
-                    if (typeof txt === "string" && (txt.includes('"_error"') || txt.includes('"error"'))) {
-                        try {
-                            const parsed = JSON.parse(txt);
-                            if (parsed?.error || parsed?._error) {
-                                isSuccess = false;
-                                errorCode = String(parsed.error || parsed._error);
-                            }
-                        } catch {
-                            /* ignore */
-                        }
-                    }
+                    errorCode = typeof explicitErrorCode === "string" ? explicitErrorCode : "TOOL_ERROR";
                 }
                 return res;
             } catch (err) {
