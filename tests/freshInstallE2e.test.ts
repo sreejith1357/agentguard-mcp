@@ -526,4 +526,142 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
             await new Promise<void>((r) => proc.once("exit", () => r()));
         }
     });
+
+    it("(d) stdio mode with a .env fixture loads env quietly (DOTENV_CONFIG_QUIET=false still quiet) and emits only JSON-RPC frames on stdout", async () => {
+        const tmpDir = fs.mkdtempSync(`/tmp/ag-stdio-dotenv-${Date.now()}-`);
+        const dbFile = `${tmpDir}/agentguard-dotenv.db`;
+        tempFiles.push(dbFile);
+        const envFixturePath = `${tmpDir}/.env`;
+        fs.writeFileSync(
+            envFixturePath,
+            `AGENTGUARD_STDIO_TENANT_ID=dotenv-stdio-tenant\nAGENTGUARD_DB_PATH=${dbFile}\n`,
+            "utf8"
+        );
+
+        const cleanEnv = { ...process.env };
+        delete cleanEnv.DOTENV_CONFIG_PATH;
+        delete cleanEnv.AGENTGUARD_DB_PATH;
+        delete cleanEnv.AGENTGUARD_STDIO_TENANT_ID;
+
+        const proc = spawn(process.execPath, [DIST_INDEX, "--stdio"], {
+            cwd: tmpDir,
+            env: {
+                ...cleanEnv,
+                DOTENV_CONFIG_QUIET: "false",
+                AGENTGUARD_DEV_MODE: "false",
+            },
+            stdio: ["pipe", "pipe", "pipe"],
+        });
+
+        let rawStdout = "";
+        let stderr = "";
+        const responses = new Map<number, any>();
+        const waiters = new Map<number, (msg: any) => void>();
+        let buf = "";
+
+        proc.stderr.on("data", (chunk) => {
+            stderr += chunk.toString("utf8");
+        });
+        proc.stdout.on("data", (chunk) => {
+            const text = chunk.toString("utf8");
+            rawStdout += text;
+            buf += text;
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed) continue;
+                try {
+                    const msg = JSON.parse(trimmed);
+                    if (typeof msg.id === "number") {
+                        const cb = waiters.get(msg.id);
+                        if (cb) {
+                            waiters.delete(msg.id);
+                            cb(msg);
+                        } else {
+                            responses.set(msg.id, msg);
+                        }
+                    }
+                } catch {
+                    /* caught cleanly by final stdout frame check */
+                }
+            }
+        });
+
+        const sendRpc = (id: number, method: string, params: Record<string, unknown>) =>
+            new Promise<any>((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    waiters.delete(id);
+                    reject(
+                        new Error(`Timed out waiting for ${method}; stdout=${rawStdout}; stderr=${stderr}`)
+                    );
+                }, 8000);
+                if (responses.has(id)) {
+                    clearTimeout(timeout);
+                    const hit = responses.get(id);
+                    responses.delete(id);
+                    resolve(hit);
+                    return;
+                }
+                waiters.set(id, (msg) => {
+                    clearTimeout(timeout);
+                    resolve(msg);
+                });
+                proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+            });
+
+        try {
+            const initRes = await sendRpc(1, "initialize", {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "dotenv-stdio-e2e", version: "1.0.0" },
+            });
+            assert.ok(initRes.result);
+            proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+            const callRes = await sendRpc(2, "tools/call", {
+                name: "log_checkpoint",
+                arguments: {
+                    session_id: "dotenv-sess",
+                    checkpoint_type: "milestone",
+                    content: "Loaded .env quietly",
+                },
+            });
+            const parsedCall = parseMcpToolText(callRes, "log_checkpoint");
+            assert.equal(parsedCall.logged, true);
+        } finally {
+            proc.kill("SIGTERM");
+            await new Promise<void>((r) => proc.once("exit", () => r()));
+        }
+
+        // Every single non-empty line emitted on stdout MUST be a valid JSON-RPC 2.0 frame
+        const nonEmptyLines = rawStdout
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean);
+        assert.ok(
+            nonEmptyLines.length >= 2,
+            `Expected >=2 JSON-RPC frames on stdout, got ${nonEmptyLines.length}`
+        );
+        for (const line of nonEmptyLines) {
+            const parsed = JSON.parse(line) as { jsonrpc?: string };
+            assert.equal(parsed.jsonrpc, "2.0", `Unexpected non-JSON-RPC line on stdout: ${line}`);
+        }
+        assert.equal(rawStdout.includes("[dotenv"), false, "stdout must not contain dotenv banner");
+        const indexSrc = fs.readFileSync("src/index.ts", "utf8");
+        assert.match(indexSrc, /dotenv\.config\(\s*\{\s*quiet:\s*true\s*\}\s*\)/);
+
+        // Confirm .env actually loaded into DB path and stdio tenant
+        assert.equal(fs.existsSync(dbFile), true, "Expected DB file path from .env fixture to exist");
+        const verifyDb = new (await import("better-sqlite3")).default(dbFile, { readonly: true });
+        try {
+            const row = verifyDb
+                .prepare("SELECT tenant_id FROM session_checkpoints WHERE session_id = ?")
+                .get("dotenv-sess") as { tenant_id: string } | undefined;
+            assert.equal(row?.tenant_id, "dotenv-stdio-tenant");
+        } finally {
+            verifyDb.close();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
 });

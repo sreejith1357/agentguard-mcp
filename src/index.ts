@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ quiet: true });
 import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -1619,7 +1620,7 @@ export function registerProcessErrorHooks(): void {
         }
         if (isShuttingDown) return;
         isShuttingDown = true;
-        console.log("\n[AgentGuard] Received unhandledRejection. Shutting down gracefully…");
+        console.error("\n[AgentGuard] Received unhandledRejection. Shutting down gracefully…");
         Promise.resolve()
             .then(() => RepositoryFactory.getInstance().close())
             .catch(() => {})
