@@ -45,6 +45,16 @@ import {
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
 import { parseEnvInt, normalizeRegisteredToolName } from "../utils/validation.js";
+import {
+    LATENCY_HISTOGRAM_COLUMNS,
+    LATENCY_HISTOGRAM_COLUMN_DEFS_PG,
+    LATENCY_HISTOGRAM_SUM_SELECT_SQL,
+    LATENCY_HISTOGRAM_UPSERT_UPDATE_PG_SQL,
+    buildHistogramInsertVector,
+    buildLatencyHistogramBackfillExprSql,
+    computeHistogramPercentile,
+    extractHistogramCounts,
+} from "../utils/latencyHistogram.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { resolveTenantScope } from "../utils/auth.js";
@@ -264,6 +274,7 @@ CREATE TABLE IF NOT EXISTS call_log_hourly_rollup (
     calls             INTEGER NOT NULL DEFAULT 0,
     errors            INTEGER NOT NULL DEFAULT 0,
     total_response_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ${LATENCY_HISTOGRAM_COLUMN_DEFS_PG},
     PRIMARY KEY (tenant_id, tool_name, hour)
 );
 
@@ -667,6 +678,42 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
             if (hasWebhookEncryptionKey()) {
                 await migrateWebhookSecretsPostgres(exec);
             }
+        },
+    },
+    {
+        version: "3.3.3_call_log_latency_histogram",
+        description:
+            "Add latency histogram bucket columns (h_0..h_22) to call_log_hourly_rollup and backfill from call_logs",
+        async up(exec) {
+            const addColsSql = LATENCY_HISTOGRAM_COLUMNS.map(
+                (col) => `ADD COLUMN IF NOT EXISTS ${col} BIGINT NOT NULL DEFAULT 0`
+            ).join(", ");
+            await exec.query(`ALTER TABLE call_log_hourly_rollup ${addColsSql}`);
+            const backfillSelectExprs = LATENCY_HISTOGRAM_COLUMNS.map((_, idx) =>
+                buildLatencyHistogramBackfillExprSql(idx, "postgres")
+            ).join(", ");
+            const conflictMaxUpdates = LATENCY_HISTOGRAM_COLUMNS.map(
+                (c) => `${c} = GREATEST(call_log_hourly_rollup.${c}, EXCLUDED.${c})`
+            ).join(", ");
+            await exec.query(
+                `INSERT INTO call_log_hourly_rollup (
+                    tenant_id, tool_name, hour, calls, errors, total_response_ms,
+                    ${LATENCY_HISTOGRAM_COLUMNS.join(", ")}
+                 )
+                 SELECT
+                    tenant_id,
+                    tool_name,
+                    SUBSTRING(called_at FROM 1 FOR 13) AS hour,
+                    COUNT(*)::int AS calls,
+                    SUM(CASE WHEN success THEN 0 ELSE 1 END)::int AS errors,
+                    COALESCE(SUM(COALESCE(response_time_ms, 0)), 0) AS total_response_ms,
+                    ${backfillSelectExprs}
+                 FROM call_logs
+                 WHERE length(called_at) >= 13
+                 GROUP BY tenant_id, tool_name, SUBSTRING(called_at FROM 1 FOR 13)
+                 ON CONFLICT (tenant_id, tool_name, hour) DO UPDATE SET
+                    ${conflictMaxUpdates}`
+            );
         },
     },
 ];
@@ -2081,12 +2128,6 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
 // 4. PostgresControlPlaneRepository
 // ===========================================================================
 
-function computePgPercentile(sorted: number[], p: number): number {
-    if (sorted.length === 0) return 0;
-    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-    return Number(sorted[idx].toFixed(2));
-}
-
 export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     constructor(private pool: PostgresConnectionPool) {}
 
@@ -2388,21 +2429,28 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const errorInc = entry.success ? 0 : 1;
         const responseMs = entry.response_time_ms ?? 0;
         const safeToolName = normalizeRegisteredToolName(entry.tool_name);
-        const rollupSql = `INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
-             VALUES ($1, $2, $3, 1, $4, $5)
+        const histVec = buildHistogramInsertVector(entry.response_time_ms);
+        const histPlaceholders = LATENCY_HISTOGRAM_COLUMNS.map((_, idx) => `$${6 + idx}`).join(", ");
+        const rollupSql = `INSERT INTO call_log_hourly_rollup (
+                tenant_id, tool_name, hour, calls, errors, total_response_ms,
+                ${LATENCY_HISTOGRAM_COLUMNS.join(", ")}
+             )
+             VALUES ($1, $2, $3, 1, $4, $5, ${histPlaceholders})
              ON CONFLICT (tenant_id, tool_name, hour) DO UPDATE SET
                 calls = call_log_hourly_rollup.calls + 1,
                 errors = call_log_hourly_rollup.errors + EXCLUDED.errors,
-                total_response_ms = call_log_hourly_rollup.total_response_ms + EXCLUDED.total_response_ms`;
+                total_response_ms = call_log_hourly_rollup.total_response_ms + EXCLUDED.total_response_ms,
+                ${LATENCY_HISTOGRAM_UPSERT_UPDATE_PG_SQL}`;
+        const rollupParams = [entry.tenant_id, safeToolName, hour, errorInc, responseMs, ...histVec];
 
         if (!shouldPersistRawCallLog(entry.success)) {
-            await this.pool.query(rollupSql, [entry.tenant_id, safeToolName, hour, errorInc, responseMs]);
+            await this.pool.query(rollupSql, rollupParams);
             return;
         }
 
         const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         await this.pool.runInTransaction(async (exec) => {
-            await exec.query(rollupSql, [entry.tenant_id, safeToolName, hour, errorInc, responseMs]);
+            await exec.query(rollupSql, rollupParams);
             await exec.query(
                 `INSERT INTO call_logs (
                     tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
@@ -2461,7 +2509,8 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                     COALESCE(SUM(errors), 0)::int AS failed_calls,
                     COALESCE(SUM(total_response_ms), 0)::double precision AS total_response_ms,
                     MIN(hour) AS first_hour,
-                    MAX(hour) AS last_hour
+                    MAX(hour) AS last_hour,
+                    ${LATENCY_HISTOGRAM_SUM_SELECT_SQL}
                  FROM call_log_hourly_rollup ${rollupWhere}`,
                 rollupParams
             );
@@ -2494,13 +2543,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 rawParams
             );
             const rawBounds = rawBoundsRes.rows[0];
-            const latencyRes = await this.pool.query<{ response_time_ms: number }>(
-                `SELECT response_time_ms FROM (
-                    SELECT response_time_ms FROM call_logs ${rawWhere} AND response_time_ms IS NOT NULL ORDER BY id DESC LIMIT 50000
-                 ) sub ORDER BY response_time_ms ASC`,
-                rawParams
-            );
-            const latencies = latencyRes.rows.map((r) => Number(r.response_time_ms));
+            const histogramCounts = extractHistogramCounts(rollupRow);
 
             return {
                 tenant_id,
@@ -2513,9 +2556,9 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                     count: Number(r.count),
                 })),
                 avg_response_time_ms: avgResponseTimeMs,
-                p50_response_time_ms: computePgPercentile(latencies, 50),
-                p95_response_time_ms: computePgPercentile(latencies, 95),
-                p99_response_time_ms: computePgPercentile(latencies, 99),
+                p50_response_time_ms: computeHistogramPercentile(histogramCounts, 50),
+                p95_response_time_ms: computeHistogramPercentile(histogramCounts, 95),
+                p99_response_time_ms: computeHistogramPercentile(histogramCounts, 99),
                 error_codes: errorRes.rows.map((r) => ({ code: r.code, count: Number(r.count) })),
                 daily_breakdown: dailyRes.rows.map((r) => ({ date: r.date, count: Number(r.count) })),
                 first_call_at:

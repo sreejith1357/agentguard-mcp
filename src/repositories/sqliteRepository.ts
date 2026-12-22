@@ -50,6 +50,14 @@ import {
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
 import { parseEnvInt, normalizeRegisteredToolName } from "../utils/validation.js";
+import {
+    LATENCY_HISTOGRAM_COLUMNS,
+    LATENCY_HISTOGRAM_SUM_SELECT_SQL,
+    LATENCY_HISTOGRAM_UPSERT_UPDATE_SQL,
+    buildHistogramInsertVector,
+    computeHistogramPercentile,
+    extractHistogramCounts,
+} from "../utils/latencyHistogram.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 
@@ -1031,12 +1039,6 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
 // 4. SqliteControlPlaneRepository
 // ===========================================================================
 
-function computePercentile(sorted: number[], p: number): number {
-    if (sorted.length === 0) return 0;
-    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-    return Number(sorted[idx].toFixed(2));
-}
-
 export class SqliteControlPlaneRepository implements IControlPlaneRepository {
     private stmtInsertCall = db.prepare(`
         INSERT INTO call_logs (
@@ -1047,13 +1049,17 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         "DELETE FROM call_logs WHERE id IN (SELECT id FROM call_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)"
     );
 
-    private stmtUpsertCallRollup = db.prepare<[string, string, string, number, number]>(`
-        INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
-        VALUES (?, ?, ?, 1, ?, ?)
+    private stmtUpsertCallRollup = db.prepare<unknown[]>(`
+        INSERT INTO call_log_hourly_rollup (
+            tenant_id, tool_name, hour, calls, errors, total_response_ms,
+            ${LATENCY_HISTOGRAM_COLUMNS.join(", ")}
+        )
+        VALUES (?, ?, ?, 1, ?, ?, ${LATENCY_HISTOGRAM_COLUMNS.map(() => "?").join(", ")})
         ON CONFLICT(tenant_id, tool_name, hour) DO UPDATE SET
             calls = call_log_hourly_rollup.calls + 1,
             errors = call_log_hourly_rollup.errors + excluded.errors,
-            total_response_ms = call_log_hourly_rollup.total_response_ms + excluded.total_response_ms
+            total_response_ms = call_log_hourly_rollup.total_response_ms + excluded.total_response_ms,
+            ${LATENCY_HISTOGRAM_UPSERT_UPDATE_SQL}
     `);
 
     private stmtReserveMonthlyQuota = db.prepare<[string, string, number, number], { count: number }>(`
@@ -1336,15 +1342,30 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         const errorIncrement = entry.success ? 0 : 1;
         const responseMs = entry.response_time_ms ?? 0;
         const safeToolName = normalizeRegisteredToolName(entry.tool_name);
+        const histVec = buildHistogramInsertVector(entry.response_time_ms);
 
         if (!shouldPersistRawCallLog(entry.success)) {
-            this.stmtUpsertCallRollup.run(entry.tenant_id, safeToolName, hour, errorIncrement, responseMs);
+            this.stmtUpsertCallRollup.run(
+                entry.tenant_id,
+                safeToolName,
+                hour,
+                errorIncrement,
+                responseMs,
+                ...histVec
+            );
             return;
         }
 
         const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         const insertBoth = db.transaction(() => {
-            this.stmtUpsertCallRollup.run(entry.tenant_id, safeToolName, hour, errorIncrement, responseMs);
+            this.stmtUpsertCallRollup.run(
+                entry.tenant_id,
+                safeToolName,
+                hour,
+                errorIncrement,
+                responseMs,
+                ...histVec
+            );
             this.stmtInsertCall.run(
                 entry.tenant_id,
                 entry.project_id,
@@ -1392,19 +1413,20 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     COALESCE(SUM(errors), 0) as failed_calls,
                     COALESCE(SUM(total_response_ms), 0) as total_response_ms,
                     MIN(hour) as first_hour,
-                    MAX(hour) as last_hour
+                    MAX(hour) as last_hour,
+                    ${LATENCY_HISTOGRAM_SUM_SELECT_SQL}
                 FROM call_log_hourly_rollup
                 ${rollupWhere}
             `
                 )
                 .get(...rollupParams) as
-                | {
+                | ({
                       total_calls: number;
                       failed_calls: number;
                       total_response_ms: number;
                       first_hour: string | null;
                       last_hour: string | null;
-                  }
+                  } & Record<string, unknown>)
                 | undefined;
 
             const totalCalls = rollupSummary?.total_calls || 0;
@@ -1462,22 +1484,7 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 .get(...rawParams) as
                 { first_call_at: string | null; last_call_at: string | null } | undefined;
 
-            // Bound latency sample scan to most recent 50,000 samples for memory safety
-            const latencyRows = db
-                .prepare(
-                    `
-                SELECT response_time_ms FROM (
-                    SELECT response_time_ms
-                    FROM call_logs
-                    ${rawWhere} AND response_time_ms IS NOT NULL
-                    ORDER BY id DESC
-                    LIMIT 50000
-                )
-                ORDER BY response_time_ms ASC
-            `
-                )
-                .all(...rawParams) as { response_time_ms: number }[];
-            const latencies = latencyRows.map((r) => r.response_time_ms);
+            const histogramCounts = extractHistogramCounts(rollupSummary);
 
             return {
                 tenant_id,
@@ -1487,9 +1494,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                 failed_calls: failedCalls,
                 calls_by_tool,
                 avg_response_time_ms: avgResponseTimeMs,
-                p50_response_time_ms: computePercentile(latencies, 50),
-                p95_response_time_ms: computePercentile(latencies, 95),
-                p99_response_time_ms: computePercentile(latencies, 99),
+                p50_response_time_ms: computeHistogramPercentile(histogramCounts, 50),
+                p95_response_time_ms: computeHistogramPercentile(histogramCounts, 95),
+                p99_response_time_ms: computeHistogramPercentile(histogramCounts, 99),
                 error_codes,
                 daily_breakdown,
                 first_call_at:

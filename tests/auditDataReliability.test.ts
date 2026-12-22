@@ -518,6 +518,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.2.9_quota_month_index",
                 "3.3.0_per_tenant_caps_indexes",
                 "3.3.2_reencrypt_webhook_secrets_aad",
+                "3.3.3_call_log_latency_histogram",
             ]);
 
             // Verify versioned migration runner module supports ordered, idempotent, transactional execution on SQLite & Postgres
@@ -827,6 +828,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                 "3.3.0_per_tenant_caps_indexes",
                 "3.3.1_pg_audit_chain_seq",
                 "3.3.2_reencrypt_webhook_secrets_aad",
+                "3.3.3_call_log_latency_histogram",
             ]
         );
 
@@ -1573,6 +1575,114 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             const eqp = db.prepare("EXPLAIN QUERY PLAN DELETE FROM call_log_hourly_rollup WHERE hour < ?").all(hour399).map((r) => String(r.detail || "")).join(" | ");
             assert.match(eqp, /idx_call_log_rollup_hour/);
             assert.equal(/\\bSCAN\\b/i.test(eqp), false, "Unexpected SCAN on rollup retention: " + eqp);
+        `;
+
+        try {
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                encoding: "utf8",
+            });
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+        }
+    });
+
+    it("computes p50/p95/p99 from call_log_hourly_rollup histogram across 10,000 synthetic calls even in sampled mode and after call_logs truncation", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+        const tmpDb = path.join(os.tmpdir(), `agentguard-hist-lat-${Date.now()}.db`);
+        const nowIso = new Date().toISOString();
+        const monthKey = nowIso.slice(0, 7);
+
+        const script = `
+            import assert from "node:assert/strict";
+            const { initializeDatabase, default: schemaMod } = await import("./src/db/schema.js");
+            initializeDatabase();
+            const db = schemaMod?.prepare ? schemaMod : schemaMod.default;
+            const { SqliteControlPlaneRepository } = await import("./src/repositories/sqliteRepository.js");
+            const { PostgresConnectionPool, PostgresControlPlaneRepository } = await import("./src/repositories/postgresRepository.js");
+            const repo = new SqliteControlPlaneRepository();
+
+            const now = ${JSON.stringify(nowIso)};
+            db.prepare("INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES ('t-hist', 'Hist', 'pro', 100000, 'active', ?)").run(now);
+
+            // Generate 10,000 synthetic calls: 9,800 successes (10..399ms), 200 failures (1500..2499ms)
+            // In CALL_LOG_MODE=sampled, 99% of successes are omitted from call_logs while 100% of failures stay,
+            // which heavily skews raw call_logs percentiles (p50 > 1500ms instead of ~209ms).
+            delete process.env.CALL_LOG_MODE;
+            const allLatencies = [];
+            for (let i = 0; i < 10_000; i++) {
+                const isFailure = i >= 9800;
+                const ms = isFailure
+                    ? 1500 + ((i - 9800) * 5) % 1000
+                    : 10 + (i * 17) % 390;
+                allLatencies.push(ms);
+                repo.insertCallLog({
+                    tenant_id: "t-hist",
+                    project_id: "p1",
+                    env: "prod",
+                    tool_name: "health_check",
+                    success: !isFailure,
+                    response_time_ms: ms,
+                    error_code: isFailure ? "ERR" : null,
+                    called_at: now,
+                    month_key: ${JSON.stringify(monthKey)},
+                });
+            }
+
+            allLatencies.sort((a, b) => a - b);
+            const truePct = (q) => allLatencies[Math.min(allLatencies.length - 1, Math.ceil((q / 100) * allLatencies.length) - 1)];
+            const trueP50 = truePct(50);
+            const trueP95 = truePct(95);
+            const trueP99 = truePct(99);
+
+            const statsSampled = repo.getUsageStats("t-hist", ${JSON.stringify(monthKey)});
+            assert.ok(
+                Math.abs(statsSampled.p50_response_time_ms - trueP50) <= 50,
+                \`p50 \${statsSampled.p50_response_time_ms} must be within bucket tolerance of true \${trueP50}\`
+            );
+            assert.ok(
+                Math.abs(statsSampled.p95_response_time_ms - trueP95) <= 50,
+                \`p95 \${statsSampled.p95_response_time_ms} must be within bucket tolerance of true \${trueP95}\`
+            );
+            assert.ok(
+                Math.abs(statsSampled.p99_response_time_ms - trueP99) <= 500,
+                \`p99 \${statsSampled.p99_response_time_ms} must be within bucket tolerance of true \${trueP99}\`
+            );
+
+            // Deleting raw call_logs completely must NOT alter rollup histogram percentiles
+            db.prepare("DELETE FROM call_logs WHERE tenant_id = 't-hist'").run();
+            const statsAfterDelete = repo.getUsageStats("t-hist", ${JSON.stringify(monthKey)});
+            assert.equal(statsAfterDelete.p50_response_time_ms, statsSampled.p50_response_time_ms);
+            assert.equal(statsAfterDelete.p95_response_time_ms, statsSampled.p95_response_time_ms);
+            assert.equal(statsAfterDelete.p99_response_time_ms, statsSampled.p99_response_time_ms);
+
+            // Verify PostgreSQL migration source and rollup query wiring
+            const fsMod = await import("node:fs");
+            const pgSrc = fsMod.readFileSync("src/repositories/postgresRepository.ts", "utf8");
+            assert.match(pgSrc, /3\\.3\\.3_call_log_latency_histogram/);
+            const mockPool = new PostgresConnectionPool("postgres://mock", 2, {
+                async query(sql) {
+                    if (sql.includes("FROM call_log_hourly_rollup") && sql.includes("COALESCE(SUM(calls)")) {
+                        return {
+                            rows: [{
+                                total_calls: 100,
+                                failed_calls: 0,
+                                total_response_ms: 5000,
+                                first_hour: "2026-12-22T00",
+                                last_hour: "2026-12-22T00",
+                                h_6: 100, // all 100 calls in (35, 50]ms bucket
+                            }],
+                        };
+                    }
+                    return { rows: [] };
+                },
+            });
+            const pgRepo = new PostgresControlPlaneRepository(mockPool);
+            const pgStats = await pgRepo.getUsageStats("t-pg", ${JSON.stringify(monthKey)});
+            assert.ok(pgStats.p50_response_time_ms > 35 && pgStats.p50_response_time_ms <= 50);
+            assert.ok(pgStats.p99_response_time_ms > 35 && pgStats.p99_response_time_ms <= 50);
         `;
 
         try {

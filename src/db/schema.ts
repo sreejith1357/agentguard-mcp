@@ -17,6 +17,11 @@ import fs from "fs";
 import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
 import { hasWebhookEncryptionKey, migrateWebhookSecretsSqlite } from "../utils/webhookCrypto.js";
 import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
+import {
+    LATENCY_HISTOGRAM_COLUMNS,
+    LATENCY_HISTOGRAM_COLUMN_DEFS_SQLITE,
+    buildLatencyHistogramBackfillExprSql,
+} from "../utils/latencyHistogram.js";
 
 // ---------------------------------------------------------------------------
 // Database path resolution — resolves to AGENTGUARD_DB_PATH, DB_PATH, or <project-root>/agentguard.db
@@ -419,6 +424,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     calls             INTEGER NOT NULL DEFAULT 0,
                     errors            INTEGER NOT NULL DEFAULT 0,
                     total_response_ms REAL NOT NULL DEFAULT 0,
+                    ${LATENCY_HISTOGRAM_COLUMN_DEFS_SQLITE},
                     PRIMARY KEY (tenant_id, tool_name, hour),
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
@@ -842,6 +848,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     calls             INTEGER NOT NULL DEFAULT 0,
                     errors            INTEGER NOT NULL DEFAULT 0,
                     total_response_ms REAL NOT NULL DEFAULT 0,
+                    ${LATENCY_HISTOGRAM_COLUMN_DEFS_SQLITE},
                     PRIMARY KEY (tenant_id, tool_name, hour),
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
@@ -899,6 +906,7 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
                     calls             INTEGER NOT NULL DEFAULT 0,
                     errors            INTEGER NOT NULL DEFAULT 0,
                     total_response_ms REAL NOT NULL DEFAULT 0,
+                    ${LATENCY_HISTOGRAM_COLUMN_DEFS_SQLITE},
                     PRIMARY KEY (tenant_id, tool_name, hour),
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
@@ -962,6 +970,49 @@ const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
             if (hasWebhookEncryptionKey()) {
                 migrateWebhookSecretsSqlite(database);
             }
+        },
+    },
+    {
+        version: "3.3.3_call_log_latency_histogram",
+        description:
+            "Add latency histogram bucket columns (h_0..h_22) to call_log_hourly_rollup and backfill from call_logs",
+        up(database) {
+            const cols = (
+                database.prepare("PRAGMA table_info(call_log_hourly_rollup)").all() as Array<{ name: string }>
+            ).map((c) => c.name);
+            const colSet = new Set(cols);
+            for (const col of LATENCY_HISTOGRAM_COLUMNS) {
+                if (!colSet.has(col)) {
+                    database.exec(
+                        `ALTER TABLE call_log_hourly_rollup ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0;`
+                    );
+                }
+            }
+            const backfillSelectExprs = LATENCY_HISTOGRAM_COLUMNS.map((_, idx) =>
+                buildLatencyHistogramBackfillExprSql(idx, "sqlite")
+            ).join(",\n                    ");
+            const conflictMaxUpdates = LATENCY_HISTOGRAM_COLUMNS.map(
+                (c) => `${c} = MAX(call_log_hourly_rollup.${c}, excluded.${c})`
+            ).join(",\n                    ");
+            database.exec(`
+                INSERT INTO call_log_hourly_rollup (
+                    tenant_id, tool_name, hour, calls, errors, total_response_ms,
+                    ${LATENCY_HISTOGRAM_COLUMNS.join(", ")}
+                )
+                SELECT
+                    tenant_id,
+                    tool_name,
+                    substr(called_at, 1, 13) AS hour,
+                    COUNT(*) AS calls,
+                    SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS errors,
+                    COALESCE(SUM(COALESCE(response_time_ms, 0)), 0) AS total_response_ms,
+                    ${backfillSelectExprs}
+                FROM call_logs
+                WHERE length(called_at) >= 13
+                GROUP BY tenant_id, tool_name, substr(called_at, 1, 13)
+                ON CONFLICT(tenant_id, tool_name, hour) DO UPDATE SET
+                    ${conflictMaxUpdates};
+            `);
         },
     },
 ];
