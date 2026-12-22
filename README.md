@@ -85,8 +85,8 @@ AgentGuard exposes **12 purpose-built MCP tools** divided into four operational 
 | Tool | Description | Key Inputs |
 | :--- | :--- | :--- |
 | `report_tool_result` | Reports tool call success or failure to update circuit failure counters. | `tool_name`, `success`, `error_message` |
-| `get_circuit_state` | Queries current pre-flight breaker state (`CLOSED`, `OPEN`, `HALF_OPEN`). | `tool_name` |
-| `reset_circuit` | Atomically resets a circuit back to `CLOSED` without clobbering concurrent failure trips. | `tool_name`, `reason`, `reset_counters` |
+| `get_circuit_state` | Queries current pre-flight breaker state (`CLOSED`, `OPEN`, `HALF_OPEN`); pass `check_cooldown=false` for a read-only peek that never transitions state or leases a probe. | `tool_name`, `check_cooldown` |
+| `reset_circuit` | Atomically resets a circuit back to `CLOSED` without clobbering concurrent failure trips, persisting any supplied `reason` in the audit log. | `tool_name`, `reason`, `reset_counters` |
 
 ### 3. Causal Chain Analysis Module
 | Tool | Description | Key Inputs |

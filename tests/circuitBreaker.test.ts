@@ -200,4 +200,56 @@ describe("Circuit Breaker State Machine & Configuration", () => {
             const current = await getCircuitAsync(toolName);
             assert.equal(current?.state, "HALF_OPEN");
         }));
+
+    it("persists reset_circuit reason to admin_audit_logs and supports read-only peek mode in get_circuit_state (check_cooldown=false never leases)", async () =>
+        tenantContextStorage.run(TEST_TENANT, async () => {
+            const fs = await import("node:fs");
+            const dbMod: any = await import("../src/db/schema.js");
+            const db = dbMod.default?.default ?? dbMod.default;
+            process.env.CIRCUIT_FAILURE_THRESHOLD = "2";
+            process.env.CIRCUIT_COOLDOWN_SECONDS = "10";
+
+            const call = createToolCaller();
+            const toolName = `cb_peek_audit_${Date.now()}`;
+            await call("report_tool_result", { tool_name: toolName, success: false, error_message: "down" });
+            await call("report_tool_result", { tool_name: toolName, success: false, error_message: "down" });
+
+            // Fast-forward opened_at past cooldown
+            await upsertCircuitAsync(toolName, {
+                opened_at: new Date(Date.now() - 30_000).toISOString(),
+            });
+
+            // Read-only peek (check_cooldown: false) must NOT transition OPEN -> HALF_OPEN or lease
+            const peek1 = await call("get_circuit_state", { tool_name: toolName, check_cooldown: false });
+            assert.equal(peek1.state, "OPEN");
+            assert.equal(peek1.read_only_peek, true);
+            assert.equal(peek1.probe_leased, false);
+            assert.equal((await getCircuitAsync(toolName))?.state, "OPEN");
+
+            // Active check (check_cooldown: true) now transitions and leases
+            const active = await call("get_circuit_state", { tool_name: toolName, check_cooldown: true });
+            assert.equal(active.state, "HALF_OPEN");
+            assert.equal(active.probe_leased, true);
+
+            // Reset with explicit reason -> persisted to admin_audit_logs
+            const resetReason = `Upstream payment gateway restored ${Date.now()}`;
+            const resetRes = await call("reset_circuit", { tool_name: toolName, reason: resetReason });
+            assert.equal(resetRes.reset, true);
+            assert.equal(resetRes.reason, resetReason);
+
+            const auditRow = db
+                .prepare(
+                    "SELECT action, tenant_id, details FROM admin_audit_logs WHERE action = 'RESET_CIRCUIT' AND details LIKE ? ORDER BY rowid DESC LIMIT 1"
+                )
+                .get(`%${toolName}%`) as { action: string; tenant_id: string; details: string } | undefined;
+            assert.ok(auditRow, "Expected reset_circuit to persist an audit log row");
+            assert.equal(auditRow.tenant_id, TEST_TENANT.tenant_id);
+            assert.ok(
+                auditRow.details.includes(resetReason),
+                `Expected persisted audit details to include reason, got: ${auditRow.details}`
+            );
+
+            const readme = fs.readFileSync("README.md", "utf8");
+            assert.match(readme, /check_cooldown.*false|read-only peek/i);
+        }));
 });

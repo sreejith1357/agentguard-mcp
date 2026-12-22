@@ -23,6 +23,7 @@ import {
 import { parseEnvInt } from "../utils/validation.js";
 import type { CircuitState } from "../types/index.js";
 import { getTenantContext } from "../utils/auth.js";
+import { logAdminActionAsync } from "../utils/auditLogger.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 
 function getCircuitThresholds() {
@@ -137,7 +138,8 @@ export function circuitBreakerTools(server: McpServer): void {
             description:
                 "Check the current state of a circuit breaker before calling a tool. " +
                 "If state is OPEN, do not call the tool — it is currently failing. " +
-                "If HALF_OPEN, proceed with caution and report the result.",
+                "If HALF_OPEN, proceed with caution and report the result. " +
+                "Pass check_cooldown=false for a strict read-only peek that never transitions state or leases a HALF_OPEN probe.",
             inputSchema: {
                 tool_name: z.string().min(1).max(128).describe("Unique identifier for this circuit."),
                 check_cooldown: z
@@ -145,7 +147,7 @@ export function circuitBreakerTools(server: McpServer): void {
                     .optional()
                     .default(true)
                     .describe(
-                        "When true (default), automatically transitions OPEN → HALF_OPEN if the cooldown period has elapsed, and recovers stale HALF_OPEN probes."
+                        "When true (default), automatically transitions OPEN → HALF_OPEN if the cooldown period has elapsed, and recovers stale HALF_OPEN probes. Pass false for a read-only peek that never mutates state or leases a probe."
                     ),
             },
         },
@@ -153,6 +155,7 @@ export function circuitBreakerTools(server: McpServer): void {
             try {
                 const { FAILURE_THRESHOLD, COOLDOWN_SECONDS, HALF_OPEN_TIMEOUT_SECONDS } =
                     getCircuitThresholds();
+                const isPeek = !check_cooldown;
                 const now = new Date().toISOString();
                 const nowMs = Date.now();
                 let circuit = await getCircuitAsync(tool_name);
@@ -167,6 +170,7 @@ export function circuitBreakerTools(server: McpServer): void {
                         last_success_at: null,
                         opened_at: null,
                         half_opened_at: null,
+                        ...(isPeek ? { read_only_peek: true, probe_leased: false } : {}),
                         failure_threshold: FAILURE_THRESHOLD,
                         cooldown_seconds: COOLDOWN_SECONDS,
                         recommendation: "✅ Circuit is healthy — proceed normally",
@@ -177,8 +181,8 @@ export function circuitBreakerTools(server: McpServer): void {
 
                 let probeLeased = false;
 
-                // Auto-transition OPEN → HALF_OPEN atomically if cooldown has elapsed
-                if (check_cooldown && circuit.state === "OPEN" && circuit.opened_at) {
+                // Auto-transition OPEN → HALF_OPEN atomically if cooldown has elapsed (never in peek mode)
+                if (!isPeek && circuit.state === "OPEN" && circuit.opened_at) {
                     const transition = await tryTransitionOpenToHalfOpenAsync(tool_name, COOLDOWN_SECONDS);
                     if (transition.row) {
                         circuit = transition.row;
@@ -186,8 +190,8 @@ export function circuitBreakerTools(server: McpServer): void {
                     if (transition.transitioned) {
                         probeLeased = true;
                     }
-                } else if (check_cooldown && circuit.state === "HALF_OPEN" && circuit.half_opened_at) {
-                    // Recover stale HALF_OPEN probes atomically
+                } else if (!isPeek && circuit.state === "HALF_OPEN" && circuit.half_opened_at) {
+                    // Recover stale HALF_OPEN probes atomically (never in peek mode)
                     const recovery = await tryRecoverStaleHalfOpenAsync(tool_name, HALF_OPEN_TIMEOUT_SECONDS);
                     if (recovery.row) {
                         circuit = recovery.row;
@@ -205,9 +209,11 @@ export function circuitBreakerTools(server: McpServer): void {
                         ? "✅ Circuit is healthy — proceed normally"
                         : circuit.state === "OPEN"
                           ? "🔴 Circuit is OPEN — do not call this tool"
-                          : probeLeased
-                            ? "🟡 Circuit is testing — call once and report result"
-                            : "🟠 HALF_OPEN probe already in flight — wait before calling this tool";
+                          : isPeek
+                            ? "🟡 Circuit is HALF_OPEN (read-only peek — no probe leased)"
+                            : probeLeased
+                              ? "🟡 Circuit is testing — call once and report result"
+                              : "🟠 HALF_OPEN probe already in flight — wait before calling this tool";
 
                 return buildResponse({
                     tool_name,
@@ -218,7 +224,8 @@ export function circuitBreakerTools(server: McpServer): void {
                     last_success_at: circuit.last_success_at,
                     opened_at: circuit.opened_at,
                     half_opened_at: circuit.half_opened_at,
-                    ...(circuit.state === "HALF_OPEN"
+                    ...(isPeek ? { read_only_peek: true, probe_leased: false } : {}),
+                    ...(!isPeek && circuit.state === "HALF_OPEN"
                         ? { probe_leased: probeLeased, ...(!probeLeased ? { probe_in_flight: true } : {}) }
                         : {}),
                     ...(circuit.last_error ? { last_error: circuit.last_error } : {}),
@@ -279,6 +286,13 @@ export function circuitBreakerTools(server: McpServer): void {
                         timestamp: now,
                     });
                 }
+
+                const ctx = getTenantContext();
+                await logAdminActionAsync({
+                    action: "RESET_CIRCUIT",
+                    tenant_id: ctx.tenant_id,
+                    details: `Reset circuit breaker '${tool_name}' (${ctx.tenant_id}/${ctx.project_id}) from ${res.previousState} to CLOSED (reset_counters=${reset_counters})${reason ? `; reason: ${reason}` : ""}`,
+                });
 
                 return buildResponse({
                     tool_name,
