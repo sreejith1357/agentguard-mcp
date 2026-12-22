@@ -10,7 +10,7 @@ import { getControlPlaneRepository } from "../repositories/factory.js";
 import type { ControlPlaneUsageStats } from "../repositories/interfaces.js";
 import { getCircuitStateCountsAsync } from "./circuitStore.js";
 import { incrementMonthlyCountCache } from "./rateLimiter.js";
-import type { CallLogMode } from "./validation.js";
+import { normalizeRegisteredToolName, type CallLogMode } from "./validation.js";
 
 let sampledSuccessCounter = 0;
 let callLogFailuresTotal = 0;
@@ -68,12 +68,13 @@ export function logCall(params: LogCallParams): void {
     try {
         const now = new Date().toISOString();
         const month_key = now.slice(0, 7);
+        const safeToolName = normalizeRegisteredToolName(params.tool_name);
 
         const res = getControlPlaneRepository().insertCallLog({
             tenant_id: params.tenant_id,
             project_id: params.project_id,
             env: params.env,
-            tool_name: params.tool_name,
+            tool_name: safeToolName,
             success: params.success,
             response_time_ms: params.response_time_ms ?? null,
             error_code: params.error_code ?? null,
@@ -98,11 +99,12 @@ export async function logCallAsync(params: LogCallParams): Promise<void> {
     try {
         const now = new Date().toISOString();
         const month_key = now.slice(0, 7);
+        const safeToolName = normalizeRegisteredToolName(params.tool_name);
         await getControlPlaneRepository().insertCallLog({
             tenant_id: params.tenant_id,
             project_id: params.project_id,
             env: params.env,
-            tool_name: params.tool_name,
+            tool_name: safeToolName,
             success: params.success,
             response_time_ms: params.response_time_ms ?? null,
             error_code: params.error_code ?? null,
@@ -223,9 +225,13 @@ function formatPrometheusText(
         `agentguard_mcp_response_time_ms{quantile="0.99"} ${stats.p99_response_time_ms}`,
     ];
 
+    const aggregatedToolCounts = new Map<string, number>();
     for (const t of stats.calls_by_tool) {
-        const safeTool = t.tool_name.replace(/[^a-zA-Z0-9_]/g, "_");
-        lines.push(`agentguard_mcp_tool_calls_total{tool="${safeTool}"} ${t.count}`);
+        const safeTool = normalizeRegisteredToolName(t.tool_name).replace(/[^a-zA-Z0-9_]/g, "_");
+        aggregatedToolCounts.set(safeTool, (aggregatedToolCounts.get(safeTool) ?? 0) + t.count);
+    }
+    for (const [safeTool, count] of aggregatedToolCounts.entries()) {
+        lines.push(`agentguard_mcp_tool_calls_total{tool="${safeTool}"} ${count}`);
     }
 
     if (circuitCounts.length > 0) {

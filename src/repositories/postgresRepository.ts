@@ -44,7 +44,7 @@ import {
     AtomicBaselineUpdateParams,
     AtomicBaselineUpdateResult,
 } from "./interfaces.js";
-import { parseEnvInt } from "../utils/validation.js";
+import { parseEnvInt, normalizeRegisteredToolName } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 import { resolveTenantScope } from "../utils/auth.js";
@@ -2387,6 +2387,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const hour = entry.called_at.slice(0, 13);
         const errorInc = entry.success ? 0 : 1;
         const responseMs = entry.response_time_ms ?? 0;
+        const safeToolName = normalizeRegisteredToolName(entry.tool_name);
         const rollupSql = `INSERT INTO call_log_hourly_rollup (tenant_id, tool_name, hour, calls, errors, total_response_ms)
              VALUES ($1, $2, $3, 1, $4, $5)
              ON CONFLICT (tenant_id, tool_name, hour) DO UPDATE SET
@@ -2395,13 +2396,13 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                 total_response_ms = call_log_hourly_rollup.total_response_ms + EXCLUDED.total_response_ms`;
 
         if (!shouldPersistRawCallLog(entry.success)) {
-            await this.pool.query(rollupSql, [entry.tenant_id, entry.tool_name, hour, errorInc, responseMs]);
+            await this.pool.query(rollupSql, [entry.tenant_id, safeToolName, hour, errorInc, responseMs]);
             return;
         }
 
         const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         await this.pool.runInTransaction(async (exec) => {
-            await exec.query(rollupSql, [entry.tenant_id, entry.tool_name, hour, errorInc, responseMs]);
+            await exec.query(rollupSql, [entry.tenant_id, safeToolName, hour, errorInc, responseMs]);
             await exec.query(
                 `INSERT INTO call_logs (
                     tenant_id, project_id, env, tool_name, success, response_time_ms, error_code, called_at, month_key
@@ -2410,7 +2411,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
                     entry.tenant_id,
                     entry.project_id,
                     entry.env,
-                    entry.tool_name,
+                    safeToolName,
                     entry.success,
                     entry.response_time_ms,
                     entry.error_code,

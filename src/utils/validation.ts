@@ -8,6 +8,35 @@ import { z } from "zod";
 import { parseStrict32ByteWebhookKek } from "./webhookCrypto.js";
 
 export const MAX_SAFE_VALUE = 1e15;
+export const MAX_TOOL_NAME_LENGTH = 128;
+
+export const REGISTERED_TOOL_NAMES = [
+    "health_check",
+    "validate_tool_response",
+    "log_checkpoint",
+    "detect_anomaly",
+    "get_session_history",
+    "report_tool_result",
+    "get_circuit_state",
+    "reset_circuit",
+    "analyze_causality",
+    "record_observation",
+    "get_learned_baseline",
+    "reset_baseline",
+] as const;
+
+const REGISTERED_TOOL_SET: ReadonlySet<string> = new Set(REGISTERED_TOOL_NAMES);
+
+/**
+ * Normalizes a tool name to the bounded allowlist of registered AgentGuard MCP tools,
+ * capping input inspection at 128 characters and mapping any unregistered name to `"unknown"`
+ * to keep database rollups and Prometheus metric series cardinality flat.
+ */
+export function normalizeRegisteredToolName(toolName: unknown): string {
+    if (typeof toolName !== "string") return "unknown";
+    const bounded = toolName.trim().slice(0, MAX_TOOL_NAME_LENGTH);
+    return REGISTERED_TOOL_SET.has(bounded) ? bounded : "unknown";
+}
 
 export const safeNumericSchema = z
     .number()

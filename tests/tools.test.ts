@@ -1494,4 +1494,82 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(pooledServer.server.getClientVersion()?.name, "client-two");
         assert.equal(pooledServer.server.getClientCapabilities()?.roots, undefined);
     });
+
+    it("logs, rolls up, and meters only registered tool names (mapping 10,000 random names to unknown cleanly with bounded cardinality)", async () => {
+        const { logCall } = await import("../src/utils/callLogger.js");
+        const { REGISTERED_TOOLS } = await import("../src/index.js");
+        const tid = `card-test-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Cardinality Test", plan: "pro" });
+
+        const prevMode = process.env.CALL_LOG_MODE;
+        process.env.CALL_LOG_MODE = "full";
+        try {
+            // Fire 10,000 distinct random / unregistered >128 char tool names
+            for (let i = 0; i < 10_000; i++) {
+                logCall({
+                    tenant_id: tid,
+                    project_id: "default-project",
+                    env: "production",
+                    tool_name: `unregistered_random_${i}_${"x".repeat(140)}`,
+                    success: false,
+                    response_time_ms: 1,
+                    error_code: "UNKNOWN_TOOL",
+                });
+            }
+            // Plus one registered tool call
+            logCall({
+                tenant_id: tid,
+                project_id: "default-project",
+                env: "production",
+                tool_name: "health_check",
+                success: true,
+                response_time_ms: 2,
+            });
+        } finally {
+            if (prevMode === undefined) delete process.env.CALL_LOG_MODE;
+            else process.env.CALL_LOG_MODE = prevMode;
+        }
+
+        const rollupTools = db
+            .prepare(
+                "SELECT tool_name, SUM(calls) AS cnt FROM call_log_hourly_rollup WHERE tenant_id = ? GROUP BY tool_name"
+            )
+            .all(tid) as Array<{ tool_name: string; cnt: number }>;
+        assert.equal(
+            rollupTools.length,
+            2,
+            `Expected flat rollup cardinality (2 rows: unknown + health_check), got ${rollupTools.length}`
+        );
+        const byName = new Map(rollupTools.map((r) => [r.tool_name, r.cnt]));
+        assert.equal(byName.get("unknown"), 10_000);
+        assert.equal(byName.get("health_check"), 1);
+
+        const rawDistinct = db
+            .prepare("SELECT DISTINCT tool_name FROM call_logs WHERE tenant_id = ?")
+            .all(tid) as Array<{ tool_name: string }>;
+        assert.ok(
+            rawDistinct.every(
+                (r) =>
+                    r.tool_name === "unknown" || (REGISTERED_TOOLS as readonly string[]).includes(r.tool_name)
+            ),
+            `Found unregistered tool_name in call_logs: ${rawDistinct
+                .slice(0, 5)
+                .map((r) => r.tool_name)
+                .join(",")}`
+        );
+        assert.ok(rawDistinct.every((r) => r.tool_name.length <= 128));
+
+        const metricsRes = await fetch(`${baseUrl}/admin/metrics`, {
+            headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+        });
+        assert.equal(metricsRes.status, 200);
+        const metricsText = await metricsRes.text();
+        const metricSeriesLines = metricsText
+            .split("\n")
+            .filter((l) => l.startsWith("agentguard_mcp_tool_calls_total{"));
+        assert.ok(
+            metricSeriesLines.length <= REGISTERED_TOOLS.length + 1,
+            `Expected flat metric series cardinality <= ${REGISTERED_TOOLS.length + 1}, got ${metricSeriesLines.length}`
+        );
+    });
 });

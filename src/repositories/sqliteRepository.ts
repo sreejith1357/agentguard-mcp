@@ -49,7 +49,7 @@ import {
 } from "../utils/auditHash.js";
 import { computeNextCircuitRow } from "../utils/circuitStore.js";
 import { computeNextBaselineRow } from "../utils/metricStore.js";
-import { parseEnvInt } from "../utils/validation.js";
+import { parseEnvInt, normalizeRegisteredToolName } from "../utils/validation.js";
 import { shouldPersistRawCallLog } from "../utils/callLogger.js";
 import { computeQuotaCutoffMonth } from "../utils/maintenance.js";
 
@@ -1335,20 +1335,21 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         const hour = entry.called_at.slice(0, 13);
         const errorIncrement = entry.success ? 0 : 1;
         const responseMs = entry.response_time_ms ?? 0;
+        const safeToolName = normalizeRegisteredToolName(entry.tool_name);
 
         if (!shouldPersistRawCallLog(entry.success)) {
-            this.stmtUpsertCallRollup.run(entry.tenant_id, entry.tool_name, hour, errorIncrement, responseMs);
+            this.stmtUpsertCallRollup.run(entry.tenant_id, safeToolName, hour, errorIncrement, responseMs);
             return;
         }
 
         const callTenantCap = parseEnvInt("MAX_CALL_LOGS_PER_TENANT", 5000, 1);
         const insertBoth = db.transaction(() => {
-            this.stmtUpsertCallRollup.run(entry.tenant_id, entry.tool_name, hour, errorIncrement, responseMs);
+            this.stmtUpsertCallRollup.run(entry.tenant_id, safeToolName, hour, errorIncrement, responseMs);
             this.stmtInsertCall.run(
                 entry.tenant_id,
                 entry.project_id,
                 entry.env,
-                entry.tool_name,
+                safeToolName,
                 entry.success ? 1 : 0,
                 entry.response_time_ms,
                 entry.error_code,

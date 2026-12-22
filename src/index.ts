@@ -91,6 +91,7 @@ import {
 import {
     getUnhandledRejectionPolicy,
     parseEnvInt,
+    REGISTERED_TOOL_NAMES,
     validateStartupEnv,
     warnUnprotectedSecurityKeys,
 } from "./utils/validation.js";
@@ -101,20 +102,7 @@ export const SERVER_VERSION = PACKAGE_VERSION;
 const START_TIME = Date.now();
 let isShuttingDown = false;
 
-export const REGISTERED_TOOLS = [
-    "health_check",
-    "validate_tool_response",
-    "log_checkpoint",
-    "detect_anomaly",
-    "get_session_history",
-    "report_tool_result",
-    "get_circuit_state",
-    "reset_circuit",
-    "analyze_causality",
-    "record_observation",
-    "get_learned_baseline",
-    "reset_baseline",
-] as const;
+export const REGISTERED_TOOLS = REGISTERED_TOOL_NAMES;
 
 // ---------------------------------------------------------------------------
 // MCP Server Factory (Tools + Resources + Prompts)

@@ -16,6 +16,7 @@ import {
 } from "../utils/rateLimiter.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js";
+import { normalizeRegisteredToolName } from "../utils/validation.js";
 
 export interface ExtractedRpcBatch {
     items: any[];
@@ -35,7 +36,7 @@ function extractRpcCalls(body: unknown): ExtractedRpcBatch {
     for (const item of items) {
         if (item && typeof item === "object" && item.method === "tools/call") {
             const name = item.params?.name;
-            const cleanName = typeof name === "string" && name.trim() ? name.trim() : "unknown";
+            const cleanName = typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : "unknown";
             toolCallNames.push(cleanName);
             requiredScopes.push(cleanName);
         } else {
@@ -191,7 +192,7 @@ export function attachMcpCallTelemetry(
                     tenant_id: tenantId,
                     project_id: projectId,
                     env,
-                    tool_name: toolName,
+                    tool_name: normalizeRegisteredToolName(toolName),
                     success: false,
                     response_time_ms: responseTime,
                     error_code: `HTTP_${res.statusCode}`,
