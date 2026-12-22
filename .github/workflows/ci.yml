@@ -247,3 +247,104 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+
+  docker-compose-persistence:
+    name: Docker Compose Persistence E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Generate .env and verify Compose persistence across restart
+        run: |
+          npm run init:env
+          docker compose up -d --build
+          node -e '
+            (async () => {
+              const fs = require("node:fs");
+              const assert = require("node:assert/strict");
+              const envText = fs.readFileSync(".env", "utf8");
+              const apiKey = envText.match(/^AGENTGUARD_API_KEY=(.+)$/m)[1].trim();
+              const waitReady = async () => {
+                for (let i = 0; i < 60; i++) {
+                  try {
+                    const r = await fetch("http://127.0.0.1:3000/readyz");
+                    if (r.status === 200) return;
+                  } catch {}
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+                throw new Error("Timed out waiting for /readyz");
+              };
+              await waitReady();
+              const logRes = await fetch("http://127.0.0.1:3000/mcp", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json, text/event-stream",
+                  Authorization: "Bearer " + apiKey,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: {
+                    name: "log_checkpoint",
+                    arguments: {
+                      session_id: "compose-persist-e2e",
+                      checkpoint_type: "milestone",
+                      content: "Persisted across compose restart",
+                    },
+                  },
+                }),
+              });
+              assert.equal(logRes.status, 200);
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+          docker compose down
+          docker compose up -d
+          node -e '
+            (async () => {
+              const fs = require("node:fs");
+              const assert = require("node:assert/strict");
+              const envText = fs.readFileSync(".env", "utf8");
+              const apiKey = envText.match(/^AGENTGUARD_API_KEY=(.+)$/m)[1].trim();
+              for (let i = 0; i < 60; i++) {
+                try {
+                  const r = await fetch("http://127.0.0.1:3000/readyz");
+                  if (r.status === 200) break;
+                } catch {}
+                if (i === 59) throw new Error("Timed out waiting for /readyz after restart");
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+              const histRes = await fetch("http://127.0.0.1:3000/mcp", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json, text/event-stream",
+                  Authorization: "Bearer " + apiKey,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: {
+                    name: "get_session_history",
+                    arguments: { session_id: "compose-persist-e2e" },
+                  },
+                }),
+              });
+              assert.equal(histRes.status, 200);
+              const body = await histRes.text();
+              assert.ok(body.includes("Persisted across compose restart"), "Checkpoint did not persist across compose down/up");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+      - name: Cleanup Compose stack
+        if: always()
+        run: |
+          docker compose down -v || true
+          rm -f .env

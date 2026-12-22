@@ -1772,4 +1772,94 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             })
         );
     });
+
+    it("provides init:env (0600 fresh 32-byte hex keys, no overwrite), hardened docker-compose, and CI persistence job", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { spawnSync } = await import("node:child_process");
+
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as {
+            scripts?: Record<string, string>;
+        };
+        assert.equal(pkg.scripts?.["init:env"], "node scripts/init-env.mjs");
+        assert.equal(fs.existsSync("scripts/init-env.mjs"), true, "Expected scripts/init-env.mjs to exist");
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-init-env-"));
+        try {
+            const firstRun = spawnSync(process.execPath, [path.resolve("scripts/init-env.mjs")], {
+                cwd: tmpDir,
+                encoding: "utf8",
+            });
+            assert.equal(
+                firstRun.status,
+                0,
+                `Expected init:env exit 0, got ${firstRun.status}: ${firstRun.stderr}`
+            );
+
+            const envPath = path.join(tmpDir, ".env");
+            assert.equal(fs.existsSync(envPath), true, "Expected .env file to be created");
+            const mode = fs.statSync(envPath).mode & 0o777;
+            assert.equal(mode, 0o600, `Expected .env mode 0600, got 0${mode.toString(8)}`);
+
+            const envBody = fs.readFileSync(envPath, "utf8");
+            const kv = new Map<string, string>();
+            for (const line of envBody.split("\n")) {
+                const m = line.match(/^([A-Z0-9_]+)=(.+)$/);
+                if (m) kv.set(m[1], m[2].trim());
+            }
+            for (const reqKey of [
+                "AGENTGUARD_API_KEY",
+                "AGENTGUARD_ADMIN_KEY",
+                "AGENTGUARD_WEBHOOK_KEK",
+                "AGENTGUARD_AUDIT_KEY",
+            ]) {
+                const val = kv.get(reqKey) || "";
+                assert.match(val, /^[0-9a-f]{64}$/, `Expected 32-byte hex ${reqKey}`);
+            }
+            assert.equal(
+                new Set([
+                    kv.get("AGENTGUARD_API_KEY"),
+                    kv.get("AGENTGUARD_ADMIN_KEY"),
+                    kv.get("AGENTGUARD_WEBHOOK_KEK"),
+                    kv.get("AGENTGUARD_AUDIT_KEY"),
+                ]).size,
+                4,
+                "Generated keys must all be distinct"
+            );
+
+            // Second run must refuse to overwrite existing .env
+            const secondRun = spawnSync(process.execPath, [path.resolve("scripts/init-env.mjs")], {
+                cwd: tmpDir,
+                encoding: "utf8",
+            });
+            assert.notEqual(secondRun.status, 0, "Expected init:env to refuse overwriting existing .env");
+            assert.equal(fs.readFileSync(envPath, "utf8"), envBody, "Existing .env must remain unmodified");
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+
+        const compose = fs.readFileSync("docker-compose.yml", "utf8");
+        assert.match(compose, /env_file:\s*\n\s*-\s*\.env/);
+        assert.match(compose, /POSTGRES_PASSWORD:\s*\$\{POSTGRES_PASSWORD:\?/);
+        assert.equal(
+            /POSTGRES_PASSWORD:.*:-/.test(compose),
+            false,
+            "Compose must not default POSTGRES_PASSWORD"
+        );
+        assert.match(compose, /healthcheck:[\s\S]*\["CMD",\s*"node",\s*"-e"/);
+        assert.equal(/curl/i.test(compose), false, "Compose healthcheck must use Node, not curl");
+        assert.equal(/RATE_LIMIT_MAX:-/.test(compose), false, "Compose must not set RATE_LIMIT_MAX default");
+        assert.match(compose, /stop_grace_period:\s*25s/);
+        assert.match(compose, /read_only:\s*true/);
+        assert.match(compose, /tmpfs:\s*\n\s*-\s*\/tmp/);
+        assert.match(compose, /cap_drop:\s*\n\s*-\s*ALL/);
+        assert.match(compose, /security_opt:\s*\n\s*-\s*no-new-privileges:true/);
+        assert.match(compose, /user:\s*"?1000:1000"?|user:\s*"?node"?/);
+
+        const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ci, /init:env|scripts\/init-env\.mjs/);
+        assert.match(ci, /docker compose up/);
+        assert.match(ci, /\/readyz/);
+        assert.match(ci, /docker compose down/);
+    });
 });
