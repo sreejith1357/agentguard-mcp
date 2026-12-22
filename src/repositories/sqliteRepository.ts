@@ -1222,8 +1222,9 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
             db.prepare("DELETE FROM webhooks WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM api_keys WHERE tenant_id = ?").run(tenant_id);
             db.prepare("DELETE FROM tenant_monthly_quotas WHERE tenant_id = ?").run(tenant_id);
-            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id = ? OR tenant_id LIKE ?").run(
+            db.prepare("DELETE FROM rate_limit_buckets WHERE tenant_id IN (?, ?) OR tenant_id LIKE ?").run(
                 tenant_id,
+                `__proto:${tenant_id}`,
                 `__quota:${tenant_id}:%`
             );
             return db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tenant_id);

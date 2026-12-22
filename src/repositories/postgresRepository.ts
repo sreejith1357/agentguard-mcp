@@ -2258,10 +2258,10 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             await exec.query(`DELETE FROM webhooks WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM api_keys WHERE tenant_id = $1`, [tenant_id]);
             await exec.query(`DELETE FROM tenant_monthly_quotas WHERE tenant_id = $1`, [tenant_id]);
-            await exec.query(`DELETE FROM rate_limit_buckets WHERE tenant_id = $1 OR tenant_id LIKE $2`, [
-                tenant_id,
-                `__quota:${tenant_id}:%`,
-            ]);
+            await exec.query(
+                `DELETE FROM rate_limit_buckets WHERE tenant_id IN ($1, $2) OR tenant_id LIKE $3`,
+                [tenant_id, `__proto:${tenant_id}`, `__quota:${tenant_id}:%`]
+            );
             const res = await exec.query(`DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id`, [
                 tenant_id,
             ]);

@@ -9,13 +9,19 @@
 
 import type { Request, Response } from "express";
 import { incrementCallLogFailuresTotal, logCallAsync } from "../utils/callLogger.js";
-import { checkTenantRateLimitAsync } from "../utils/rateLimiter.js";
+import {
+    checkTenantProtocolRateLimitAsync,
+    checkTenantRateLimitAsync,
+    type RateLimitCheckResult,
+} from "../utils/rateLimiter.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js";
 
 export interface ExtractedRpcBatch {
     items: any[];
     toolCallNames: string[];
+    protocolCount: number;
+    requiredScopes: string[];
     isBatch: boolean;
 }
 
@@ -23,19 +29,34 @@ function extractRpcCalls(body: unknown): ExtractedRpcBatch {
     const isBatch = Array.isArray(body);
     const items = isBatch ? body : body && typeof body === "object" ? [body] : [];
     const toolCallNames: string[] = [];
+    const requiredScopes: string[] = [];
+    let protocolCount = 0;
 
     for (const item of items) {
         if (item && typeof item === "object" && item.method === "tools/call") {
             const name = item.params?.name;
-            toolCallNames.push(typeof name === "string" && name.trim() ? name.trim() : "unknown");
+            const cleanName = typeof name === "string" && name.trim() ? name.trim() : "unknown";
+            toolCallNames.push(cleanName);
+            requiredScopes.push(cleanName);
+        } else {
+            protocolCount += 1;
+            if (item && typeof item === "object" && item.method === "resources/read") {
+                requiredScopes.push("resources");
+            } else if (item && typeof item === "object" && item.method === "prompts/get") {
+                requiredScopes.push("prompts");
+            }
         }
     }
 
-    return { items, toolCallNames, isBatch };
+    if (items.length === 0) {
+        protocolCount = 1;
+    }
+
+    return { items, toolCallNames, protocolCount, requiredScopes, isBatch };
 }
 
 /**
- * Checks whether `scopes` allows `toolName`.
+ * Checks whether `scopes` allows `target` (a tool name, `"resources"`, or `"prompts"`).
  * `undefined` means unrestricted access; an explicit empty array `[]` grants no access.
  */
 export function isToolAllowedByScopes(scopes: string[] | undefined, toolName: string): boolean {
@@ -45,17 +66,57 @@ export function isToolAllowedByScopes(scopes: string[] | undefined, toolName: st
     return scopes.includes(toolName);
 }
 
+function sendRateLimitFailure(res: Response, tenantId: string, rateLimitCheck: RateLimitCheckResult): void {
+    res.setHeader("Retry-After", String(Math.max(1, rateLimitCheck.resetAt - Math.floor(Date.now() / 1000))));
+    if (rateLimitCheck.reason === "store_unavailable") {
+        res.status(503).json({
+            error: "RATE_LIMIT_STORE_UNAVAILABLE",
+            reason: "store_unavailable",
+            message: "Rate-limit and quota store is unavailable; retry later.",
+            timestamp: new Date().toISOString(),
+        });
+        return;
+    }
+    res.setHeader("X-RateLimit-Limit", rateLimitCheck.limit);
+    res.setHeader("X-RateLimit-Remaining", rateLimitCheck.remaining);
+
+    if (rateLimitCheck.reason === "monthly_quota_exceeded") {
+        dispatchWebhookEvent({
+            tenant_id: tenantId,
+            event: "quota.warning",
+            payload: {
+                monthly_used: rateLimitCheck.monthlyUsed,
+                monthly_quota: rateLimitCheck.monthlyQuota,
+                message: "Monthly call quota exceeded",
+            },
+        });
+    }
+
+    res.status(429).json({
+        error: "TOO_MANY_REQUESTS",
+        reason: rateLimitCheck.reason,
+        message:
+            rateLimitCheck.reason === "monthly_quota_exceeded"
+                ? `Monthly call quota of ${rateLimitCheck.limit.toLocaleString()} calls exceeded for plan.`
+                : `Per-minute rate limit of ${rateLimitCheck.limit} requests/min exceeded.`,
+        monthly_used: rateLimitCheck.monthlyUsed,
+        monthly_quota: rateLimitCheck.monthlyQuota,
+        timestamp: new Date().toISOString(),
+    });
+}
+
 /**
- * Enforces scopes, per-tool rate limits, and monthly quotas on HTTP MCP requests (`/mcp` and `/messages`),
- * supporting both single JSON-RPC payloads and JSON-RPC batch arrays.
- * Returns `false` if a 403/429 response was already written.
+ * Enforces scopes (`tools/call` tool names plus `"resources"` / `"prompts"`),
+ * protocol RPM (`PROTOCOL_RPM_LIMIT`, non-quota), and tool RPM + monthly quota (`tools/call` only)
+ * on HTTP MCP requests (`/mcp` and `/messages`), supporting both single and batch JSON-RPC payloads.
+ * Returns `false` if a 403/429/503 response was already written.
  */
 export async function enforceHttpMcpGovernance(
     req: Request,
     res: Response,
     tenantCtx?: TenantIdentity
 ): Promise<{ allowed: boolean; toolCallNames: string[] }> {
-    const { toolCallNames } = extractRpcCalls(req.body);
+    const { toolCallNames, protocolCount, requiredScopes } = extractRpcCalls(req.body);
     if (!tenantCtx?.tenant_id) {
         res.status(401).json({
             error: "MISSING_TENANT_CONTEXT",
@@ -66,64 +127,36 @@ export async function enforceHttpMcpGovernance(
     }
     const tenantId = tenantCtx.tenant_id;
 
-    // 1. Enforce per-key tool scopes for every tools/call in single or batch request
-    if (Array.isArray(tenantCtx?.scopes) && toolCallNames.length > 0) {
-        const disallowed = toolCallNames.filter((name) => !isToolAllowedByScopes(tenantCtx.scopes, name));
+    // 1. Enforce per-key scopes for every tools/call, resources/read ("resources"), and prompts/get ("prompts")
+    if (Array.isArray(tenantCtx?.scopes) && requiredScopes.length > 0) {
+        const disallowed = requiredScopes.filter((scope) => !isToolAllowedByScopes(tenantCtx.scopes, scope));
         if (disallowed.length > 0) {
             const allowedLabel = tenantCtx.scopes.length > 0 ? tenantCtx.scopes.join(", ") : "(none)";
             res.status(403).json({
                 error: "FORBIDDEN_SCOPE",
-                message: `API key is not authorized to invoke tool(s): ${[...new Set(disallowed)].join(", ")}. Allowed scopes: ${allowedLabel}`,
+                message: `API key is not authorized for scope(s): ${[...new Set(disallowed)].join(", ")}. Allowed scopes: ${allowedLabel}`,
                 timestamp: new Date().toISOString(),
             });
             return { allowed: false, toolCallNames };
         }
     }
 
-    // 2. Enforce rate limit & monthly quota weighted by number of tools/call items (min 1)
-    const units = Math.max(1, toolCallNames.length);
-    const rateLimitCheck = await checkTenantRateLimitAsync(tenantId, units);
-    if (!rateLimitCheck.allowed) {
-        res.setHeader(
-            "Retry-After",
-            String(Math.max(1, rateLimitCheck.resetAt - Math.floor(Date.now() / 1000)))
-        );
-        if (rateLimitCheck.reason === "store_unavailable") {
-            res.status(503).json({
-                error: "RATE_LIMIT_STORE_UNAVAILABLE",
-                reason: "store_unavailable",
-                message: "Rate-limit and quota store is unavailable; retry later.",
-                timestamp: new Date().toISOString(),
-            });
+    // 2. Enforce separate protocol per-minute limit without consuming monthly quota
+    if (protocolCount > 0) {
+        const protoCheck = await checkTenantProtocolRateLimitAsync(tenantId, protocolCount);
+        if (!protoCheck.allowed) {
+            sendRateLimitFailure(res, tenantId, protoCheck);
             return { allowed: false, toolCallNames };
         }
-        res.setHeader("X-RateLimit-Limit", rateLimitCheck.limit);
-        res.setHeader("X-RateLimit-Remaining", rateLimitCheck.remaining);
+    }
 
-        if (rateLimitCheck.reason === "monthly_quota_exceeded") {
-            dispatchWebhookEvent({
-                tenant_id: tenantId,
-                event: "quota.warning",
-                payload: {
-                    monthly_used: rateLimitCheck.monthlyUsed,
-                    monthly_quota: rateLimitCheck.monthlyQuota,
-                    message: "Monthly call quota exceeded",
-                },
-            });
+    // 3. Enforce tool RPM + monthly quota strictly per tools/call item
+    if (toolCallNames.length > 0) {
+        const rateLimitCheck = await checkTenantRateLimitAsync(tenantId, toolCallNames.length);
+        if (!rateLimitCheck.allowed) {
+            sendRateLimitFailure(res, tenantId, rateLimitCheck);
+            return { allowed: false, toolCallNames };
         }
-
-        res.status(429).json({
-            error: "TOO_MANY_REQUESTS",
-            reason: rateLimitCheck.reason,
-            message:
-                rateLimitCheck.reason === "monthly_quota_exceeded"
-                    ? `Monthly call quota of ${rateLimitCheck.limit.toLocaleString()} calls exceeded for plan.`
-                    : `Per-minute rate limit of ${rateLimitCheck.limit} requests/min exceeded.`,
-            monthly_used: rateLimitCheck.monthlyUsed,
-            monthly_quota: rateLimitCheck.monthlyQuota,
-            timestamp: new Date().toISOString(),
-        });
-        return { allowed: false, toolCallNames };
     }
 
     return { allowed: true, toolCallNames };

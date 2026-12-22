@@ -59,7 +59,7 @@ import {
     incrementCallLogFailuresTotal,
     logCallAsync,
 } from "./utils/callLogger.js";
-import { checkTenantRateLimitAsync } from "./utils/rateLimiter.js";
+import { checkTenantProtocolRateLimitAsync, checkTenantRateLimitAsync } from "./utils/rateLimiter.js";
 import {
     createApiKeyAsync,
     listApiKeysAsync,
@@ -249,6 +249,44 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
         };
 
         return origRegisterTool(name, config, governedCb);
+    };
+
+    const enforceNonHttpProtocolScope = async (requiredScope: "resources" | "prompts") => {
+        const ctx = getTenantContext();
+        if (ctx.httpIngressChecked) return;
+        if (!isToolAllowedByScopes(ctx.scopes, requiredScope)) {
+            throw new Error(`FORBIDDEN_SCOPE: API key is not authorized for "${requiredScope}".`);
+        }
+        const protoCheck = await checkTenantProtocolRateLimitAsync(ctx.tenant_id, 1);
+        if (!protoCheck.allowed) {
+            const errCode =
+                protoCheck.reason === "store_unavailable"
+                    ? "RATE_LIMIT_STORE_UNAVAILABLE"
+                    : "TOO_MANY_REQUESTS";
+            throw new Error(`${errCode}: Protocol rate limit exceeded.`);
+        }
+    };
+
+    const origRegisterResource = mcp.registerResource.bind(mcp) as (...args: any[]) => any;
+    (mcp as any).registerResource = (...args: any[]) => {
+        const cb = args[args.length - 1];
+        if (typeof cb !== "function") return origRegisterResource(...args);
+        const governedResourceCb = async (...cbArgs: any[]) => {
+            await enforceNonHttpProtocolScope("resources");
+            return await cb(...cbArgs);
+        };
+        return origRegisterResource(...args.slice(0, -1), governedResourceCb);
+    };
+
+    const origRegisterPrompt = mcp.registerPrompt.bind(mcp) as (...args: any[]) => any;
+    (mcp as any).registerPrompt = (...args: any[]) => {
+        const cb = args[args.length - 1];
+        if (typeof cb !== "function") return origRegisterPrompt(...args);
+        const governedPromptCb = async (...cbArgs: any[]) => {
+            await enforceNonHttpProtocolScope("prompts");
+            return await cb(...cbArgs);
+        };
+        return origRegisterPrompt(...args.slice(0, -1), governedPromptCb);
     };
 }
 

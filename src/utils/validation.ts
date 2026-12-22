@@ -115,6 +115,7 @@ export const StartupEnvSchema = z
         PG_STATEMENT_TIMEOUT_MS: optionalBoundedInt(500, 300_000),
         PG_QUERY_TIMEOUT_MS: optionalBoundedInt(500, 300_000),
         HTTP_REQUEST_TIMEOUT_MS: optionalBoundedInt(1_000, 600_000),
+        PROTOCOL_RPM_LIMIT: optionalBoundedInt(1, 1_000_000),
         SHUTDOWN_GRACE_MS: optionalBoundedInt(0, 30_000),
         MAX_SSE_SESSIONS_PER_TENANT: optionalBoundedInt(1, 10_000),
     })

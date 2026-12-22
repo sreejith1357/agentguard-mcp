@@ -18,6 +18,14 @@ function getPerMinuteLimit(): number {
     return parseEnvInt("TENANT_RPM_LIMIT", parseEnvInt("RATE_LIMIT_RPM", 600, 1), 1);
 }
 
+/**
+ * Returns the separate per-tenant per-minute rate limit for MCP protocol methods
+ * (`initialize`, `tools/list`, `resources/*`, `prompts/*`, etc.), defaulting to 600 RPM.
+ */
+export function getProtocolPerMinuteLimit(): number {
+    return parseEnvInt("PROTOCOL_RPM_LIMIT", 600, 1);
+}
+
 const monthlyCountCache = new Map<string, { count: number; expiresAt: number }>();
 const MONTHLY_CACHE_TTL_MS = 5000;
 
@@ -26,6 +34,7 @@ const TENANT_QUOTA_CACHE_TTL_MS = 5000;
 
 const MAX_FALLBACK_ENTRIES = 10_000;
 const fallbackRpmBuckets = new Map<string, { windowStart: number; count: number }>();
+const fallbackProtocolRpmBuckets = new Map<string, { windowStart: number; count: number }>();
 const fallbackMonthlyBuckets = new Map<string, { monthKey: string; count: number }>();
 
 function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
@@ -135,6 +144,7 @@ export function clearRateLimitState(): void {
     monthlyCountCache.clear();
     tenantQuotaCache.clear();
     fallbackRpmBuckets.clear();
+    fallbackProtocolRpmBuckets.clear();
     fallbackMonthlyBuckets.clear();
     try {
         const res = getControlPlaneRepository().clearRateLimitBuckets();
@@ -277,6 +287,82 @@ export async function checkTenantRateLimitAsync(
             units,
             perMinuteLimit,
             monthlyQuota,
+        });
+    }
+}
+
+/**
+ * Enforces the separate per-minute protocol rate limit (default 600/min via `PROTOCOL_RPM_LIMIT`)
+ * for non-`tools/call` MCP protocol operations without consuming monthly tool call quota.
+ */
+export async function checkTenantProtocolRateLimitAsync(
+    tenant_id: string,
+    protocolCount: number = 1
+): Promise<RateLimitCheckResult> {
+    const units = Math.max(1, Math.floor(protocolCount));
+    const now = Date.now();
+    const perMinuteLimit = getProtocolPerMinuteLimit();
+    const windowStart = Math.floor(now / WINDOW_DURATION_MS) * WINDOW_DURATION_MS;
+    const resetAtMs = windowStart + WINDOW_DURATION_MS;
+    const resetAtSec = Math.floor(resetAtMs / 1000);
+    const bucketKey = `__proto:${tenant_id}`;
+    const repo = getControlPlaneRepository();
+
+    try {
+        const { allowed, countAfter } = await repo.consumeRateLimitUnit(
+            bucketKey,
+            windowStart,
+            units,
+            perMinuteLimit
+        );
+        const remaining = Math.max(0, perMinuteLimit - countAfter);
+        return formatRateLimitResult({
+            allowed,
+            ...(!allowed ? { reason: "per_minute_rate_exceeded" as const } : {}),
+            limit: perMinuteLimit,
+            remaining,
+            resetAt: resetAtSec,
+            monthlyUsed: 0,
+            monthlyQuota: 0,
+        });
+    } catch {
+        const failMode = (process.env.RATE_LIMIT_FAIL_MODE || "closed").trim().toLowerCase();
+        if (failMode !== "fallback") {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "store_unavailable",
+                limit: perMinuteLimit,
+                remaining: 0,
+                resetAt: resetAtSec,
+                monthlyUsed: 0,
+                monthlyQuota: 0,
+            });
+        }
+        const existing = fallbackProtocolRpmBuckets.get(tenant_id);
+        const base = existing && existing.windowStart === windowStart ? existing.count : 0;
+        const projected = base + units;
+        if (projected > perMinuteLimit) {
+            return formatRateLimitResult({
+                allowed: false,
+                reason: "per_minute_rate_exceeded",
+                limit: perMinuteLimit,
+                remaining: Math.max(0, perMinuteLimit - base),
+                resetAt: resetAtSec,
+                monthlyUsed: 0,
+                monthlyQuota: 0,
+            });
+        }
+        setBounded(fallbackProtocolRpmBuckets, tenant_id, {
+            windowStart,
+            count: projected,
+        });
+        return formatRateLimitResult({
+            allowed: true,
+            limit: perMinuteLimit,
+            remaining: Math.max(0, perMinuteLimit - projected),
+            resetAt: resetAtSec,
+            monthlyUsed: 0,
+            monthlyQuota: 0,
         });
     }
 }

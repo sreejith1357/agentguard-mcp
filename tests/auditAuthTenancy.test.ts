@@ -1566,4 +1566,688 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
         assert.equal(stored.plan, "pro");
         assert.equal(stored.notes, "patched notes");
     });
+
+    it("enforces monthly quota only on tools/call, isolates protocol RPM (default 600/min), and requires explicit resources/prompts scopes for resources/read & prompts/get", async () => {
+        const tid = `proto-quota-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Proto Quota Corp", plan: "free" });
+        db.prepare("UPDATE tenants SET monthly_quota = 2 WHERE tenant_id = ?").run(tid);
+        const fullKey = createApiKey({ tenant_id: tid, name: "full-proto-key" });
+        const toolOnlyKey = createApiKey({
+            tenant_id: tid,
+            name: "tool-only",
+            scopes: ["get_circuit_state"],
+        });
+        const resKey = createApiKey({
+            tenant_id: tid,
+            name: "res-key",
+            scopes: ["get_circuit_state", "resources"],
+        });
+        const promptKey = createApiKey({
+            tenant_id: tid,
+            name: "prompt-key",
+            scopes: ["get_circuit_state", "prompts"],
+        });
+        const curMonth = new Date().toISOString().slice(0, 7);
+        const getQuotaCount = () =>
+            (
+                db
+                    .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
+                    .get(tid, curMonth) as { count: number } | undefined
+            )?.count ?? 0;
+
+        clearRateLimitState();
+
+        // 1. Protocol methods NEVER consume monthly quota
+        for (const [idx, reqBody] of [
+            {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "t", version: "1" },
+                },
+            },
+            { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+            { jsonrpc: "2.0", id: 3, method: "resources/list", params: {} },
+            {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "resources/read",
+                params: { uri: "agentguard://status" },
+            },
+            { jsonrpc: "2.0", id: 5, method: "prompts/list", params: {} },
+            {
+                jsonrpc: "2.0",
+                id: 6,
+                method: "prompts/get",
+                params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+            },
+        ].entries()) {
+            const r = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify(reqBody),
+            });
+            assert.equal(r.status, 200, `Protocol call #${idx} failed with ${r.status}`);
+        }
+        assert.equal(getQuotaCount(), 0, "Protocol methods must consume 0 monthly quota units");
+
+        // 2 tools/call fill the quota=2; 3rd fails 429 monthly_quota_exceeded; tools/list still works
+        for (let i = 0; i < 2; i++) {
+            const ok = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 10 + i,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "q" } },
+                }),
+            });
+            assert.equal(ok.status, 200);
+        }
+        assert.equal(getQuotaCount(), 2);
+
+        const overTool = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 12,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "q" } },
+            }),
+        });
+        assert.equal(overTool.status, 429);
+
+        const listAfterQuota = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/list", params: {} }),
+        });
+        assert.equal(
+            listAfterQuota.status,
+            200,
+            "Protocol methods must continue working even when monthly tool quota is exhausted"
+        );
+
+        // 2. Separate protocol RPM limit (default 600/min, configurable via PROTOCOL_RPM_LIMIT)
+        db.prepare("UPDATE tenants SET monthly_quota = 100 WHERE tenant_id = ?").run(tid);
+        clearRateLimitState();
+        const rateMod = await import("../src/utils/rateLimiter.js");
+        assert.equal(rateMod.getProtocolPerMinuteLimit(), 600);
+
+        const prevProtoRpm = process.env.PROTOCOL_RPM_LIMIT;
+        const prevToolRpm = process.env.TENANT_RPM_LIMIT;
+        process.env.PROTOCOL_RPM_LIMIT = "3";
+        process.env.TENANT_RPM_LIMIT = "5";
+        try {
+            for (let i = 0; i < 3; i++) {
+                const pr = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: `Bearer ${fullKey.key}`,
+                    },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: 20 + i, method: "tools/list", params: {} }),
+                });
+                assert.equal(pr.status, 200);
+            }
+            const protoBlocked = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 24, method: "tools/list", params: {} }),
+            });
+            assert.equal(
+                protoBlocked.status,
+                429,
+                "Expected 4th protocol request to hit PROTOCOL_RPM_LIMIT=3"
+            );
+
+            // Tool calls still succeed against separate TENANT_RPM_LIMIT=5!
+            const toolStillOk = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 25,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "sep" } },
+                }),
+            });
+            assert.equal(toolStillOk.status, 200, "Tool RPM must stay separate from protocol RPM");
+        } finally {
+            if (prevProtoRpm === undefined) delete process.env.PROTOCOL_RPM_LIMIT;
+            else process.env.PROTOCOL_RPM_LIMIT = prevProtoRpm;
+            if (prevToolRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevToolRpm;
+            clearRateLimitState();
+        }
+
+        // 3. Scoped keys require explicit "resources" and "prompts" scopes for resources/read & prompts/get
+        const postMcp = (apiKey: string, body: unknown) =>
+            fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify(body),
+            });
+
+        assert.equal(
+            (await postMcp(toolOnlyKey.key, { jsonrpc: "2.0", id: 30, method: "resources/list", params: {} }))
+                .status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, {
+                    jsonrpc: "2.0",
+                    id: 31,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            403
+        );
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, {
+                    jsonrpc: "2.0",
+                    id: 32,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            403
+        );
+        // Batch carrying disallowed resources/read must also fail 403
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, [
+                    {
+                        jsonrpc: "2.0",
+                        id: 33,
+                        method: "tools/call",
+                        params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+                    },
+                    {
+                        jsonrpc: "2.0",
+                        id: 34,
+                        method: "resources/read",
+                        params: { uri: "agentguard://status" },
+                    },
+                ])
+            ).status,
+            403
+        );
+
+        assert.equal(
+            (
+                await postMcp(resKey.key, {
+                    jsonrpc: "2.0",
+                    id: 35,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(resKey.key, {
+                    jsonrpc: "2.0",
+                    id: 36,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            403
+        );
+        assert.equal(
+            (
+                await postMcp(promptKey.key, {
+                    jsonrpc: "2.0",
+                    id: 37,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(promptKey.key, {
+                    jsonrpc: "2.0",
+                    id: 38,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            403
+        );
+
+        // 4. SSE /messages also enforces explicit "resources" and "prompts" scopes
+        const sseCtrl = new AbortController();
+        const sseResp = await fetch(`${baseUrl}/sse`, {
+            headers: { Authorization: `Bearer ${toolOnlyKey.key}` },
+            signal: sseCtrl.signal,
+        });
+        assert.equal(sseResp.status, 200);
+        const sseReader = sseResp.body!.getReader();
+        const sseDec = new TextDecoder();
+        let sseBuf = "";
+        let sessionEndpoint = "";
+        while (!sessionEndpoint) {
+            const { value, done } = await sseReader.read();
+            if (done) break;
+            sseBuf += sseDec.decode(value, { stream: true });
+            const m = sseBuf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+            if (m) sessionEndpoint = m[1].trim();
+        }
+        try {
+            assert.ok(sessionEndpoint, "Expected SSE endpoint URL");
+            const sseResDenied = await fetch(`${baseUrl}${sessionEndpoint}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${toolOnlyKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 39,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                }),
+            });
+            assert.equal(sseResDenied.status, 403);
+
+            const ssePromptDenied = await fetch(`${baseUrl}${sessionEndpoint}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${toolOnlyKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 40,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                }),
+            });
+            assert.equal(ssePromptDenied.status, 403);
+        } finally {
+            sseCtrl.abort();
+            await sseReader.cancel().catch(() => {});
+        }
+    });
+
+    it("enforces monthly quota only on tools/call, isolates protocol RPM (default 600/min), and requires explicit resources/prompts scopes for resources/read & prompts/get", async () => {
+        const tid = `proto-quota-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Proto Quota Corp", plan: "free" });
+        db.prepare("UPDATE tenants SET monthly_quota = 2 WHERE tenant_id = ?").run(tid);
+        const fullKey = createApiKey({ tenant_id: tid, name: "full-proto-key" });
+        const toolOnlyKey = createApiKey({
+            tenant_id: tid,
+            name: "tool-only",
+            scopes: ["get_circuit_state"],
+        });
+        const resKey = createApiKey({
+            tenant_id: tid,
+            name: "res-key",
+            scopes: ["get_circuit_state", "resources"],
+        });
+        const promptKey = createApiKey({
+            tenant_id: tid,
+            name: "prompt-key",
+            scopes: ["get_circuit_state", "prompts"],
+        });
+        const curMonth = new Date().toISOString().slice(0, 7);
+        const getQuotaCount = () =>
+            (
+                db
+                    .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
+                    .get(tid, curMonth) as { count: number } | undefined
+            )?.count ?? 0;
+
+        clearRateLimitState();
+
+        // 1. Protocol methods NEVER consume monthly quota
+        for (const [idx, reqBody] of [
+            {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "t", version: "1" },
+                },
+            },
+            { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+            { jsonrpc: "2.0", id: 3, method: "resources/list", params: {} },
+            {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "resources/read",
+                params: { uri: "agentguard://status" },
+            },
+            { jsonrpc: "2.0", id: 5, method: "prompts/list", params: {} },
+            {
+                jsonrpc: "2.0",
+                id: 6,
+                method: "prompts/get",
+                params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+            },
+        ].entries()) {
+            const r = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify(reqBody),
+            });
+            assert.equal(r.status, 200, `Protocol call #${idx} failed with ${r.status}`);
+        }
+        assert.equal(getQuotaCount(), 0, "Protocol methods must consume 0 monthly quota units");
+
+        // 2 tools/call fill the quota=2; 3rd fails 429 monthly_quota_exceeded; tools/list still works
+        for (let i = 0; i < 2; i++) {
+            const ok = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 10 + i,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "q" } },
+                }),
+            });
+            assert.equal(ok.status, 200);
+        }
+        assert.equal(getQuotaCount(), 2);
+
+        const overTool = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 12,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "q" } },
+            }),
+        });
+        assert.equal(overTool.status, 429);
+
+        const listAfterQuota = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json, text/event-stream",
+                Authorization: `Bearer ${fullKey.key}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/list", params: {} }),
+        });
+        assert.equal(
+            listAfterQuota.status,
+            200,
+            "Protocol methods must continue working even when monthly tool quota is exhausted"
+        );
+
+        // 2. Separate protocol RPM limit (default 600/min, configurable via PROTOCOL_RPM_LIMIT)
+        db.prepare("UPDATE tenants SET monthly_quota = 100 WHERE tenant_id = ?").run(tid);
+        clearRateLimitState();
+        const rateMod = await import("../src/utils/rateLimiter.js");
+        assert.equal(rateMod.getProtocolPerMinuteLimit(), 600);
+
+        const prevProtoRpm = process.env.PROTOCOL_RPM_LIMIT;
+        const prevToolRpm = process.env.TENANT_RPM_LIMIT;
+        process.env.PROTOCOL_RPM_LIMIT = "3";
+        process.env.TENANT_RPM_LIMIT = "5";
+        try {
+            for (let i = 0; i < 3; i++) {
+                const pr = await fetch(`${baseUrl}/mcp`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/event-stream",
+                        Authorization: `Bearer ${fullKey.key}`,
+                    },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: 20 + i, method: "tools/list", params: {} }),
+                });
+                assert.equal(pr.status, 200);
+            }
+            const protoBlocked = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 24, method: "tools/list", params: {} }),
+            });
+            assert.equal(protoBlocked.status, 429, "Expected 4th protocol request to hit PROTOCOL_RPM_LIMIT=3");
+
+            // Tool calls still succeed against separate TENANT_RPM_LIMIT=5!
+            const toolStillOk = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${fullKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 25,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "sep" } },
+                }),
+            });
+            assert.equal(toolStillOk.status, 200, "Tool RPM must stay separate from protocol RPM");
+        } finally {
+            if (prevProtoRpm === undefined) delete process.env.PROTOCOL_RPM_LIMIT;
+            else process.env.PROTOCOL_RPM_LIMIT = prevProtoRpm;
+            if (prevToolRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevToolRpm;
+            clearRateLimitState();
+        }
+
+        // 3. Scoped keys require explicit "resources" and "prompts" scopes for resources/read & prompts/get
+        const postMcp = (apiKey: string, body: unknown) =>
+            fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify(body),
+            });
+
+        assert.equal(
+            (await postMcp(toolOnlyKey.key, { jsonrpc: "2.0", id: 30, method: "resources/list", params: {} }))
+                .status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, {
+                    jsonrpc: "2.0",
+                    id: 31,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            403
+        );
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, {
+                    jsonrpc: "2.0",
+                    id: 32,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            403
+        );
+        // Batch carrying disallowed resources/read must also fail 403
+        assert.equal(
+            (
+                await postMcp(toolOnlyKey.key, [
+                    {
+                        jsonrpc: "2.0",
+                        id: 33,
+                        method: "tools/call",
+                        params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+                    },
+                    {
+                        jsonrpc: "2.0",
+                        id: 34,
+                        method: "resources/read",
+                        params: { uri: "agentguard://status" },
+                    },
+                ])
+            ).status,
+            403
+        );
+
+        assert.equal(
+            (
+                await postMcp(resKey.key, {
+                    jsonrpc: "2.0",
+                    id: 35,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(resKey.key, {
+                    jsonrpc: "2.0",
+                    id: 36,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            403
+        );
+        assert.equal(
+            (
+                await postMcp(promptKey.key, {
+                    jsonrpc: "2.0",
+                    id: 37,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                })
+            ).status,
+            200
+        );
+        assert.equal(
+            (
+                await postMcp(promptKey.key, {
+                    jsonrpc: "2.0",
+                    id: 38,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                })
+            ).status,
+            403
+        );
+
+        // 4. SSE /messages also enforces explicit "resources" and "prompts" scopes
+        const sseCtrl = new AbortController();
+        const sseResp = await fetch(`${baseUrl}/sse`, {
+            headers: { Authorization: `Bearer ${toolOnlyKey.key}` },
+            signal: sseCtrl.signal,
+        });
+        assert.equal(sseResp.status, 200);
+        const sseReader = sseResp.body!.getReader();
+        const sseDec = new TextDecoder();
+        let sseBuf = "";
+        let sessionEndpoint = "";
+        while (!sessionEndpoint) {
+            const { value, done } = await sseReader.read();
+            if (done) break;
+            sseBuf += sseDec.decode(value, { stream: true });
+            const m = sseBuf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+            if (m) sessionEndpoint = m[1].trim();
+        }
+        try {
+            assert.ok(sessionEndpoint, "Expected SSE endpoint URL");
+            const sseResDenied = await fetch(`${baseUrl}${sessionEndpoint}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${toolOnlyKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 39,
+                    method: "resources/read",
+                    params: { uri: "agentguard://status" },
+                }),
+            });
+            assert.equal(sseResDenied.status, 403);
+
+            const ssePromptDenied = await fetch(`${baseUrl}${sessionEndpoint}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${toolOnlyKey.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 40,
+                    method: "prompts/get",
+                    params: { name: "pre_flight_check", arguments: { tool_name: "svc" } },
+                }),
+            });
+            assert.equal(ssePromptDenied.status, 403);
+        } finally {
+            sseCtrl.abort();
+            await sseReader.cancel().catch(() => {});
+        }
+    });
 });
