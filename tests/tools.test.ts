@@ -1572,4 +1572,35 @@ describe("MCP Server End-to-End Integration", () => {
             `Expected flat metric series cardinality <= ${REGISTERED_TOOLS.length + 1}, got ${metricSeriesLines.length}`
         );
     });
+
+    it("detects exact_repeat loops across increasing step_index, varying timestamps, and varying request IDs", async () => {
+        const sessionId = `loop-step-idx-${Date.now()}`;
+        const results = [];
+        for (let i = 0; i < 3; i++) {
+            const r = await callTool("log_checkpoint", {
+                session_id: sessionId,
+                checkpoint_type: "reasoning",
+                content: "Checking payment status again",
+                step_index: i,
+                metadata: {
+                    timestamp: `2026-12-22T04:00:0${i}Z`,
+                    request_id: `req-${i}-${Math.random()}`,
+                    req_id: `r-${i}`,
+                    created_at: `2026-12-22T04:00:0${i}Z`,
+                    attempt_tag: "same",
+                },
+            });
+            results.push(r);
+        }
+        assert.equal(results[0].loop_detected, false);
+        assert.equal(results[1].loop_detected, false);
+        assert.equal(
+            results[2].loop_detected,
+            true,
+            "Expected exact_repeat on 3rd call despite step_index increment"
+        );
+        assert.equal(results[2].loop_type, "exact_repeat");
+        assert.equal(results[0].fingerprint, results[1].fingerprint);
+        assert.equal(results[1].fingerprint, results[2].fingerprint);
+    });
 });
