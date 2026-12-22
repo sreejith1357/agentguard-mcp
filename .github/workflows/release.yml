@@ -12,6 +12,7 @@ jobs:
   verify-and-package:
     name: Verify Release Tag, Main Branch, CI & Build Packages
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -21,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.0.2
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
         with:
           node-version: "22"
           cache: "npm"
@@ -83,6 +84,7 @@ jobs:
     # this repository, workflow .github/workflows/release.yml, and environment `release` on npmjs.com).
     needs: verify-and-package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: release
       url: https://www.npmjs.com/package/agentguard-mcp-server
@@ -90,7 +92,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.0.2
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
         with:
           node-version: "22"
 
@@ -112,6 +114,7 @@ jobs:
     name: Publish Python SDK (Protected Environment + OIDC Trusted Publishing)
     needs: verify-and-package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: release
       url: https://pypi.org/project/agentguard-mcp-sdk/

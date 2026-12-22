@@ -1928,4 +1928,86 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(readme, /AGENTGUARD_DB_PATH/);
         assert.match(readme, /DB_PATH/);
     });
+
+    it("verifies CI/release action pins script, timeout-minutes on all jobs, pinned cyclonedx-npm, cross-env npm test, and allowScripts documentation", async () => {
+        const http = await import("node:http");
+        const os = await import("node:os");
+        const path = await import("node:path");
+        assert.equal(fs.existsSync("scripts/verify-action-pins.mjs"), true);
+
+        const { parseWorkflowActionPins, verifyWorkflowActionPins } =
+            await import("../scripts/verify-action-pins.mjs");
+        const allPins = parseWorkflowActionPins(".github/workflows");
+        assert.ok(allPins.length >= 30, "Expected workflow action pins to be parsed");
+
+        // Verify pin verifier catches exact match, annotated tag dereference, and SHA mismatch against mock GitHub API
+        const tmpWfDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-pins-"));
+        const goodSha = "a".repeat(40);
+        const wrongSha = "b".repeat(40);
+        fs.writeFileSync(
+            path.join(tmpWfDir, "test.yml"),
+            [
+                `      - uses: owner/good-action@${goodSha} # v1.0.0`,
+                `      - uses: owner/bad-action@${wrongSha} # v2.0.0`,
+            ].join("\n"),
+            "utf8"
+        );
+        const srv = http.createServer((req, res) => {
+            res.setHeader("Content-Type", "application/json");
+            if (req.url === "/repos/owner/good-action/git/ref/tags/v1.0.0") {
+                res.end(JSON.stringify({ object: { type: "tag", sha: "t".repeat(40) } }));
+                return;
+            }
+            if (req.url === `/repos/owner/good-action/git/tags/${"t".repeat(40)}`) {
+                res.end(JSON.stringify({ object: { type: "commit", sha: goodSha } }));
+                return;
+            }
+            if (req.url === "/repos/owner/bad-action/git/ref/tags/v2.0.0") {
+                res.end(JSON.stringify({ object: { type: "commit", sha: "c".repeat(40) } }));
+                return;
+            }
+            res.statusCode = 404;
+            res.end(JSON.stringify({ message: "Not Found" }));
+        });
+        await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+        try {
+            const addr = srv.address() as { port: number };
+            const checked = await verifyWorkflowActionPins({
+                workflowDir: tmpWfDir,
+                apiBase: `http://127.0.0.1:${addr.port}`,
+            });
+            assert.equal(checked[0].status, "verified");
+            assert.equal(checked[1].status, "mismatch");
+            assert.equal(checked[1].resolvedSha, "c".repeat(40));
+        } finally {
+            await new Promise<void>((r) => srv.close(() => r()));
+            fs.rmSync(tmpWfDir, { recursive: true, force: true });
+        }
+
+        // Verify timeout-minutes on EVERY job in ci.yml and release.yml
+        for (const wfPath of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
+            const raw = fs.readFileSync(wfPath, "utf8");
+            const jobsSection = raw.split(/^jobs:\s*$/m)[1] || "";
+            const jobHeaders = jobsSection.match(/^ {2}[a-z0-9_-]+:\s*$/gim) || [];
+            const timeouts = jobsSection.match(/^ {4}timeout-minutes:\s*\d+\s*$/gim) || [];
+            assert.ok(jobHeaders.length >= 3, `Expected jobs in ${wfPath}`);
+            assert.equal(
+                timeouts.length,
+                jobHeaders.length,
+                `Every job in ${wfPath} must declare timeout-minutes (jobs=${jobHeaders.length}, timeouts=${timeouts.length})`
+            );
+        }
+
+        const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ci, /@cyclonedx\/cyclonedx-npm@\d+\.\d+\.\d+/);
+        assert.match(ci, /verify-action-pins\.mjs/);
+
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as {
+            scripts?: Record<string, string>;
+        };
+        assert.match(pkg.scripts?.test || "", /^cross-env AGENTGUARD_DB_PATH=/);
+
+        const secMd = fs.readFileSync("SECURITY.md", "utf8");
+        assert.match(secMd, /allowScripts/);
+    });
 });

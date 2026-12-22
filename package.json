@@ -58,7 +58,8 @@
     "check:versions": "node scripts/check-versions.mjs",
     "check:packaging": "node scripts/check-packaging.mjs --require-python",
     "init:env": "node scripts/init-env.mjs",
-    "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node scripts/run-tests-with-min.mjs --min 150 \"tests/**/*.test.ts\""
+    "verify:action-pins": "node scripts/verify-action-pins.mjs",
+    "test": "cross-env AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node scripts/run-tests-with-min.mjs --min 150 \"tests/**/*.test.ts\""
   },
   "type": "commonjs",
   "dependencies": {
@@ -82,6 +83,7 @@
     "@types/node": "^22.20.3",
     "@types/pg": "^8.15.6",
     "autocannon": "^9.0.0",
+    "cross-env": "^10.1.0",
     "eslint": "^10.17.0",
     "fast-check": "^5.0.1",
     "prettier": "^3.10.3",
