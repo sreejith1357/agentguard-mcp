@@ -36,8 +36,8 @@ export function isSqliteOpened(): boolean {
 
 function resolveDbPath(): string {
     const rawDbPath =
-        process.env.AGENTGUARD_DB_PATH ||
-        process.env.DB_PATH ||
+        process.env.AGENTGUARD_DB_PATH?.trim() ||
+        process.env.DB_PATH?.trim() ||
         path.resolve(__dirname, "..", "..", "agentguard.db");
     let targetPath = rawDbPath;
     if (fs.existsSync(rawDbPath) && fs.statSync(rawDbPath).isDirectory()) {

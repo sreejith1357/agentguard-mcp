@@ -1862,4 +1862,70 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(ci, /\/readyz/);
         assert.match(ci, /docker compose down/);
     });
+
+    it("agrees across schema.ts, docker-compose.yml, Dockerfile, and README on DB path resolution (AGENTGUARD_DB_PATH preferred over DB_PATH)", async () => {
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const { execFileSync } = await import("node:child_process");
+
+        // 1. Runtime precedence check on schema.ts: AGENTGUARD_DB_PATH > DB_PATH
+        const dbPreferred = path.join(os.tmpdir(), `ag-pref-${Date.now()}.db`);
+        const dbLegacy = path.join(os.tmpdir(), `ag-leg-${Date.now()}.db`);
+        const dbOnlyLegacy = path.join(os.tmpdir(), `ag-only-leg-${Date.now()}.db`);
+        const probeScript = `
+            const mod = await import("./src/db/schema.js");
+            mod.initializeDatabase();
+            const db = mod.default?.default ?? mod.default;
+            console.log(db.name);
+        `;
+        try {
+            const outPref = execFileSync(
+                process.execPath,
+                ["--import", "tsx", "--input-type=module", "-e", probeScript],
+                {
+                    env: {
+                        ...process.env,
+                        AGENTGUARD_DB_PATH: dbPreferred,
+                        DB_PATH: dbLegacy,
+                    },
+                    encoding: "utf8",
+                }
+            ).trim();
+            assert.equal(outPref, dbPreferred, "AGENTGUARD_DB_PATH must take precedence over DB_PATH");
+            assert.equal(fs.existsSync(dbLegacy), false);
+
+            const envLegacyOnly = { ...process.env, DB_PATH: dbOnlyLegacy };
+            delete envLegacyOnly.AGENTGUARD_DB_PATH;
+            const outLegacy = execFileSync(
+                process.execPath,
+                ["--import", "tsx", "--input-type=module", "-e", probeScript],
+                { env: envLegacyOnly, encoding: "utf8" }
+            ).trim();
+            assert.equal(outLegacy, dbOnlyLegacy, "DB_PATH must work when AGENTGUARD_DB_PATH is unset");
+        } finally {
+            for (const p of [dbPreferred, dbLegacy, dbOnlyLegacy]) {
+                for (const s of ["", "-wal", "-shm"]) fs.rmSync(p + s, { force: true });
+            }
+        }
+
+        // 2. Dockerfile, docker-compose.yml, and README.md agreement
+        const compose = fs.readFileSync("docker-compose.yml", "utf8");
+        assert.match(compose, /AGENTGUARD_DB_PATH/);
+        assert.match(compose, /DB_PATH/);
+        assert.match(compose, /AGENTGUARD_DB_PATH=\$\{AGENTGUARD_DB_PATH:-\$\{DB_PATH:-/);
+
+        const dockerfile = fs.readFileSync("Dockerfile", "utf8");
+        assert.match(dockerfile, /AGENTGUARD_DB_PATH/);
+        assert.match(dockerfile, /ENV DB_PATH=\/app\/data\/agentguard\.db/);
+        // Must not hardcode ENV AGENTGUARD_DB_PATH=... in Dockerfile or runtime DB_PATH overrides get shadowed
+        assert.equal(
+            /^\s*ENV\s+AGENTGUARD_DB_PATH=/m.test(dockerfile),
+            false,
+            "Dockerfile must not hardcode ENV AGENTGUARD_DB_PATH so runtime DB_PATH overrides work"
+        );
+
+        const readme = fs.readFileSync("README.md", "utf8");
+        assert.match(readme, /AGENTGUARD_DB_PATH/);
+        assert.match(readme, /DB_PATH/);
+    });
 });

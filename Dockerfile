@@ -38,8 +38,8 @@ COPY --from=builder /app/dist ./dist
 COPY public/ ./public/
 
 # Create directory volume mount point for persistent SQLite database & drop root privileges
+# Accepts AGENTGUARD_DB_PATH (preferred) or legacy DB_PATH; default via DB_PATH so either override works cleanly
 RUN mkdir -p /app/data && chown -R node:node /app
-ENV AGENTGUARD_DB_PATH=/app/data/agentguard.db
 ENV DB_PATH=/app/data/agentguard.db
 VOLUME ["/app/data"]
 

@@ -21,7 +21,8 @@ services:
       - PORT=3000
       - HOST=${HOST:-0.0.0.0}
       - NODE_ENV=production
-      - DB_PATH=/app/data/agentguard.db
+      # SQLite path: accepts AGENTGUARD_DB_PATH (preferred) or legacy DB_PATH
+      - AGENTGUARD_DB_PATH=${AGENTGUARD_DB_PATH:-${DB_PATH:-/app/data/agentguard.db}}
       # SECURITY — Both keys MUST be set and MUST be distinct before going live.
       # The server refuses to start if AGENTGUARD_ADMIN_KEY equals AGENTGUARD_API_KEY.
       # Generate keys cleanly via: npm run init:env

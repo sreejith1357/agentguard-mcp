@@ -131,6 +131,8 @@ npm ci && npm run build
 AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npm start
 ```
 
+> **SQLite Database Path & Secrets Setup**: `src/db/schema.ts` reads `AGENTGUARD_DB_PATH` (preferred) and falls back to `DB_PATH` (defaulting to `./agentguard.db` locally or `/app/data/agentguard.db` in Docker/Compose). For Docker Compose or production, run `npm run init:env` to generate a mode-`0600` `.env` with fresh 32-byte hex keys (`AGENTGUARD_API_KEY`, `AGENTGUARD_ADMIN_KEY`, `AGENTGUARD_WEBHOOK_KEK`, `AGENTGUARD_AUDIT_KEY`).
+
 ### 2. Configure Claude Desktop (`claude_desktop_config.json`)
 
 ```json
