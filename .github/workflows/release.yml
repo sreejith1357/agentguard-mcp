@@ -78,6 +78,21 @@ jobs:
           name: python-dist
           path: sdk/python/dist/*
 
+      - name: Generate CycloneDX SBOM, checksums, and CHANGELOG release notes
+        run: |
+          mkdir -p release-assets release-stage
+          npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --omit dev --output-file release-assets/sbom.cdx.json
+          node scripts/extract-release-notes.mjs --tag "${{ github.ref_name }}" --out release-assets/release-notes.md
+          cp dist-npm/*.tgz sdk/python/dist/* release-assets/sbom.cdx.json release-stage/
+          (cd release-stage && sha256sum * > ../release-assets/SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload GitHub Release assets
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: release-assets
+          path: release-assets/*
+
   publish-npm:
     name: Publish npm Package (Protected Environment + OIDC Trusted Publishing)
     # Uses npm OIDC Trusted Publishing (requires npm >= 11.5.1 and Trusted Publisher configured for
@@ -131,3 +146,48 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
+
+  github-release:
+    name: Publish GitHub Release (SBOM, Checksums & Changelog Notes)
+    needs: [verify-and-package, publish-npm, publish-pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested npm release tarball
+        uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
+        with:
+          name: npm-dist
+          path: release-files/
+
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
+        with:
+          name: python-dist
+          path: release-files/
+
+      - name: Download SBOM, checksums, and release notes
+        uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
+        with:
+          name: release-assets
+          path: release-assets/
+
+      - name: Verify release artifact checksums
+        run: |
+          cp release-assets/sbom.cdx.json release-files/
+          cp release-assets/SHA256SUMS.txt release-files/
+          (cd release-files && sha256sum -c SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-files/* \
+            --title "AgentGuard ${GITHUB_REF_NAME}" \
+            --notes-file release-assets/release-notes.md \
+            --verify-tag

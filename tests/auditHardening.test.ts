@@ -2010,4 +2010,35 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const secMd = fs.readFileSync("SECURITY.md", "utf8");
         assert.match(secMd, /allowScripts/);
     });
+
+    it("documents release procedure in RELEASING.md and creates a GitHub Release with SBOM, checksums, and CHANGELOG notes", async () => {
+        assert.equal(fs.existsSync("RELEASING.md"), true, "RELEASING.md must exist");
+        const releasing = fs.readFileSync("RELEASING.md", "utf8");
+        assert.match(releasing, /check-versions\.mjs|check:versions/);
+        assert.match(releasing, /verify-action-pins\.mjs|verify:action-pins/);
+        assert.match(releasing, /CHANGELOG\.md/);
+        assert.match(releasing, /OIDC|Trusted Publishing/i);
+        assert.match(releasing, /SHA256SUMS\.txt/);
+        assert.match(releasing, /sbom|CycloneDX/i);
+
+        const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
+        assert.match(releaseYml, /@cyclonedx\/cyclonedx-npm@7\.0\.1/);
+        assert.match(releaseYml, /SHA256SUMS\.txt/);
+        assert.match(releaseYml, /extract-release-notes\.mjs/);
+        assert.match(releaseYml, /^ {2}github-release:\s*$/m);
+        assert.match(releaseYml, /needs:\s*\[verify-and-package,\s*publish-npm,\s*publish-pypi\]/);
+        assert.match(releaseYml, /contents:\s*write/);
+        assert.match(releaseYml, /gh release create/);
+        assert.match(releaseYml, /--notes-file/);
+
+        const extractModPath = new URL("../scripts/extract-release-notes.mjs", import.meta.url);
+        const { extractChangelogSection } = (await import(extractModPath.href)) as {
+            extractChangelogSection: (changelog: string, versionOrTag: string) => string;
+        };
+        const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+        const v4Notes = extractChangelogSection(changelog, "v4.0.0");
+        assert.match(v4Notes, /Atomic Monthly Quota Counter/);
+        assert.doesNotMatch(v4Notes, /## \[3\.1\.2\]/);
+        assert.throws(() => extractChangelogSection(changelog, "v99.99.99"), /not found/i);
+    });
 });
