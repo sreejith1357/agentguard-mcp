@@ -19,7 +19,7 @@ import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js
 import { normalizeRegisteredToolName, parseEnvInt } from "../utils/validation.js";
 
 export interface ExtractedRpcBatch {
-    items: any[];
+    items: unknown[];
     toolCallNames: string[];
     protocolCount: number;
     requiredScopes: string[];
@@ -28,22 +28,25 @@ export interface ExtractedRpcBatch {
 
 function extractRpcCalls(body: unknown): ExtractedRpcBatch {
     const isBatch = Array.isArray(body);
-    const items = isBatch ? body : body && typeof body === "object" ? [body] : [];
+    const items: unknown[] = isBatch ? (body as unknown[]) : body && typeof body === "object" ? [body] : [];
     const toolCallNames: string[] = [];
     const requiredScopes: string[] = [];
     let protocolCount = 0;
 
     for (const item of items) {
-        if (item && typeof item === "object" && item.method === "tools/call") {
-            const name = item.params?.name;
+        const rpc = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+        if (rpc && rpc.method === "tools/call") {
+            const params =
+                rpc.params && typeof rpc.params === "object" ? (rpc.params as Record<string, unknown>) : null;
+            const name = params?.name;
             const cleanName = typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : "unknown";
             toolCallNames.push(cleanName);
             requiredScopes.push(cleanName);
         } else {
             protocolCount += 1;
-            if (item && typeof item === "object" && item.method === "resources/read") {
+            if (rpc && rpc.method === "resources/read") {
                 requiredScopes.push("resources");
-            } else if (item && typeof item === "object" && item.method === "prompts/get") {
+            } else if (rpc && rpc.method === "prompts/get") {
                 requiredScopes.push("prompts");
             }
         }

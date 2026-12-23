@@ -33,7 +33,7 @@ Shared operating specification for AI coding, planning, loop, and review tools (
 
 ## 4. Mandatory Verification Commands
 Before committing any change, run all local gates from the repository root:
-- `npm run lint` (`eslint src tests --max-warnings=71 && tsc --noEmit`)
+- `npm run lint` (`eslint src tests --max-warnings=0 && tsc --noEmit`)
 - `npm run format:check` (`prettier --check`)
 - `npm run build` (`tsc && node scripts/check-packaging.mjs`)
 - `npm run check:versions`

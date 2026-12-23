@@ -41,9 +41,7 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 upsertCircuit(circuitName, { state: "CLOSED", failure_count: 0 });
 
                 // First call populates or verifies L1 cache
-                const start = performance.now();
                 const c1 = getCircuit(circuitName);
-                const duration1 = performance.now() - start;
 
                 assert.equal(c1?.state, "CLOSED");
 

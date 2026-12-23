@@ -17,5 +17,6 @@
 | Document | Audience | Contents |
 | :--- | :--- | :--- |
 | [maintainers/ADVERSARIAL_RESULTS.md](maintainers/ADVERSARIAL_RESULTS.md) | Security & Maintainers | Packed-tarball black-box adversarial corpus, multi-instance Postgres tests, and soak telemetry. |
+| [maintainers/AGENTGUARD_AUDIT_REPORT.md](maintainers/AGENTGUARD_AUDIT_REPORT.md) | Security & Maintainers | Full-stack E2E security/functionality audit report, verification matrix, and release backlog. |
 | [maintainers/RELEASE_GATES.md](maintainers/RELEASE_GATES.md) | Maintainers | Historical Phase-2 audit verification checklist. |
 | [maintainers/RELEASE_READINESS.md](maintainers/RELEASE_READINESS.md) | Maintainers | Pre-release gate ledger, dependency licenses, clean export verification, and NOT RUN items. |

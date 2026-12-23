@@ -59,7 +59,7 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
                 const alpha = 2 / (20 + 1);
                 const extremeValue = 10000;
                 const expectedClampedValue = oldMean + 4 * oldStdDev; // 120
-                const expectedMeanAfterClamping = alpha * expectedClampedValue + (1 - alpha) * oldMean;
+                void expectedClampedValue;
 
                 // Simulate record_observation calculation
                 const diff = extremeValue - oldMean;

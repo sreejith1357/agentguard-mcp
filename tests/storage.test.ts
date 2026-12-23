@@ -12,17 +12,14 @@ import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
 import {
     append,
-    readAll,
     querySessionHistory,
     getLineageForFailures,
     countRecords,
     sessionExists,
     getStorageStats,
-    cleanupOldSessions,
 } from "../src/utils/storage.js";
 import { runDatabaseMaintenance } from "../src/utils/maintenance.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
-import db from "../src/db/schema.js";
 
 const TEST_TENANT = {
     tenant_id: "default-tenant",

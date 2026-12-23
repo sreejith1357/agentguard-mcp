@@ -11,15 +11,10 @@
 
 import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
-import { authenticateRequest, tenantContextStorage, getTenantContext } from "../src/utils/auth.js";
-import { getCircuit, upsertCircuit, getAllCircuits } from "../src/utils/circuitStore.js";
-import {
-    recordObservation,
-    getBaseline,
-    upsertBaseline,
-    getBaselineStats,
-} from "../src/utils/metricStore.js";
-import { append, readAll, countRecords, getStorageStats } from "../src/utils/storage.js";
+import { authenticateRequest, tenantContextStorage } from "../src/utils/auth.js";
+import { getCircuit, upsertCircuit } from "../src/utils/circuitStore.js";
+import { recordObservation, getBaseline, upsertBaseline } from "../src/utils/metricStore.js";
+import { append, readAll, countRecords } from "../src/utils/storage.js";
 import db from "../src/db/schema.js";
 import type { Request } from "express";
 

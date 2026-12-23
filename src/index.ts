@@ -120,9 +120,22 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
             console.error("[AgentGuard] Governance call logging error:", err);
         }
     };
-    const origRegisterTool = mcp.registerTool.bind(mcp) as (...args: any[]) => any;
-    (mcp as any).registerTool = (name: string, config: any, cb: (...cbArgs: any[]) => Promise<any>) => {
-        const governedCb = async (...cbArgs: any[]) => {
+    type McpToolResult = {
+        isError?: boolean;
+        content: { type: "text"; text: string }[];
+        [key: string]: unknown;
+    };
+    type McpToolHandler = (...args: unknown[]) => Promise<McpToolResult>;
+    type AsyncProtoHandler = (...args: unknown[]) => Promise<unknown>;
+    type McpPatchTarget = {
+        registerTool: (name: string, config: unknown, cb: McpToolHandler) => unknown;
+        registerResource: (...args: unknown[]) => unknown;
+        registerPrompt: (...args: unknown[]) => unknown;
+    };
+    const patchableMcp = mcp as unknown as McpPatchTarget;
+    const origRegisterTool = patchableMcp.registerTool.bind(mcp);
+    patchableMcp.registerTool = (name: string, config: unknown, cb: McpToolHandler) => {
+        const governedCb: McpToolHandler = async (...cbArgs: unknown[]) => {
             const ctx = getTenantContext();
             const startTime = Date.now();
 
@@ -249,24 +262,26 @@ function wrapMcpServerGovernance(mcp: McpServer): void {
         }
     };
 
-    const origRegisterResource = mcp.registerResource.bind(mcp) as (...args: any[]) => any;
-    (mcp as any).registerResource = (...args: any[]) => {
+    const origRegisterResource = patchableMcp.registerResource.bind(mcp);
+    patchableMcp.registerResource = (...args: unknown[]) => {
         const cb = args[args.length - 1];
         if (typeof cb !== "function") return origRegisterResource(...args);
-        const governedResourceCb = async (...cbArgs: any[]) => {
+        const typedCb = cb as AsyncProtoHandler;
+        const governedResourceCb: AsyncProtoHandler = async (...cbArgs: unknown[]) => {
             await enforceNonHttpProtocolScope("resources");
-            return await cb(...cbArgs);
+            return await typedCb(...cbArgs);
         };
         return origRegisterResource(...args.slice(0, -1), governedResourceCb);
     };
 
-    const origRegisterPrompt = mcp.registerPrompt.bind(mcp) as (...args: any[]) => any;
-    (mcp as any).registerPrompt = (...args: any[]) => {
+    const origRegisterPrompt = patchableMcp.registerPrompt.bind(mcp);
+    patchableMcp.registerPrompt = (...args: unknown[]) => {
         const cb = args[args.length - 1];
         if (typeof cb !== "function") return origRegisterPrompt(...args);
-        const governedPromptCb = async (...cbArgs: any[]) => {
+        const typedCb = cb as AsyncProtoHandler;
+        const governedPromptCb: AsyncProtoHandler = async (...cbArgs: unknown[]) => {
             await enforceNonHttpProtocolScope("prompts");
-            return await cb(...cbArgs);
+            return await typedCb(...cbArgs);
         };
         return origRegisterPrompt(...args.slice(0, -1), governedPromptCb);
     };
@@ -475,7 +490,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader("X-Request-ID", requestId);
 
     const originalSetHeader = res.setHeader.bind(res);
-    res.setHeader = function (name: string, value: any) {
+    res.setHeader = function (name: string, value: number | string | readonly string[]) {
         if (typeof name === "string" && name.toLowerCase() === "content-type") {
             if (typeof value === "string" && !value.toLowerCase().includes("charset")) {
                 value = `${value}; charset=utf-8`;
@@ -720,12 +735,13 @@ async function enforceMcpAuth(req: Request, res: Response, next: NextFunction): 
                 });
                 return;
             }
-            (req as any).tenantIdentity = result.credentialId
+            const authedReq = req as Request & { tenantIdentity?: TenantIdentity; credentialId?: string };
+            authedReq.tenantIdentity = result.credentialId
                 ? { ...result.identity, credentialId: result.credentialId }
                 : result.identity;
         }
         if (result.credentialId) {
-            (req as any).credentialId = result.credentialId;
+            (req as Request & { credentialId?: string }).credentialId = result.credentialId;
         }
         next();
     } catch (err) {
@@ -770,7 +786,8 @@ app.get("/mcp", (_req: Request, res: Response) => {
 });
 
 app.post("/mcp", async (req: Request, res: Response) => {
-    const baseCtx: TenantIdentity | undefined = (req as any).tenantIdentity;
+    const baseCtx: TenantIdentity | undefined = (req as Request & { tenantIdentity?: TenantIdentity })
+        .tenantIdentity;
     if (!baseCtx?.tenant_id) {
         res.status(401).json({
             error: "MISSING_TENANT_CONTEXT",
@@ -885,8 +902,9 @@ app.get("/sse", enforceMcpAuth, async (req: Request, res: Response) => {
         });
         return;
     }
-    const identity: TenantIdentity | undefined = (req as any).tenantIdentity;
-    const credentialId: string | undefined = (req as any).credentialId;
+    const authedReq = req as Request & { tenantIdentity?: TenantIdentity; credentialId?: string };
+    const identity: TenantIdentity | undefined = authedReq.tenantIdentity;
+    const credentialId: string | undefined = authedReq.credentialId;
     const maxSsePerTenant = parseEnvInt("MAX_SSE_SESSIONS_PER_TENANT", 20, 1, 10_000);
     const tenantId = identity?.tenant_id || "default-tenant";
     let activeForTenant = 0;
@@ -947,8 +965,9 @@ app.post("/messages", enforceMcpAuth, async (req: Request, res: Response) => {
         return;
     }
 
-    const callerIdentity: TenantIdentity | undefined = (req as any).tenantIdentity;
-    const callerCredentialId: string | undefined = (req as any).credentialId;
+    const callerReq = req as Request & { tenantIdentity?: TenantIdentity; credentialId?: string };
+    const callerIdentity: TenantIdentity | undefined = callerReq.tenantIdentity;
+    const callerCredentialId: string | undefined = callerReq.credentialId;
     if (
         !session.identity ||
         !callerIdentity ||
@@ -1283,8 +1302,8 @@ app.delete("/admin/tenants/:id", async (req: Request, res: Response) => {
             message: `Tenant '${tenant_id}' deleted successfully.`,
             timestamp: new Date().toISOString(),
         });
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || "Failed to delete tenant" });
+    } catch (err: unknown) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to delete tenant" });
     }
 });
 
@@ -1318,8 +1337,8 @@ app.post("/admin/api-keys", async (req: Request, res: Response) => {
             scopes: apiKey.scopes,
             timestamp: new Date().toISOString(),
         });
-    } catch (err: any) {
-        res.status(400).json({ error: err.message || "Failed to create API key" });
+    } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create API key" });
     }
 });
 
@@ -1368,8 +1387,8 @@ app.post("/admin/webhooks", async (req: Request, res: Response) => {
             ip_address: req.ip || req.socket.remoteAddress,
         });
         res.json({ webhook, timestamp: new Date().toISOString() });
-    } catch (err: any) {
-        res.status(400).json({ error: err.message || "Invalid webhook configuration" });
+    } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Invalid webhook configuration" });
     }
 });
 
@@ -1429,8 +1448,8 @@ app.post("/admin/circuits/:name/reset", async (req: Request, res: Response) => {
             project_id,
             timestamp: new Date().toISOString(),
         });
-    } catch (err: any) {
-        res.status(400).json({ error: err.message || "Failed to reset circuit" });
+    } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Failed to reset circuit" });
     }
 });
 
@@ -1454,8 +1473,8 @@ app.post("/admin/maintenance", async (req: Request, res: Response) => {
             ip_address: req.ip || req.socket.remoteAddress,
         });
         res.json({ maintenance: result, timestamp: new Date().toISOString() });
-    } catch (err: any) {
-        res.status(500).json({ error: err.message || "Maintenance failed" });
+    } catch (err: unknown) {
+        res.status(500).json({ error: err instanceof Error ? err.message : "Maintenance failed" });
     }
 });
 
@@ -1560,11 +1579,15 @@ app.use((_req: Request, res: Response) => {
 // Global JSON Error Handler (never emit HTML stack traces or raw internals)
 // ---------------------------------------------------------------------------
 
-app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) {
         return;
     }
-    if (err?.type === "entity.depth.exceeded") {
+    const errObj =
+        err && typeof err === "object"
+            ? (err as { type?: string; status?: number; statusCode?: number; message?: string })
+            : {};
+    if (errObj.type === "entity.depth.exceeded") {
         res.status(400).json({
             error: "JSON_DEPTH_EXCEEDED",
             message: `JSON nesting depth exceeds maximum allowed depth of ${MAX_JSON_BODY_DEPTH} levels.`,
@@ -1572,7 +1595,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
         });
         return;
     }
-    if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+    if (errObj.type === "entity.too.large" || errObj.status === 413 || errObj.statusCode === 413) {
         res.status(413).json({
             error: "PAYLOAD_TOO_LARGE",
             message: "Request body exceeds maximum allowed size.",
@@ -1580,7 +1603,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
         });
         return;
     }
-    if (err?.type === "entity.parse.failed" || err instanceof SyntaxError) {
+    if (errObj.type === "entity.parse.failed" || err instanceof SyntaxError) {
         res.status(400).json({
             error: "INVALID_JSON",
             message: "Malformed JSON request body.",
@@ -1588,7 +1611,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
         });
         return;
     }
-    if (err instanceof URIError || err?.status === 400 || err?.statusCode === 400) {
+    if (err instanceof URIError || errObj.status === 400 || errObj.statusCode === 400) {
         res.status(400).json({
             error: "BAD_REQUEST",
             message: "Malformed request URL or parameters.",
@@ -1597,12 +1620,12 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
         return;
     }
     const status =
-        typeof err?.status === "number" && err.status >= 400 && err.status < 600
-            ? err.status
-            : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
-              ? err.statusCode
+        typeof errObj.status === "number" && errObj.status >= 400 && errObj.status < 600
+            ? errObj.status
+            : typeof errObj.statusCode === "number" && errObj.statusCode >= 400 && errObj.statusCode < 600
+              ? errObj.statusCode
               : 500;
-    console.error("[AgentGuard] Unhandled Express error:", err?.message || String(err));
+    console.error("[AgentGuard] Unhandled Express error:", errObj.message || String(err));
     res.status(status).json({
         error: status >= 500 ? "INTERNAL_SERVER_ERROR" : "REQUEST_ERROR",
         message: status >= 500 ? "Internal server error" : "Invalid request",

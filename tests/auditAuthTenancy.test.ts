@@ -12,7 +12,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import crypto from "node:crypto";
 import { app, resetAdminAuthFailLimiter } from "../src/index.js";
 import * as authMod from "../src/utils/auth.js";
 import { enforceHttpMcpGovernance } from "../src/middleware/requestLogger.js";

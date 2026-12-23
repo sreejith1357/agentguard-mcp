@@ -27,7 +27,7 @@ export interface SqliteMigration {
 }
 
 export interface PostgresMigrationExecutor {
-    query<R extends QueryResultRow = any>(
+    query<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<{ rows: R[]; rowCount?: number | null }>;
@@ -40,11 +40,11 @@ export interface PostgresMigration {
 }
 
 export interface PostgresTransactionRunner {
-    query<R extends QueryResultRow = any>(
+    query<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<{ rows: R[]; rowCount?: number | null }>;
-    queryDirect?<R extends QueryResultRow = any>(
+    queryDirect?<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<{ rows: R[]; rowCount?: number | null }>;

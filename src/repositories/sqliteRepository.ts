@@ -733,7 +733,7 @@ function mapRowToEntry(row: CheckpointRow): CheckpointEntry {
     return {
         id: row.checkpoint_id,
         session_id: row.session_id,
-        checkpoint_type: row.checkpoint_type as any,
+        checkpoint_type: row.checkpoint_type as CheckpointEntry["checkpoint_type"],
         ...(row.tool_name ? { tool_name: row.tool_name } : {}),
         ...(row.status ? { status: row.status } : {}),
         content: row.content,
@@ -830,7 +830,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         projectId?: string
     ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
-        const entry = record as any;
+        const entry = record as Partial<CheckpointEntry> & { checkpoint_id?: string; payload?: unknown };
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
         const sessionCap = getMaxCheckpointsPerSession();
         const tenantCap = getMaxCheckpointsPerTenant();
@@ -905,7 +905,7 @@ export class SqliteCausalTraceRepository implements ICausalTraceRepository {
         } = options;
 
         let whereClause = `WHERE tenant_id = ? AND project_id = ? AND session_id = ?`;
-        const params: any[] = [tid, pid, session_id];
+        const params: unknown[] = [tid, pid, session_id];
 
         if (checkpoint_type) {
             whereClause += ` AND checkpoint_type = ?`;
@@ -1137,7 +1137,18 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                           `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`
                       )
                       .all()
-        ) as any[];
+        ) as {
+            id: string;
+            tenant_id: string;
+            key_hash: string;
+            prefix: string;
+            name: string;
+            is_active: number | boolean;
+            expires_at: string | null;
+            scopes_json: string | null;
+            created_at: string;
+            last_used_at: string | null;
+        }[];
         return rows.map((r) => ({
             id: r.id,
             tenant_id: r.tenant_id,
@@ -1241,7 +1252,18 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     getTenant(tenant_id: string): ControlPlaneTenantRecord | null {
         try {
-            const row = db.prepare("SELECT * FROM tenants WHERE tenant_id = ?").get(tenant_id) as any;
+            const row = db.prepare("SELECT * FROM tenants WHERE tenant_id = ?").get(tenant_id) as
+                | {
+                      tenant_id: string;
+                      name: string;
+                      plan: ControlPlaneTenantRecord["plan"];
+                      monthly_quota: number;
+                      status: ControlPlaneTenantRecord["status"];
+                      created_at: string;
+                      notes: string | null;
+                      email: string | null;
+                  }
+                | undefined;
             if (!row) return null;
             return {
                 tenant_id: row.tenant_id,
@@ -1260,7 +1282,16 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
 
     listTenants(): ControlPlaneTenantRecord[] {
         try {
-            const rows = db.prepare("SELECT * FROM tenants ORDER BY created_at DESC").all() as any[];
+            const rows = db.prepare("SELECT * FROM tenants ORDER BY created_at DESC").all() as {
+                tenant_id: string;
+                name: string;
+                plan: ControlPlaneTenantRecord["plan"];
+                monthly_quota: number;
+                status: ControlPlaneTenantRecord["status"];
+                created_at: string;
+                notes: string | null;
+                email: string | null;
+            }[];
             return rows.map((row) => ({
                 tenant_id: row.tenant_id,
                 name: row.name,
@@ -1623,7 +1654,15 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                           .prepare("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC")
                           .all(tenant_id)
                     : db.prepare("SELECT * FROM webhooks ORDER BY created_at DESC").all()
-            ) as any[];
+            ) as {
+                id: string;
+                tenant_id: string;
+                url: string;
+                secret: string;
+                events_json: string;
+                is_active: number | boolean;
+                created_at: string;
+            }[];
             return rows.map((r) => ({
                 id: r.id,
                 tenant_id: r.tenant_id,
@@ -1683,7 +1722,17 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
                     : db
                           .prepare("SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT ?")
                           .all(safeLimit)
-            ) as any[];
+            ) as {
+                id: string;
+                webhook_id: string;
+                tenant_id: string;
+                event: string;
+                status_code: number | null;
+                success: number | boolean;
+                attempt: number;
+                error_message: string | null;
+                delivered_at: string;
+            }[];
             return rows.map((r) => ({
                 id: r.id,
                 webhook_id: r.webhook_id,

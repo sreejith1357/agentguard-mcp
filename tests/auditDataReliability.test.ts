@@ -1809,7 +1809,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         let auditSeq = 0;
 
         const concurrentPgPool: PgQueryExecutor = {
-            async query(text: string, values?: unknown[]) {
+            async query(text: string, _values?: unknown[]) {
                 const sql = text.trim();
                 if (sql === "SELECT 1") return { rows: [{ ok: 1 }], rowCount: 1 };
                 if (sql.includes("FROM admin_audit_logs") && sql.includes("ORDER BY")) {

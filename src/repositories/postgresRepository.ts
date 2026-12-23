@@ -79,7 +79,7 @@ interface PgTimedCacheEntry<T> {
 }
 
 export interface PgClientExecutor {
-    query<R extends QueryResultRow = any>(
+    query<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
@@ -88,7 +88,7 @@ export interface PgClientExecutor {
 
 /** Minimal structural interface compatible with `pg.Pool` (and test mocks). */
 export interface PgQueryExecutor {
-    query<R extends QueryResultRow = any>(
+    query<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<QueryResult<R> | { rows: R[]; rowCount?: number | null }>;
@@ -770,14 +770,14 @@ export class PostgresConnectionPool {
         }
     }
 
-    async queryDirect<R extends QueryResultRow = any>(
+    async queryDirect<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<{ rows: R[]; rowCount?: number | null }> {
         return this.pool.query<R>(text, values);
     }
 
-    async query<R extends QueryResultRow = any>(
+    async query<R extends QueryResultRow = Record<string, unknown>>(
         text: string,
         values?: unknown[]
     ): Promise<{ rows: R[]; rowCount?: number | null }> {
@@ -1812,7 +1812,7 @@ function mapPgRowToEntry(row: PgCheckpointRow): CheckpointEntry {
     return {
         id: row.checkpoint_id,
         session_id: row.session_id,
-        checkpoint_type: row.checkpoint_type as any,
+        checkpoint_type: row.checkpoint_type as CheckpointEntry["checkpoint_type"],
         ...(row.tool_name ? { tool_name: row.tool_name } : {}),
         ...(row.status ? { status: row.status } : {}),
         content: row.content,
@@ -1834,7 +1834,7 @@ export class PostgresCausalTraceRepository implements ICausalTraceRepository {
         projectId?: string
     ): Promise<void> {
         const { tenant_id: tid, project_id: pid } = resolveTenantScope(tenantId, projectId);
-        const entry = record as any;
+        const entry = record as Partial<CheckpointEntry> & { checkpoint_id?: string; payload?: unknown };
         const checkpointId = entry.id || entry.checkpoint_id || crypto.randomUUID();
 
         const count = await this.countRecords(sessionId, tid, pid);
@@ -2179,12 +2179,12 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     async listApiKeys(tenant_id?: string): Promise<ControlPlaneApiKeyRow[]> {
         const res =
             tenant_id && tenant_id !== "all"
-                ? await this.pool.query<any>(
+                ? await this.pool.query<ControlPlaneApiKeyRow & { is_active: boolean | number }>(
                       `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
                       [tenant_id]
                   )
-                : await this.pool.query<any>(
+                : await this.pool.query<ControlPlaneApiKeyRow & { is_active: boolean | number }>(
                       `SELECT id, tenant_id, key_hash, prefix, name, is_active, expires_at, scopes_json, created_at, last_used_at
                        FROM api_keys ORDER BY created_at DESC`
                   );
@@ -2223,7 +2223,16 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         email: string | null;
         notes: string | null;
     }): Promise<ControlPlaneTenantRecord> {
-        const res = await this.pool.query<any>(
+        const res = await this.pool.query<{
+            tenant_id: string;
+            name: string;
+            plan: ControlPlaneTenantRecord["plan"];
+            monthly_quota: string | number;
+            status: ControlPlaneTenantRecord["status"];
+            created_at: string;
+            notes: string | null;
+            email: string | null;
+        }>(
             `INSERT INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at, email, notes)
              VALUES ($1, $2, $3, $4, 'active', $5, $6, $7)
              ON CONFLICT (tenant_id) DO UPDATE SET
@@ -2266,7 +2275,16 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
             email: string | null;
         }
     ): Promise<ControlPlaneTenantRecord | null> {
-        const res = await this.pool.query<any>(
+        const res = await this.pool.query<{
+            tenant_id: string;
+            name: string;
+            plan: ControlPlaneTenantRecord["plan"];
+            monthly_quota: string | number;
+            status: ControlPlaneTenantRecord["status"];
+            created_at: string;
+            notes: string | null;
+            email: string | null;
+        }>(
             `UPDATE tenants
              SET status = $1, plan = $2, monthly_quota = $3, notes = $4, email = $5
              WHERE tenant_id = $6
@@ -2312,7 +2330,16 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
 
     async getTenant(tenant_id: string): Promise<ControlPlaneTenantRecord | null> {
         try {
-            const res = await this.pool.query<any>(`SELECT * FROM tenants WHERE tenant_id = $1`, [tenant_id]);
+            const res = await this.pool.query<{
+                tenant_id: string;
+                name: string;
+                plan: ControlPlaneTenantRecord["plan"];
+                monthly_quota: string | number;
+                status: ControlPlaneTenantRecord["status"];
+                created_at: string;
+                notes: string | null;
+                email: string | null;
+            }>(`SELECT * FROM tenants WHERE tenant_id = $1`, [tenant_id]);
             const row = res.rows[0];
             if (!row) return null;
             return {
@@ -2332,7 +2359,16 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
 
     async listTenants(): Promise<ControlPlaneTenantRecord[]> {
         try {
-            const res = await this.pool.query<any>(`SELECT * FROM tenants ORDER BY created_at DESC`);
+            const res = await this.pool.query<{
+                tenant_id: string;
+                name: string;
+                plan: ControlPlaneTenantRecord["plan"];
+                monthly_quota: string | number;
+                status: ControlPlaneTenantRecord["status"];
+                created_at: string;
+                notes: string | null;
+                email: string | null;
+            }>(`SELECT * FROM tenants ORDER BY created_at DESC`);
             return res.rows.map((row) => ({
                 tenant_id: row.tenant_id,
                 name: row.name,
@@ -2503,7 +2539,15 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         const rawParams = isAll ? [month_key] : [tenant_id, month_key];
 
         try {
-            const rollupSummaryRes = await this.pool.query<any>(
+            const rollupSummaryRes = await this.pool.query<
+                Record<string, string | number | null | undefined> & {
+                    total_calls: string | number;
+                    failed_calls: string | number;
+                    total_response_ms: string | number;
+                    first_hour: string | null;
+                    last_hour: string | null;
+                }
+            >(
                 `SELECT
                     COALESCE(SUM(calls), 0)::int AS total_calls,
                     COALESCE(SUM(errors), 0)::int AS failed_calls,
@@ -2665,11 +2709,13 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         try {
             const res =
                 tenant_id && tenant_id !== "all"
-                    ? await this.pool.query<any>(
+                    ? await this.pool.query<ControlPlaneWebhookRow & { is_active: boolean | number }>(
                           `SELECT * FROM webhooks WHERE tenant_id = $1 ORDER BY created_at DESC`,
                           [tenant_id]
                       )
-                    : await this.pool.query<any>(`SELECT * FROM webhooks ORDER BY created_at DESC`);
+                    : await this.pool.query<ControlPlaneWebhookRow & { is_active: boolean | number }>(
+                          `SELECT * FROM webhooks ORDER BY created_at DESC`
+                      );
             return res.rows.map((r) => ({
                 id: r.id,
                 tenant_id: r.tenant_id,
@@ -2723,14 +2769,21 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         try {
             const res =
                 tenant_id && tenant_id !== "all"
-                    ? await this.pool.query<any>(
+                    ? await this.pool.query<
+                          ControlPlaneWebhookDelivery & {
+                              success: boolean | number;
+                              attempt: string | number;
+                          }
+                      >(
                           `SELECT * FROM webhook_deliveries WHERE tenant_id = $1 ORDER BY delivered_at DESC LIMIT $2`,
                           [tenant_id, safeLimit]
                       )
-                    : await this.pool.query<any>(
-                          `SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT $1`,
-                          [safeLimit]
-                      );
+                    : await this.pool.query<
+                          ControlPlaneWebhookDelivery & {
+                              success: boolean | number;
+                              attempt: string | number;
+                          }
+                      >(`SELECT * FROM webhook_deliveries ORDER BY delivered_at DESC LIMIT $1`, [safeLimit]);
             return res.rows.map((r) => ({
                 id: r.id,
                 webhook_id: r.webhook_id,
