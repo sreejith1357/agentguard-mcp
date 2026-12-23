@@ -39,6 +39,7 @@ import { getBaselineStatsAsync } from "./utils/metricStore.js";
 import {
     assertDistinctAuthKeys,
     authenticateRequestAsync,
+    ensureTenantProjectAllowedAsync,
     getTenantContext,
     isAllowedLocalHostHeader,
     isAllowedLocalOriginHeader,
@@ -705,7 +706,23 @@ async function enforceMcpAuth(req: Request, res: Response, next: NextFunction): 
             return;
         }
         if (result.identity) {
-            (req as any).tenantIdentity = result.identity;
+            const projCheck = await ensureTenantProjectAllowedAsync(
+                result.identity.tenant_id,
+                result.identity.project_id || "default-project"
+            );
+            if (!projCheck.allowed) {
+                res.status(403).json({
+                    error: "PROJECT_CAP_REACHED",
+                    message: `Tenant "${result.identity.tenant_id}" has reached MAX_PROJECTS_PER_TENANT (${projCheck.limit}).`,
+                    limit: projCheck.limit,
+                    count: projCheck.count,
+                    timestamp: new Date().toISOString(),
+                });
+                return;
+            }
+            (req as any).tenantIdentity = result.credentialId
+                ? { ...result.identity, credentialId: result.credentialId }
+                : result.identity;
         }
         if (result.credentialId) {
             (req as any).credentialId = result.credentialId;
@@ -982,11 +999,18 @@ app.post("/messages", enforceMcpAuth, async (req: Request, res: Response) => {
 // Admin Endpoints & Standalone Admin Console (/admin)
 // ---------------------------------------------------------------------------
 
+const adminRateLimitStore = new MemoryStore();
+
+export async function resetAdminRateLimiter(): Promise<void> {
+    await adminRateLimitStore.resetAll();
+}
+
 const adminRateLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 120,
+    limit: () => parseEnvInt("ADMIN_RATE_LIMIT_PER_MIN", 120, 1, 100_000),
     standardHeaders: true,
     legacyHeaders: false,
+    store: adminRateLimitStore,
     message: { error: "TOO_MANY_REQUESTS", message: "Admin rate limit exceeded. Please wait 1 minute." },
 });
 
@@ -1046,7 +1070,7 @@ app.get("/admin/app.js", (req: Request, res: Response) => {
     res.sendFile(path.resolve(__dirname, "..", "public", "admin.js"));
 });
 
-app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
+app.get("/admin", (req: Request, res: Response) => {
     const adminConfigured = Boolean(process.env.AGENTGUARD_ADMIN_KEY?.trim());
     if (!adminConfigured && !isDevLocalhostAllowed(req)) {
         res.status(401).json({
@@ -1058,19 +1082,15 @@ app.get("/admin", (req: Request, res: Response, next: NextFunction) => {
         return;
     }
 
-    if (req.headers.accept?.includes("text/html") || !req.headers.authorization) {
-        const adminPath = path.resolve(__dirname, "..", "public", "admin.html");
-        res.setHeader(
-            "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; connect-src 'self'; img-src 'self' data:;"
-        );
-        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-        res.setHeader("Pragma", "no-cache");
-        res.setHeader("Expires", "0");
-        res.sendFile(adminPath);
-        return;
-    }
-    next();
+    const adminPath = path.resolve(__dirname, "..", "public", "admin.html");
+    res.setHeader(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; connect-src 'self'; img-src 'self' data:;"
+    );
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.sendFile(adminPath);
 });
 
 function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
@@ -1808,6 +1828,7 @@ export async function startHttpMode(): Promise<void> {
                 console.log("[AgentGuard] Server closed. Goodbye.");
                 process.exit(exitCode);
             });
+            httpServer.closeIdleConnections?.();
         };
 
         if (drainGraceMs > 0) {

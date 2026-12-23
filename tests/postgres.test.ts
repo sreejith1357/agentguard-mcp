@@ -740,4 +740,83 @@ describe("PostgreSQL Repository Implementation", () => {
             factory.setBackend("sqlite");
         }
     });
+
+    it("rate_limit_buckets has no FK on tenants and supports __proto: protocol rows without FK conflicts", async () => {
+        const fs = await import("node:fs");
+        const pgRepoSrc = fs.readFileSync("src/repositories/postgresRepository.ts", "utf8");
+
+        // 1. Verify DDL in Postgres schema has NO REFERENCES tenants FK on rate_limit_buckets
+        const ddlMatch = pgRepoSrc.match(/CREATE TABLE IF NOT EXISTS rate_limit_buckets\s*\(([\s\S]*?)\);/i);
+        assert.ok(ddlMatch, "Expected rate_limit_buckets DDL in postgresRepository.ts");
+        assert.doesNotMatch(
+            ddlMatch[1],
+            /REFERENCES\s+tenants/i,
+            "rate_limit_buckets.tenant_id must not have a REFERENCES tenants FK (stores __proto:<tenant_id> keys)"
+        );
+        assert.doesNotMatch(
+            pgRepoSrc,
+            /ALTER TABLE\s+rate_limit_buckets[\s\S]{0,200}FOREIGN KEY|ADD CONSTRAINT[\s\S]{0,120}rate_limit_buckets[\s\S]{0,120}REFERENCES/i,
+            "No migration may attach a tenants FK onto rate_limit_buckets"
+        );
+
+        // 2. Simulate strict Postgres FK enforcement on FK tables while executing __proto: protocol RPM + cascade delete
+        const buckets = new Map<string, { window_start: number; count: number }>();
+        const knownTenants = new Set<string>(); // empty -> '__proto:pg-proto' is NOT in tenants!
+        const fkEnforcingExec: PgQueryExecutor = {
+            async query<T extends import("pg").QueryResultRow = any>(
+                text: string,
+                values: unknown[] = []
+            ): Promise<import("pg").QueryResult<T>> {
+                if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    const [tid, win, units, limit] = values as [string, number, number, number];
+                    // If rate_limit_buckets had an FK to tenants, inserting __proto:<tid> would throw 23503!
+                    const cur = buckets.get(tid)?.window_start === win ? buckets.get(tid)!.count : 0;
+                    if (cur + units > limit) return { rows: [], rowCount: 0 };
+                    buckets.set(tid, { window_start: win, count: cur + units });
+                    return { rows: [{ count: cur + units }], rowCount: 1 };
+                }
+                if (text.includes("INSERT INTO tenant_monthly_quotas")) {
+                    const [tid] = values as [string];
+                    if (!knownTenants.has(tid)) {
+                        const fkErr = new Error("insert or update on table violates foreign key constraint");
+                        (fkErr as any).code = "23503";
+                        throw fkErr;
+                    }
+                }
+                if (text.includes("DELETE FROM rate_limit_buckets WHERE tenant_id IN")) {
+                    const [t1, t2, prefix] = values as [string, string, string];
+                    const likePrefix = prefix.replace(/%$/, "");
+                    for (const k of [...buckets.keys()]) {
+                        if (k === t1 || k === t2 || k.startsWith(likePrefix)) {
+                            buckets.delete(k);
+                        }
+                    }
+                    return { rows: [], rowCount: 1 };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+
+        const pool = new PostgresConnectionPool("postgres://mock:5432/db", 5, fkEnforcingExec);
+        (pool as any).connected = true;
+        const factory = RepositoryFactory.getInstance();
+        const { checkTenantProtocolRateLimitAsync, clearRateLimitState } =
+            await import("../src/utils/rateLimiter.js");
+        const { PostgresControlPlaneRepository } = await import("../src/repositories/postgresRepository.js");
+
+        factory.setBackend("postgres", pool);
+        clearRateLimitState();
+        try {
+            const protoRes = await checkTenantProtocolRateLimitAsync("pg-proto-missing-row", 2);
+            assert.equal(protoRes.allowed, true);
+            assert.equal(buckets.has("__proto:pg-proto-missing-row"), true);
+            assert.equal(buckets.get("__proto:pg-proto-missing-row")?.count, 2);
+
+            const cpRepo = new PostgresControlPlaneRepository(pool);
+            await cpRepo.deleteTenantCascade("pg-proto-missing-row");
+            assert.equal(buckets.has("__proto:pg-proto-missing-row"), false);
+        } finally {
+            factory.setBackend("sqlite");
+        }
+    });
 });

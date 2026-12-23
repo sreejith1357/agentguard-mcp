@@ -69,14 +69,14 @@ jobs:
       - name: Run unit & integration suite with coverage thresholds (Node 22)
         run: >
           AGENTGUARD_DB_PATH=/tmp/agentguard-cov.db
-          node scripts/run-tests-with-min.mjs --min 150
+          node scripts/run-tests-with-min.mjs --min 180
           --experimental-test-coverage
           --test-coverage-exclude="dist/**"
           --test-coverage-exclude="tests/**"
           --test-coverage-lines=80
           --test-coverage-branches=70
           --test-coverage-functions=75
-          "tests/**/*.test.ts"
+          "tests/*.test.ts"
 
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
@@ -121,12 +121,161 @@ jobs:
       - name: TypeScript build
         run: npm run build
 
-      - name: Run full test suite against PostgreSQL backend
+      - name: Run fast unit & integration suite against PostgreSQL backend
         env:
           STORAGE_BACKEND: postgres
           DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
           AGENTGUARD_DB_PATH: /tmp/agentguard-pg-cov.db
-        run: node scripts/run-tests-with-min.mjs --min 150 "tests/**/*.test.ts"
+        run: node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
+
+  adversarial-sqlite:
+    name: Adversarial Suite (Packed Tarball + SQLite + Strict npm install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and build package
+        run: |
+          npm ci
+          npm run build
+
+      - name: Pack npm tarball and run adversarial suite against SQLite
+        env:
+          STORAGE_BACKEND: sqlite
+          AGENTGUARD_ADVERSARIAL_STRICT_INSTALL: "true"
+          ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-sqlite-results.jsonl
+        run: |
+          rm -f /tmp/adversarial-sqlite-results.jsonl
+          mkdir -p /tmp/adv-pack
+          TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
+          export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm run test:adversarial
+
+      - name: Report adversarial harness mode and per-suite results (SQLite)
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/adversarial-sqlite-results.jsonl";
+            if (!fs.existsSync(p)) {
+              console.log("No adversarial JSONL results recorded.");
+              process.exit(0);
+            }
+            const rows = fs.readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+            const modes = [...new Set(rows.map((r) => `${r.installMode}:${r.storageBackend}`))];
+            const by = {};
+            for (const r of rows) {
+              by[r.suite] ??= { total: 0, pass: 0, fail: 0 };
+              by[r.suite].total += 1;
+              by[r.suite][r.status === "PASS" ? "pass" : "fail"] += 1;
+            }
+            const summary = {
+              modes,
+              total: rows.length,
+              pass: rows.filter((r) => r.status === "PASS").length,
+              fail: rows.filter((r) => r.status === "FAIL").length,
+              by,
+            };
+            console.log(JSON.stringify(summary, null, 2));
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `### Adversarial SQLite Summary\n- Harness mode(s): \`${modes.join(", ")}\`\n- Total checks: ${summary.total}, Pass: ${summary.pass}, Fail: ${summary.fail}\n`
+              );
+            }
+          '
+
+  adversarial-postgres:
+    name: Adversarial Suite (Packed Tarball + PostgreSQL 16 + Strict npm install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentguard_ci_password
+          POSTGRES_DB: agentguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and build package
+        run: |
+          npm ci
+          npm run build
+
+      - name: Pack npm tarball and run adversarial suite against PostgreSQL 16
+        env:
+          STORAGE_BACKEND: postgres
+          DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
+          AGENTGUARD_ADVERSARIAL_STRICT_INSTALL: "true"
+          ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-postgres-results.jsonl
+        run: |
+          rm -f /tmp/adversarial-postgres-results.jsonl
+          mkdir -p /tmp/adv-pack
+          TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
+          export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm run test:adversarial:pg
+
+      - name: Report adversarial harness mode and per-suite results
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/adversarial-postgres-results.jsonl";
+            if (!fs.existsSync(p)) {
+              console.log("No adversarial JSONL results recorded.");
+              process.exit(0);
+            }
+            const rows = fs.readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+            const modes = [...new Set(rows.map((r) => `${r.installMode}:${r.storageBackend}`))];
+            const by = {};
+            for (const r of rows) {
+              by[r.suite] ??= { total: 0, pass: 0, fail: 0 };
+              by[r.suite].total += 1;
+              by[r.suite][r.status === "PASS" ? "pass" : "fail"] += 1;
+            }
+            const summary = {
+              modes,
+              total: rows.length,
+              pass: rows.filter((r) => r.status === "PASS").length,
+              fail: rows.filter((r) => r.status === "FAIL").length,
+              by,
+            };
+            console.log(JSON.stringify(summary, null, 2));
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `### Adversarial PostgreSQL Summary\n- Harness mode(s): \`${modes.join(", ")}\`\n- Total checks: ${summary.total}, Pass: ${summary.pass}, Fail: ${summary.fail}\n`
+              );
+            }
+          '
 
   real-client-e2e:
     name: Real-Client E2E (Packed Tarball + npx + SDK)

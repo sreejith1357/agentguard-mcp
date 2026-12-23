@@ -23,7 +23,7 @@ import {
 import { parseEnvInt } from "../utils/validation.js";
 import type { CircuitState } from "../types/index.js";
 import { getTenantContext } from "../utils/auth.js";
-import { logAdminActionAsync } from "../utils/auditLogger.js";
+import { consumeResetCircuitAuditSlot, logAdminActionAsync } from "../utils/auditLogger.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 
 function getCircuitThresholds() {
@@ -288,11 +288,15 @@ export function circuitBreakerTools(server: McpServer): void {
                 }
 
                 const ctx = getTenantContext();
-                await logAdminActionAsync({
-                    action: "RESET_CIRCUIT",
-                    tenant_id: ctx.tenant_id,
-                    details: `Reset circuit breaker '${tool_name}' (${ctx.tenant_id}/${ctx.project_id}) from ${res.previousState} to CLOSED (reset_counters=${reset_counters})${reason ? `; reason: ${reason}` : ""}`,
-                });
+                const stateChanged = res.previousState !== "CLOSED";
+                if (stateChanged && consumeResetCircuitAuditSlot(ctx.tenant_id)) {
+                    const credId = ctx.credentialId || "unknown";
+                    await logAdminActionAsync({
+                        action: "RESET_CIRCUIT",
+                        tenant_id: ctx.tenant_id,
+                        details: `Reset circuit breaker '${tool_name}' (${ctx.tenant_id}/${ctx.project_id}, credential_id=${credId}) from ${res.previousState} to CLOSED (reset_counters=${reset_counters})${reason ? `; reason: ${reason}` : ""}`,
+                    });
+                }
 
                 return buildResponse({
                     tool_name,

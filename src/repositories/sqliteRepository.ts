@@ -1574,6 +1574,31 @@ export class SqliteControlPlaneRepository implements IControlPlaneRepository {
         }
     }
 
+    listDistinctProjectsForTenant(tenant_id: string, limit: number = 51): string[] {
+        const clamped = Math.min(Math.max(limit, 1), 10_000);
+        try {
+            const rows = db
+                .prepare(
+                    `
+                SELECT project_id FROM (
+                    SELECT DISTINCT project_id FROM circuit_breakers WHERE tenant_id = ?
+                    UNION
+                    SELECT DISTINCT project_id FROM metric_baselines WHERE tenant_id = ?
+                    UNION
+                    SELECT DISTINCT project_id FROM session_checkpoints WHERE tenant_id = ?
+                    UNION
+                    SELECT DISTINCT project_id FROM call_logs WHERE tenant_id = ?
+                )
+                LIMIT ?
+            `
+                )
+                .all(tenant_id, tenant_id, tenant_id, tenant_id, clamped) as Array<{ project_id: string }>;
+            return rows.map((r) => r.project_id).filter(Boolean);
+        } catch {
+            return [];
+        }
+    }
+
     insertWebhook(record: {
         id: string;
         tenant_id: string;

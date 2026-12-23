@@ -2254,4 +2254,188 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             await sseReader.cancel().catch(() => {});
         }
     });
+
+    it("serves GET /admin HTML shell for any Accept header and configures ADMIN_RATE_LIMIT_PER_MIN (default 120)", async () => {
+        const prevAdminLimit = process.env.ADMIN_RATE_LIMIT_PER_MIN;
+        try {
+            process.env.ADMIN_RATE_LIMIT_PER_MIN = "3";
+            const { resetAdminRateLimiter } = (await import("../src/index.js")) as any;
+            await resetAdminRateLimiter?.();
+
+            const jsonAcceptNoAuth = await fetch(`${baseUrl}/admin`, {
+                headers: { Accept: "application/json" },
+            });
+            assert.equal(jsonAcceptNoAuth.status, 200);
+            assert.match(jsonAcceptNoAuth.headers.get("content-type") || "", /text\/html/i);
+
+            const jsonAcceptAdminKey = await fetch(`${baseUrl}/admin`, {
+                headers: {
+                    Accept: "application/json",
+                    Authorization: `Bearer ${ADMIN_KEY}`,
+                },
+            });
+            assert.equal(jsonAcceptAdminKey.status, 200);
+            assert.match(jsonAcceptAdminKey.headers.get("content-type") || "", /text\/html/i);
+
+            const jsonAcceptBadKey = await fetch(`${baseUrl}/admin`, {
+                headers: {
+                    Accept: "application/json",
+                    Authorization: "Bearer not-an-admin-key",
+                },
+            });
+            assert.equal(jsonAcceptBadKey.status, 200);
+
+            // 4th request to /admin in same minute exceeds ADMIN_RATE_LIMIT_PER_MIN=3 -> 429
+            const fourth = await fetch(`${baseUrl}/admin/health`, {
+                headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+            });
+            assert.equal(fourth.status, 429);
+        } finally {
+            if (prevAdminLimit === undefined) delete process.env.ADMIN_RATE_LIMIT_PER_MIN;
+            else process.env.ADMIN_RATE_LIMIT_PER_MIN = prevAdminLimit;
+            const mod = (await import("../src/index.js")) as any;
+            await mod.resetAdminRateLimiter?.();
+        }
+    });
+
+    it("rejects structured DB Bearer tenant mismatch with 401 and caps distinct projects per tenant at MAX_PROJECTS_PER_TENANT (default 50, PROJECT_CAP_REACHED) even under 10,000 random project_ids", async () => {
+        const tidA = `proj-cap-a-${Date.now()}`;
+        const tidB = `proj-cap-b-${Date.now()}`;
+        createTenant({ tenant_id: tidA, name: "Proj Cap A", plan: "team" });
+        createTenant({ tenant_id: tidB, name: "Proj Cap B", plan: "team" });
+        const keyA = createApiKey({ tenant_id: tidA, name: "proj-a-key" });
+
+        const sendMcp = async (token: string, body: unknown) => {
+            const res = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify(body),
+            });
+            return { status: res.status, raw: await res.text() };
+        };
+
+        // 1. Mismatched tenant segment in structured DB Bearer MUST return 401
+        const mismatchRes = await sendMcp(`${tidB}:proj1:production:${keyA.key}`, {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+        });
+        assert.equal(
+            mismatchRes.status,
+            401,
+            `Expected 401 when DB structured Bearer tenant differs (${tidB} vs ${tidA}), got ${mismatchRes.status}`
+        );
+
+        // 2. First 50 distinct project_ids succeed; 51st..10,000 random project_ids fail with PROJECT_CAP_REACHED
+        const prevRpm = process.env.TENANT_RPM_LIMIT;
+        const prevProtoRpm = process.env.PROTOCOL_RPM_LIMIT;
+        const prevMaxProj = process.env.MAX_PROJECTS_PER_TENANT;
+        process.env.TENANT_RPM_LIMIT = "100000";
+        process.env.PROTOCOL_RPM_LIMIT = "100000";
+        delete process.env.MAX_PROJECTS_PER_TENANT; // assert default = 50
+        try {
+            const admitted: string[] = [];
+            for (let i = 0; i < 50; i++) {
+                const pid = `proj_${i}`;
+                const r = await sendMcp(`${tidA}:${pid}:production:${keyA.key}`, {
+                    jsonrpc: "2.0",
+                    id: i,
+                    method: "tools/call",
+                    params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+                });
+                assert.equal(
+                    r.status,
+                    200,
+                    `Expected 200 for project #${i + 1} (${pid}), got ${r.status}: ${r.raw}`
+                );
+                admitted.push(pid);
+            }
+
+            // 51st project rejects with PROJECT_CAP_REACHED (403)
+            const overRes = await sendMcp(`${tidA}:proj_50_over:production:${keyA.key}`, {
+                jsonrpc: "2.0",
+                id: 50,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+            });
+            assert.equal(overRes.status, 403);
+            assert.match(overRes.raw, /PROJECT_CAP_REACHED/);
+
+            // Already-admitted project STILL works
+            const reuseRes = await sendMcp(`${tidA}:${admitted[0]}:production:${keyA.key}`, {
+                jsonrpc: "2.0",
+                id: 51,
+                method: "tools/call",
+                params: { name: "get_circuit_state", arguments: { tool_name: "x" } },
+            });
+            assert.equal(reuseRes.status, 200);
+
+            // 10,000 random project_id fuzz directly against ensureTenantProjectAllowedAsync
+            const authMod: any = await import("../src/utils/auth.js");
+            assert.equal(typeof authMod.ensureTenantProjectAllowedAsync, "function");
+            let blockedCount = 0;
+            for (let i = 0; i < 10_000; i++) {
+                const randProj = `rnd_${i}_${Math.random().toString(36).slice(2, 10)}`;
+                const ok = await authMod.ensureTenantProjectAllowedAsync(tidA, randProj);
+                if (!ok.allowed && ok.error === "PROJECT_CAP_REACHED") blockedCount += 1;
+            }
+            assert.equal(blockedCount, 10_000);
+            assert.equal(authMod.getTrackedProjectCountForTenant(tidA), 50);
+        } finally {
+            if (prevRpm === undefined) delete process.env.TENANT_RPM_LIMIT;
+            else process.env.TENANT_RPM_LIMIT = prevRpm;
+            if (prevProtoRpm === undefined) delete process.env.PROTOCOL_RPM_LIMIT;
+            else process.env.PROTOCOL_RPM_LIMIT = prevProtoRpm;
+            if (prevMaxProj === undefined) delete process.env.MAX_PROJECTS_PER_TENANT;
+            else process.env.MAX_PROJECTS_PER_TENANT = prevMaxProj;
+        }
+    });
+
+    it("enforces MAX_JSONRPC_BATCH_SIZE (default 100) before quota/RPM metering so rejected batches consume zero quota", async () => {
+        const tid = `batch-cap-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "Batch Cap Corp", plan: "free" });
+        const key = createApiKey({ tenant_id: tid, name: "batch-key" });
+        const curMonth = new Date().toISOString().slice(0, 7);
+
+        // Send 101-item and 1,000-item tools/call batches over /mcp
+        for (const count of [101, 1000]) {
+            const batch = Array.from({ length: count }, (_, idx) => ({
+                jsonrpc: "2.0",
+                id: idx,
+                method: "tools/call",
+                params: { name: "validate_tool_response", arguments: { data: { idx } } },
+            }));
+            const r = await fetch(`${baseUrl}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${key.key}`,
+                },
+                body: JSON.stringify(batch),
+            });
+            assert.equal(r.status, 400, `Expected 400 for ${count}-item batch`);
+            const body = await r.json();
+            assert.equal(body?.error?.data?.error, "BATCH_TOO_LARGE");
+        }
+
+        const qCount =
+            (
+                db
+                    .prepare("SELECT count FROM tenant_monthly_quotas WHERE tenant_id = ? AND month_key = ?")
+                    .get(tid, curMonth) as { count: number } | undefined
+            )?.count ?? 0;
+        const rpmCount =
+            (
+                db.prepare("SELECT count FROM rate_limit_buckets WHERE tenant_id = ?").get(tid) as
+                    { count: number } | undefined
+            )?.count ?? 0;
+        assert.equal(qCount, 0, `Oversized batch must consume 0 monthly quota, got ${qCount}`);
+        assert.equal(rpmCount, 0, `Oversized batch must consume 0 RPM, got ${rpmCount}`);
+    });
 });

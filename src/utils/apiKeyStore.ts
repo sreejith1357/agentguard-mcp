@@ -293,10 +293,23 @@ function mapApiKeyRow(r: ControlPlaneApiKeyRow): ApiKeySummary {
     };
 }
 
+const tenantDeletionListeners: Array<(tenantId: string) => void> = [];
+
+export function registerTenantDeletionListener(cb: (tenantId: string) => void): void {
+    tenantDeletionListeners.push(cb);
+}
+
 function invalidateCachedKeysForTenant(tenant_id: string): void {
     for (const [hash, entry] of keyCache.entries()) {
         if (entry.data?.tenant_id === tenant_id) {
             keyCache.delete(hash);
+        }
+    }
+    for (const cb of tenantDeletionListeners) {
+        try {
+            cb(tenant_id);
+        } catch {
+            /* non-fatal */
         }
     }
 }

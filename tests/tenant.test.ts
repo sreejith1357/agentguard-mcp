@@ -60,6 +60,7 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
                     project_id: "proj-x",
                     env: "production",
                     rate_limit: 10000,
+                    credentialId: res.credentialId,
                 });
             } finally {
                 if (prevOverride === undefined) delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;

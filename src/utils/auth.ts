@@ -13,7 +13,14 @@
 import type { Request } from "express";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { verifyApiKey, verifyApiKeyAsync, type ValidatedKeyContext } from "./apiKeyStore.js";
+import {
+    registerTenantDeletionListener,
+    verifyApiKey,
+    verifyApiKeyAsync,
+    type ValidatedKeyContext,
+} from "./apiKeyStore.js";
+import { getControlPlaneRepository } from "../repositories/factory.js";
+import { parseEnvInt } from "./validation.js";
 
 export interface TenantIdentity {
     tenant_id: string;
@@ -23,6 +30,8 @@ export interface TenantIdentity {
     plan?: string;
     monthly_quota?: number;
     scopes?: string[];
+    /** Non-secret identifier of the credential used to authenticate this request. */
+    credentialId?: string;
     /** True when HTTP ingress already checked scopes/rate-limit/quota for this request. */
     httpIngressChecked?: boolean;
     /** Counter incremented by per-tool governance wrapper to prevent duplicate call logs. */
@@ -208,6 +217,7 @@ export function getTenantContext(): TenantIdentity {
         project_id: process.env.AGENTGUARD_STDIO_PROJECT_ID?.trim() || "default-project",
         env: process.env.NODE_ENV === "production" ? "production" : "development",
         rate_limit: 10000,
+        credentialId: "stdio",
         ...(stdioScopes && stdioScopes.length > 0 ? { scopes: stdioScopes } : {}),
     };
 }
@@ -256,9 +266,16 @@ function finishTokenAuth(
     dbKeyCtx: ValidatedKeyContext | null
 ): AuthResult {
     if (dbKeyCtx) {
+        if (customTenantId !== null && customTenantId !== dbKeyCtx.tenant_id) {
+            return {
+                authenticated: false,
+                error: "Tenant segment in structured Bearer token does not match API key tenant.",
+            };
+        }
+        const credentialId = `db:${dbKeyCtx.key_id}`;
         return {
             authenticated: true,
-            credentialId: `db:${dbKeyCtx.key_id}`,
+            credentialId,
             identity: {
                 tenant_id: dbKeyCtx.tenant_id,
                 project_id: customProjectId,
@@ -266,6 +283,7 @@ function finishTokenAuth(
                 rate_limit: dbKeyCtx.monthly_quota,
                 plan: dbKeyCtx.plan,
                 monthly_quota: dbKeyCtx.monthly_quota,
+                credentialId,
                 ...(dbKeyCtx.scopes !== null ? { scopes: dbKeyCtx.scopes } : {}),
             },
         };
@@ -277,14 +295,16 @@ function finishTokenAuth(
         const resolvedProjectId = allowTenantOverride ? customProjectId : "default-project";
         const resolvedEnv = allowTenantOverride ? customEnv : "production";
         const keyDigest = crypto.createHash("sha256").update(tokenKey).digest("hex");
+        const credentialId = `env:${keyDigest}`;
         return {
             authenticated: true,
-            credentialId: `env:${keyDigest}`,
+            credentialId,
             identity: {
                 tenant_id: resolvedTenantId,
                 project_id: resolvedProjectId,
                 env: resolvedEnv,
                 rate_limit: 10000,
+                credentialId,
             },
         };
     }
@@ -368,6 +388,7 @@ export function authenticateRequest(req: Request): AuthResult {
                     project_id: "default-project",
                     env: "development",
                     rate_limit: 10000,
+                    credentialId: "dev:open",
                 },
             };
         }
@@ -411,6 +432,7 @@ export async function authenticateRequestAsync(req: Request): Promise<AuthResult
                     project_id: "default-project",
                     env: "development",
                     rate_limit: 10000,
+                    credentialId: "dev:open",
                 },
             };
         }
@@ -467,3 +489,92 @@ export function verifyAdminKey(authHeader?: string, req?: Request): boolean {
 
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// Bounded Per-Tenant Project Capacity Tracking (`MAX_PROJECTS_PER_TENANT`)
+// ---------------------------------------------------------------------------
+
+const MAX_PROJECT_CACHE_TENANTS = 10_000;
+const tenantProjectsCache = new Map<string, Set<string>>();
+const tenantProjectsInFlight = new Map<string, Promise<Set<string>>>();
+
+function setBoundedTenantProjects(tenantId: string, projects: Set<string>): void {
+    if (tenantProjectsCache.has(tenantId)) {
+        tenantProjectsCache.delete(tenantId);
+    } else if (tenantProjectsCache.size >= MAX_PROJECT_CACHE_TENANTS) {
+        const oldest = tenantProjectsCache.keys().next().value;
+        if (oldest !== undefined) tenantProjectsCache.delete(oldest);
+    }
+    tenantProjectsCache.set(tenantId, projects);
+}
+
+async function getOrLoadTenantProjects(tenantId: string, maxProjects: number): Promise<Set<string>> {
+    const cached = tenantProjectsCache.get(tenantId);
+    if (cached) {
+        // Maintain LRU freshness on warm lookup
+        setBoundedTenantProjects(tenantId, cached);
+        return cached;
+    }
+
+    const inFlight = tenantProjectsInFlight.get(tenantId);
+    if (inFlight) {
+        return await inFlight;
+    }
+
+    const loader = (async () => {
+        try {
+            const repo = getControlPlaneRepository();
+            const existing = repo.listDistinctProjectsForTenant
+                ? await repo.listDistinctProjectsForTenant(tenantId, maxProjects + 1)
+                : [];
+            const set = new Set<string>(existing.slice(0, maxProjects));
+            setBoundedTenantProjects(tenantId, set);
+            return set;
+        } finally {
+            tenantProjectsInFlight.delete(tenantId);
+        }
+    })();
+
+    tenantProjectsInFlight.set(tenantId, loader);
+    return await loader;
+}
+
+/**
+ * Enforces `MAX_PROJECTS_PER_TENANT` (default `50`) for `(tenant_id, project_id)` without
+ * allowing attacker-controlled random `project_id`s to grow memory or DB cardinality beyond the cap.
+ */
+export async function ensureTenantProjectAllowedAsync(
+    tenantId: string,
+    projectId: string
+): Promise<{ allowed: boolean; error?: "PROJECT_CAP_REACHED"; count: number; limit: number }> {
+    const maxProjects = parseEnvInt("MAX_PROJECTS_PER_TENANT", 50, 1, 10_000);
+    const cleanProject = projectId.trim() || "default-project";
+    const projects = await getOrLoadTenantProjects(tenantId, maxProjects);
+
+    if (projects.has(cleanProject)) {
+        return { allowed: true, count: projects.size, limit: maxProjects };
+    }
+    if (projects.size >= maxProjects) {
+        return { allowed: false, error: "PROJECT_CAP_REACHED", count: projects.size, limit: maxProjects };
+    }
+    projects.add(cleanProject);
+    return { allowed: true, count: projects.size, limit: maxProjects };
+}
+
+export function getTrackedProjectCountForTenant(tenantId: string): number {
+    return tenantProjectsCache.get(tenantId)?.size ?? 0;
+}
+
+export function invalidateTenantProjectCache(tenantId?: string): void {
+    if (tenantId) {
+        tenantProjectsCache.delete(tenantId);
+        tenantProjectsInFlight.delete(tenantId);
+    } else {
+        tenantProjectsCache.clear();
+        tenantProjectsInFlight.clear();
+    }
+}
+
+registerTenantDeletionListener((tid) => {
+    invalidateTenantProjectCache(tid);
+});

@@ -37,7 +37,7 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         else process.env.CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS = origHalfOpenTimeout;
     });
 
-    function createToolCaller() {
+    function createToolCaller(tenant: typeof TEST_TENANT & { credentialId?: string } = TEST_TENANT) {
         const handlers = new Map<string, (args: any) => Promise<any>>();
         const mockServer = {
             registerTool(name: string, _schema: any, fn: (args: any) => Promise<any>) {
@@ -46,7 +46,7 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         } as unknown as McpServer;
         circuitBreakerTools(mockServer);
         return async (name: string, args: any) =>
-            tenantContextStorage.run(TEST_TENANT, async () => {
+            tenantContextStorage.run(tenant, async () => {
                 const res = await handlers.get(name)!(args);
                 return JSON.parse(res.content[0].text);
             });
@@ -252,4 +252,113 @@ describe("Circuit Breaker State Machine & Configuration", () => {
             const readme = fs.readFileSync("README.md", "utf8");
             assert.match(readme, /check_cooldown.*false|read-only peek/i);
         }));
+
+    it("writes reset_circuit audit only on actual state changes, includes tenant_id and credentialId, and caps spam of 1,000 resets at <=10 rows/tenant/min", async () => {
+        const http = await import("node:http");
+        const { app } = await import("../src/index.js");
+        const { createTenant, createApiKey } = await import("../src/utils/apiKeyStore.js");
+        const dbMod: any = await import("../src/db/schema.js");
+        const db = dbMod.default?.default ?? dbMod.default;
+
+        const tid = `cb-spam-${Date.now()}`;
+        createTenant({ tenant_id: tid, name: "CB Audit Spam Corp", plan: "team" });
+        db.prepare("UPDATE tenants SET monthly_quota = 10000 WHERE tenant_id = ?").run(tid);
+        const keyRecord = createApiKey({ tenant_id: tid, name: "cb-spam-key" });
+
+        // 1. Over real HTTP /mcp auth, resetting a CLOSED circuit must NOT write RESET_CIRCUIT audit log;
+        //    resetting an OPEN circuit MUST record both tenant_id and credentialId (`db:${keyRecord.id}`).
+        const server = http.createServer(app);
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as any).port;
+        const callHttpTool = async (name: string, args: Record<string, unknown>) => {
+            const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json, text/event-stream",
+                    Authorization: `Bearer ${keyRecord.key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/call",
+                    params: { name, arguments: args },
+                }),
+            });
+            assert.equal(res.status, 200);
+            const raw = await res.text();
+            const dataLine = raw.split(/\r?\n/).find((l) => l.startsWith("data:"));
+            const jsonLine = dataLine ? dataLine.slice(5).trim() : raw;
+            const body = JSON.parse(jsonLine);
+            return JSON.parse(body.result.content[0].text);
+        };
+
+        try {
+            const httpTool = `http_cb_${Date.now()}`;
+            await callHttpTool("report_tool_result", { tool_name: httpTool, success: true });
+            const noopReset = await callHttpTool("reset_circuit", {
+                tool_name: httpTool,
+                reason: "already closed",
+            });
+            assert.equal(noopReset.reset, true);
+            assert.equal(noopReset.previous_state, "CLOSED");
+
+            const afterNoop = db
+                .prepare(
+                    "SELECT COUNT(*) as cnt FROM admin_audit_logs WHERE action = 'RESET_CIRCUIT' AND tenant_id = ?"
+                )
+                .get(tid) as { cnt: number };
+            assert.equal(afterNoop.cnt, 0, "CLOSED -> CLOSED reset_circuit must not write audit rows");
+
+            await upsertCircuitAsync(
+                httpTool,
+                { state: "OPEN", opened_at: new Date().toISOString() },
+                tid,
+                "default-project"
+            );
+            await callHttpTool("reset_circuit", { tool_name: httpTool, reason: "real trip" });
+
+            const openRow = db
+                .prepare(
+                    "SELECT tenant_id, details FROM admin_audit_logs WHERE action = 'RESET_CIRCUIT' AND tenant_id = ? ORDER BY rowid DESC LIMIT 1"
+                )
+                .get(tid) as { tenant_id: string; details: string } | undefined;
+            assert.ok(openRow, "OPEN -> CLOSED reset_circuit must write an audit row");
+            assert.equal(openRow.tenant_id, tid);
+            assert.ok(
+                openRow.details.includes(`db:${keyRecord.id}`),
+                `Expected audit details to include credential id db:${keyRecord.id}, got: ${openRow.details}`
+            );
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+
+        // 2. Spam 1,000 OPEN -> CLOSED transitions for the same tenant within one minute -> at most 10 rows total
+        const spamTid = `cb-1k-${Date.now()}`;
+        createTenant({ tenant_id: spamTid, name: "CB 1k Spam Corp", plan: "team" });
+        const spamTenant = { ...TEST_TENANT, tenant_id: spamTid, credentialId: "db:spam-cred-1" };
+        const callSpam = createToolCaller(spamTenant);
+        const spamTool = `spam_tool_${Date.now()}`;
+        for (let i = 0; i < 1000; i++) {
+            await upsertCircuitAsync(
+                spamTool,
+                { state: "OPEN", failure_count: 5, opened_at: new Date().toISOString() },
+                spamTenant.tenant_id,
+                spamTenant.project_id
+            );
+            await callSpam("reset_circuit", { tool_name: spamTool, reason: `spam-${i}` });
+        }
+
+        const spamRows = db
+            .prepare(
+                "SELECT tenant_id, details FROM admin_audit_logs WHERE action = 'RESET_CIRCUIT' AND tenant_id = ?"
+            )
+            .all(spamTenant.tenant_id) as Array<{ tenant_id: string; details: string }>;
+        assert.equal(
+            spamRows.length,
+            10,
+            `Expected exactly 10 capped RESET_CIRCUIT audit rows for 1,000 spam resets, got ${spamRows.length}`
+        );
+        assert.ok(spamRows.every((r) => r.tenant_id === spamTid && r.details.includes("db:spam-cred-1")));
+    });
 });

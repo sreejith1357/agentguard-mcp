@@ -2624,6 +2624,28 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
         }
     }
 
+    async listDistinctProjectsForTenant(tenant_id: string, limit: number = 51): Promise<string[]> {
+        const clamped = Math.min(Math.max(limit, 1), 10_000);
+        try {
+            const res = await this.pool.query<{ project_id: string }>(
+                `SELECT project_id FROM (
+                    SELECT DISTINCT project_id FROM circuit_breakers WHERE tenant_id = $1
+                    UNION
+                    SELECT DISTINCT project_id FROM metric_baselines WHERE tenant_id = $2
+                    UNION
+                    SELECT DISTINCT project_id FROM session_checkpoints WHERE tenant_id = $3
+                    UNION
+                    SELECT DISTINCT project_id FROM call_logs WHERE tenant_id = $4
+                ) AS proj_union
+                LIMIT $5`,
+                [tenant_id, tenant_id, tenant_id, tenant_id, clamped]
+            );
+            return res.rows.map((r) => r.project_id).filter(Boolean);
+        } catch {
+            return [];
+        }
+    }
+
     async insertWebhook(record: {
         id: string;
         tenant_id: string;

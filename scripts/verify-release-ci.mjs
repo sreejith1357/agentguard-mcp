@@ -16,6 +16,8 @@ export const DEFAULT_REQUIRED_CI_JOBS = [
     "Lint & Typecheck",
     "Test Matrix (Node 22)",
     "Full Suite (PostgreSQL 16)",
+    "Adversarial Suite (Packed Tarball + SQLite + Strict npm install)",
+    "Adversarial Suite (Packed Tarball + PostgreSQL 16 + Strict npm install)",
     "Real-Client E2E (Packed Tarball + npx + SDK)",
     "CodeQL SAST",
     "npm audit & CycloneDX SBOM",
@@ -33,7 +35,9 @@ export function evaluateCiRunStatus({ runs, jobsByRunId, requiredJobs = DEFAULT_
     const successfulRuns = (runs || []).filter((r) => r.conclusion === "success");
     if (successfulRuns.length === 0) {
         const statuses = (runs || []).map((r) => `${r.id}:${r.status}/${r.conclusion}`).join(", ") || "none";
-        throw new Error(`No completed successful CI workflow run found for tag commit (observed: ${statuses}).`);
+        throw new Error(
+            `No completed successful CI workflow run found for tag commit (observed: ${statuses}).`
+        );
     }
 
     const errors = [];
@@ -78,7 +82,9 @@ async function verifyReleaseTagAndCi(tag) {
     }
 
     const tagCommit = execFileSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8" }).trim();
-    execFileSync("git", ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"], { stdio: "inherit" });
+    execFileSync("git", ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"], {
+        stdio: "inherit",
+    });
 
     try {
         execFileSync("git", ["merge-base", "--is-ancestor", tagCommit, "refs/remotes/origin/main"], {

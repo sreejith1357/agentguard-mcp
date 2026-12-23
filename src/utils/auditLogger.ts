@@ -34,6 +34,43 @@ function buildAuditRecord(params: {
     };
 }
 
+export const RESET_CIRCUIT_AUDIT_MAX_PER_MIN = 10;
+const RESET_CIRCUIT_AUDIT_MAX_BUCKETS = 10_000;
+const resetCircuitAuditBuckets = new Map<string, { minuteBucket: number; count: number }>();
+
+/**
+ * Reserves one audit-log slot for a `RESET_CIRCUIT` state change under a per-tenant
+ * per-minute cap (max 10 rows/tenant/minute) so repeated circuit resets cannot flood the audit log.
+ */
+export function consumeResetCircuitAuditSlot(tenantId: string, nowMs: number = Date.now()): boolean {
+    const cleanTenant = tenantId.trim() || "unknown";
+    const minuteBucket = Math.floor(nowMs / 60_000);
+    const existing = resetCircuitAuditBuckets.get(cleanTenant);
+
+    if (existing && existing.minuteBucket === minuteBucket) {
+        if (existing.count >= RESET_CIRCUIT_AUDIT_MAX_PER_MIN) {
+            return false;
+        }
+        existing.count += 1;
+        return true;
+    }
+
+    if (resetCircuitAuditBuckets.size >= RESET_CIRCUIT_AUDIT_MAX_BUCKETS) {
+        for (const [k, v] of resetCircuitAuditBuckets.entries()) {
+            if (v.minuteBucket < minuteBucket) {
+                resetCircuitAuditBuckets.delete(k);
+            }
+        }
+        if (resetCircuitAuditBuckets.size >= RESET_CIRCUIT_AUDIT_MAX_BUCKETS) {
+            const oldest = resetCircuitAuditBuckets.keys().next().value;
+            if (oldest !== undefined) resetCircuitAuditBuckets.delete(oldest);
+        }
+    }
+
+    resetCircuitAuditBuckets.set(cleanTenant, { minuteBucket, count: 1 });
+    return true;
+}
+
 export async function logAdminActionAsync(params: {
     action: string;
     tenant_id?: string | null;

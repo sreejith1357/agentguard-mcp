@@ -44,15 +44,18 @@ jobs:
           npm run build
           npx --no-install tsc --noEmit --noUnusedLocals --noUnusedParameters
 
-      - name: Run full test suite (quoted glob, >=150 tests required)
-        run: AGENTGUARD_DB_PATH=/tmp/agentguard-release-test.db node scripts/run-tests-with-min.mjs --min 150 "tests/**/*.test.ts"
+      - name: Run unit & integration test suite (quoted glob, >=180 tests required)
+        run: AGENTGUARD_DB_PATH=/tmp/agentguard-release-test.db node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
 
-      - name: Pack exact npm release tarball and verify checksum
+      - name: Pack exact npm release tarball, verify checksum, real-client E2E & adversarial suite
+        env:
+          AGENTGUARD_ADVERSARIAL_STRICT_INSTALL: "true"
         run: |
           mkdir -p dist-npm
           TARBALL="$(npm pack --pack-destination dist-npm | tail -n 1)"
           sha256sum "dist-npm/${TARBALL}"
           node scripts/real-client-e2e.mjs --strict-npm-install --tarball "dist-npm/${TARBALL}"
+          AGENTGUARD_ADVERSARIAL_TARBALL="dist-npm/${TARBALL}" node scripts/run-tests-with-min.mjs --min 140 "tests/adversarial/*.test.ts"
 
       - name: Upload tested npm release tarball
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0

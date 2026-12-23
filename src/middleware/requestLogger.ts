@@ -16,7 +16,7 @@ import {
 } from "../utils/rateLimiter.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import { MissingTenantContextError, type TenantIdentity } from "../utils/auth.js";
-import { normalizeRegisteredToolName } from "../utils/validation.js";
+import { normalizeRegisteredToolName, parseEnvInt } from "../utils/validation.js";
 
 export interface ExtractedRpcBatch {
     items: any[];
@@ -117,15 +117,30 @@ export async function enforceHttpMcpGovernance(
     res: Response,
     tenantCtx?: TenantIdentity
 ): Promise<{ allowed: boolean; toolCallNames: string[] }> {
-    const { toolCallNames, protocolCount, requiredScopes } = extractRpcCalls(req.body);
     if (!tenantCtx?.tenant_id) {
         res.status(401).json({
             error: "MISSING_TENANT_CONTEXT",
             message: "Authenticated tenant context is required for HTTP MCP requests.",
             timestamp: new Date().toISOString(),
         });
-        return { allowed: false, toolCallNames };
+        return { allowed: false, toolCallNames: [] };
     }
+
+    const maxBatchSize = parseEnvInt("MAX_JSONRPC_BATCH_SIZE", 100, 1, 10_000);
+    if (Array.isArray(req.body) && req.body.length > maxBatchSize) {
+        res.status(400).json({
+            jsonrpc: "2.0",
+            error: {
+                code: -32600,
+                message: `Invalid Request: Batch must not exceed ${maxBatchSize} messages`,
+                data: { error: "BATCH_TOO_LARGE", max_batch_size: maxBatchSize },
+            },
+            id: null,
+        });
+        return { allowed: false, toolCallNames: [] };
+    }
+
+    const { toolCallNames, protocolCount, requiredScopes } = extractRpcCalls(req.body);
     const tenantId = tenantCtx.tenant_id;
 
     // 1. Enforce per-key scopes for every tools/call, resources/read ("resources"), and prompts/get ("prompts")

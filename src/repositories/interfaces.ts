@@ -388,6 +388,7 @@ export interface IControlPlaneRepository {
     deleteTenantCascade(tenant_id: string): Promise<boolean> | boolean;
     getTenant(tenant_id: string): Promise<ControlPlaneTenantRecord | null> | ControlPlaneTenantRecord | null;
     listTenants(): Promise<ControlPlaneTenantRecord[]> | ControlPlaneTenantRecord[];
+    listDistinctProjectsForTenant?(tenant_id: string, limit?: number): Promise<string[]> | string[];
 
     // Rate Limit Buckets
     consumeRateLimitUnit(

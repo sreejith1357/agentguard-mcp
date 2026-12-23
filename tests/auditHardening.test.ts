@@ -1055,8 +1055,18 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
         assert.match(
             String(pkg.scripts?.test || ""),
-            /"tests\/\*\*\/\*\.test\.ts"/,
-            "package.json test script must quote tests/**/*.test.ts"
+            /"tests\/\*\.test\.ts"/,
+            "package.json test script must quote tests/*.test.ts"
+        );
+        assert.match(
+            String(pkg.scripts?.["test:adversarial"] || ""),
+            /"tests\/adversarial\/\*\.test\.ts"/,
+            "package.json test:adversarial script must quote tests/adversarial/*.test.ts"
+        );
+        assert.match(
+            String(pkg.scripts?.["test:adversarial:pg"] || ""),
+            /"tests\/adversarial\/\*\.test\.ts"/,
+            "package.json test:adversarial:pg script must quote tests/adversarial/*.test.ts"
         );
 
         for (const wfPath of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
@@ -1077,16 +1087,21 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                     `${wfPath} action ${actionRef} must include a version comment (# vX.Y.Z)`
                 );
             }
-            assert.match(content, /"tests\/\*\*\/\*\.test\.ts"/, `${wfPath} must quote "tests/**/*.test.ts"`);
+            assert.match(content, /"tests\/\*\.test\.ts"/, `${wfPath} must quote "tests/*.test.ts"`);
         }
 
         const ciYml = fs.readFileSync(".github/workflows/ci.yml", "utf8");
         assert.match(ciYml, /run-tests-with-min\.mjs/);
+        assert.match(ciYml, /adversarial-sqlite:/);
+        assert.match(ciYml, /adversarial-postgres:/);
+        assert.match(ciYml, /test:adversarial/);
+        assert.match(ciYml, /test:adversarial:pg/);
         assert.match(ciYml, /real-client-e2e:/);
         assert.match(ciYml, /real-client-e2e\.mjs\s+--strict-npm-install/);
 
         const releaseYml = fs.readFileSync(".github/workflows/release.yml", "utf8");
         assert.match(releaseYml, /run-tests-with-min\.mjs/);
+        assert.match(releaseYml, /"tests\/adversarial\/\*\.test\.ts"/);
         assert.match(releaseYml, /fetch-depth:\s*0/);
         assert.match(releaseYml, /verify-release-ci\.mjs/);
         assert.match(releaseYml, /npm pack --pack-destination/);
@@ -1111,8 +1126,20 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             "scripts/run-tests-with-min.mjs must exist"
         );
 
-        const { evaluateCiRunStatus, parseTestSummaryCount } =
+        const { DEFAULT_REQUIRED_CI_JOBS, evaluateCiRunStatus, parseTestSummaryCount } =
             await import("../scripts/verify-release-ci.mjs");
+        assert.ok(
+            DEFAULT_REQUIRED_CI_JOBS.includes(
+                "Adversarial Suite (Packed Tarball + SQLite + Strict npm install)"
+            ),
+            "Release CI gate must require adversarial SQLite job"
+        );
+        assert.ok(
+            DEFAULT_REQUIRED_CI_JOBS.includes(
+                "Adversarial Suite (Packed Tarball + PostgreSQL 16 + Strict npm install)"
+            ),
+            "Release CI gate must require adversarial PostgreSQL job"
+        );
         assert.equal(parseTestSummaryCount("ℹ tests 160\nℹ pass 160"), 160);
         assert.throws(
             () =>
@@ -2094,5 +2121,20 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             "Startup warning must not mention a non-production fallback"
         );
         assert.match(auditWarn, /remain unsigned/i);
+    });
+
+    it("enforces ESLint --max-warnings budget in package.json lint script and CI", () => {
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as {
+            scripts?: Record<string, string>;
+        };
+        const lintScript = pkg.scripts?.lint || "";
+        assert.match(
+            lintScript,
+            /eslint\s+[^\n]*--max-warnings(?:=|\s+)\d+/,
+            "package.json lint script must enforce --max-warnings"
+        );
+
+        const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+        assert.match(ci, /lint-and-typecheck:[\s\S]*npm run lint/, "CI must run npm run lint");
     });
 });

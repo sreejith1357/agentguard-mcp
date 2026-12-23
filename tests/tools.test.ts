@@ -1738,4 +1738,70 @@ describe("MCP Server End-to-End Integration", () => {
             else process.env.CALL_LOG_MODE = prevMode;
         }
     });
+
+    it("fails when any registered tool is missing from REGISTERED_TOOL_NAMES and documents scopes (*), failure classification, protocol limit, quota semantics, and KEK backup in CHANGELOG/UPGRADING", async () => {
+        const fs = await import("node:fs");
+        const { createMcpServer } = await import("../src/index.js");
+        const { REGISTERED_TOOL_NAMES } = await import("../src/utils/validation.js");
+
+        const mcp = createMcpServer() as unknown as { _registeredTools: Record<string, unknown> };
+        const registeredTools = Object.keys(mcp._registeredTools || {});
+        assert.ok(registeredTools.length > 0, "Expected registered tools on createMcpServer()");
+
+        const allowlist = new Set<string>(REGISTERED_TOOL_NAMES);
+        const assertSync = (names: string[]) => {
+            const missingFromAllowlist = names.filter((n) => !allowlist.has(n));
+            if (missingFromAllowlist.length > 0) {
+                throw new Error(
+                    `Registered tool(s) missing from REGISTERED_TOOL_NAMES: ${missingFromAllowlist.join(", ")}`
+                );
+            }
+            const nameSet = new Set(names);
+            const staleInAllowlist = [...allowlist].filter((n) => !nameSet.has(n));
+            if (staleInAllowlist.length > 0) {
+                throw new Error(`Stale tool(s) in REGISTERED_TOOL_NAMES: ${staleInAllowlist.join(", ")}`);
+            }
+        };
+
+        assertSync(registeredTools);
+        assert.throws(
+            () => assertSync([...registeredTools, "unlisted_extra_tool"]),
+            /missing from REGISTERED_TOOL_NAMES: unlisted_extra_tool/
+        );
+
+        const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+        const upgrading = fs.readFileSync("docs/UPGRADING.md", "utf8");
+        for (const [docName, content] of [
+            ["CHANGELOG.md", changelog],
+            ["docs/UPGRADING.md", upgrading],
+        ] as const) {
+            assert.match(content, /"\*"|wildcard/i, `${docName} must document "*" wildcard scope behavior`);
+            assert.match(
+                content,
+                /resources.*prompts|prompts.*resources/is,
+                `${docName} must document resources/prompts scopes`
+            );
+            assert.match(
+                content,
+                /TOOL_FAILURE_MARKER|failure classification/i,
+                `${docName} must document explicit failure classification`
+            );
+            assert.match(
+                content,
+                /unhealthy/i,
+                `${docName} must state unhealthy health_check is not a tool failure`
+            );
+            assert.match(content, /PROTOCOL_RPM_LIMIT/i, `${docName} must document PROTOCOL_RPM_LIMIT`);
+            assert.match(
+                content,
+                /tools\/call[\s\S]{0,160}quota/i,
+                `${docName} must document tools/call quota semantics`
+            );
+            assert.match(
+                content,
+                /back ?up[\s\S]{0,160}AGENTGUARD_WEBHOOK_KEK/i,
+                `${docName} must document backing up AGENTGUARD_WEBHOOK_KEK`
+            );
+        }
+    });
 });
