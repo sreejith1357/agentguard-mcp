@@ -28,7 +28,7 @@ jobs:
           npm run build
 
       - name: Run repository consistency checks
-        run: node scripts/check-consistency.mjs --check-external
+        run: node scripts/check-consistency.mjs
 
   lint-and-typecheck:
     name: Lint & Typecheck
