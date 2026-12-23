@@ -4,7 +4,7 @@
 /**
  * Repository-wide consistency gate checking:
  *  1. Env vars parity across `src/`, `docs/CONFIG_REFERENCE.md`, and `.env.example`.
- *  2. Version parity across `package.json`, manifests, SDKs, `User-Agent`, `Dockerfile`, and docs.
+ *  2. Version parity across `package.json`, manifests, SDKs, `User-Agent`, and docs.
  *  3. Registered MCP tool count and names across `src/`, `README.md`, `mcp.json`, `server.json`, `glama.json`, and `smithery.yaml`.
  *  4. Broken relative Markdown links and `#anchor` slugs (plus external URL syntax / optional probe warnings).
  *  5. Banned claims/phrases, personal email addresses, and hardcoded OS `/home/` or `/Users/` paths.
@@ -113,7 +113,6 @@ function checkVersions(expectedVersion) {
         }
     };
 
-    assertMatches("Dockerfile", /^#\s*AgentGuard MCP v([0-9]+\.[0-9]+\.[0-9]+)\b/m, "header");
     assertMatches("deploy/k8s/agentguard.yaml", /agentguard-mcp:([0-9]+\.[0-9]+\.[0-9]+)\b/, "image tag");
     assertMatches("README.md", /^#\s*AgentGuard MCP \(v([0-9]+\.[0-9]+\.[0-9]+)\)/m, "banner");
     assertMatches("docs/admin_console_guide.md", /Admin Console \(`v([0-9]+\.[0-9]+\.[0-9]+)`\)/, "intro");

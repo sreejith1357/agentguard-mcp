@@ -3,9 +3,13 @@
 .gitignore
 node_modules
 dist
+dist-npm/
 coverage/
-data
+data/
 data/*.jsonl
+backups/
+REVIEW_PACK_*
+sbom*.json
 .env
 *.env.local
 .DS_Store

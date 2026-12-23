@@ -1,6 +1,12 @@
 node_modules/
 dist/
+dist-npm/
+coverage/
+data/
 data/*.jsonl
+backups/
+REVIEW_PACK_*
+sbom*.json
 .env
 *.env.local
 *.env.*.local

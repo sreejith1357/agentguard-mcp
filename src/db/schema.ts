@@ -13,8 +13,8 @@
  */
 
 import Database from "better-sqlite3";
-import path from "path";
-import fs from "fs";
+import path from "node:path";
+import fs from "node:fs";
 import { runSqliteMigrations, type SqliteMigration } from "./migrations.js";
 import { hasWebhookEncryptionKey, migrateWebhookSecretsSqlite } from "../utils/webhookCrypto.js";
 import { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } from "../utils/auditHash.js";
