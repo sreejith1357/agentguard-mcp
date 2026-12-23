@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agentguard": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:AGENTGUARD_API_KEY}"
+      }
+    }
+  }
+}

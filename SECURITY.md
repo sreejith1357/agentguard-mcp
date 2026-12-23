@@ -4,10 +4,19 @@
 
 Only the current release series receives security updates and vulnerability patches.
 
-| Version | Supported | Security Updates |
-| :--- | :--- | :--- |
-| `4.0.x` | Yes | Active maintenance & security fixes |
-| `< 4.0.0` | No | Unsupported — upgrade to `4.0.x` using [docs/UPGRADING.md](docs/UPGRADING.md) |
+| Version | Supported | Security Updates | Target Node.js |
+| :--- | :--- | :--- | :--- |
+| `4.0.x` | Yes | Active maintenance & security fixes | `>= 22` |
+| `< 4.0.0` | No | Unsupported — upgrade to `4.0.x` using [docs/UPGRADING.md](docs/UPGRADING.md) | EOL |
+
+## Known Limitations
+
+Operators should evaluate AgentGuard MCP with the following architectural boundaries clearly in mind:
+
+1. **Advisory Governance (Not an Inline Proxy)**: AgentGuard MCP exposes advisory MCP guardrail tools rather than an intercepting network or MCP proxy. A misbehaving or compromised agent can skip consulting AgentGuard or ignore returned verdicts unless an external orchestrator or gateway enforces decisions before downstream tool execution.
+2. **Signature-Based Injection & Pattern Detection**: `validate_tool_response` relies on deterministic signatures (regex signatures, delimiter heuristics, percent/base64 decoding, UTF-8 text capped at **256 KB** per call with `scan_truncated: true` beyond the cap) and bounded custom pattern rules (`re2` / `re2-wasm` or isolated `worker_threads` fallback with 5-rule / 100ms per-call budget). It is **not** a semantic ML prompt-injection classifier and will miss novel natural-language injections that do not match known patterns.
+3. **Single-Node SQLite Deployment**: When configured with SQLite (WAL mode), state (`tenant_monthly_quotas`, `rate_limit_buckets`, `circuit_breakers`, `session_checkpoints`, `admin_audit_logs`) lives in a single local filesystem database (`AGENTGUARD_DB_PATH`). Do **not** run multiple writer replicas against a shared SQLite file or network mount; horizontal multi-instance deployments must use `STORAGE_BACKEND=postgres` (`PostgreSQL 16+`).
+4. **No Built-In HA or Clustering**: AgentGuard MCP provides stateless HTTP/SSE worker processes backed by SQLite or PostgreSQL, not built-in consensus, automatic database failover, read-replica routing, or multi-region replication. High availability depends on your external PostgreSQL, load balancer, and backup infrastructure ([docs/RUNBOOK_BACKUP_RESTORE.md](docs/RUNBOOK_BACKUP_RESTORE.md)).
 
 ## Reporting a Vulnerability
 

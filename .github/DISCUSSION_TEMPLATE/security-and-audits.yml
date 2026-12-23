@@ -1,0 +1,16 @@
+name: Independent Security Review & Hardening Discussion
+description: Share public hardening feedback on SSRF, auth, crypto, or adversarial coverage (never post live vulnerabilities here)
+title: "[Hardening] "
+labels:
+  - security
+body:
+  - type: markdown
+    attributes:
+      value: "**Reminder:** If you found an exploitable vulnerability, STOP and use Security Advisories (per SECURITY.md) instead of posting publicly."
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Audit Area & Observation
+      description: Share threat-model review notes, adversarial test gaps, or cryptographic/architecture suggestions.
+    validations:
+      required: true

@@ -16,6 +16,8 @@ scratch/
 tests/
 load-test/
 docs/
+examples/
+deploy/
 sdk/
 *.md
 !README.md

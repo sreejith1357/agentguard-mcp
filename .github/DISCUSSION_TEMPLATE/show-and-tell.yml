@@ -1,0 +1,11 @@
+name: Show and Tell
+description: Share agent orchestrations, proxy wrappers, dashboards, or webhook workflows built with AgentGuard MCP
+title: "[Show & Tell] "
+body:
+  - type: textarea
+    id: showcase
+    attributes:
+      label: What Did You Build?
+      description: Share your setup, MCP host integration, or benchmarks.
+    validations:
+      required: true

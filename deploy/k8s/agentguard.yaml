@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentguard-mcp
+  labels:
+    app: agentguard-mcp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: agentguard-mcp
+  template:
+    metadata:
+      labels:
+        app: agentguard-mcp
+    spec:
+      terminationGracePeriodSeconds: 25
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: agentguard
+          image: sreejith1357/agentguard-mcp:4.0.0
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "3000"
+            - name: STORAGE_BACKEND
+              value: "postgres"
+            - name: SHUTDOWN_GRACE_MS
+              value: "5000"
+            - name: TRUST_PROXY
+              value: "1"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agentguard-secrets
+                  key: DATABASE_URL
+            - name: AGENTGUARD_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentguard-secrets
+                  key: AGENTGUARD_API_KEY
+            - name: AGENTGUARD_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentguard-secrets
+                  key: AGENTGUARD_ADMIN_KEY
+            - name: AGENTGUARD_WEBHOOK_KEK
+              valueFrom:
+                secretKeyRef:
+                  name: agentguard-secrets
+                  key: AGENTGUARD_WEBHOOK_KEK
+            - name: AGENTGUARD_AUDIT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentguard-secrets
+                  key: AGENTGUARD_AUDIT_KEY
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentguard-mcp
+spec:
+  selector:
+    app: agentguard-mcp
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

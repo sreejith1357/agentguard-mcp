@@ -1,0 +1,6 @@
+# Replace with your domain; ensure TRUST_PROXY=1 is set on the AgentGuard container.
+mcp.example.com {
+    reverse_proxy 127.0.0.1:3000 {
+        flush_interval -1
+    }
+}

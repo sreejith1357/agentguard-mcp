@@ -1,0 +1,18 @@
+name: Q&A and Troubleshooting
+description: Ask deployment, MCP transport, SQLite/Postgres, or SDK integration questions
+title: "[Q&A] "
+labels:
+  - question
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Describe what you are trying to do and include AgentGuard version, Node version, and storage backend (`sqlite` or `postgres`). Do NOT include secret keys or credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context / Sanitized Logs
+      description: Include relevant sanitized commands, config vars, or error output.
