@@ -174,9 +174,12 @@ jobs:
           ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-sqlite-results.jsonl
         run: |
           rm -f /tmp/adversarial-sqlite-results.jsonl
-          mkdir -p /tmp/adv-pack
+          rm -rf /tmp/adv-pack /tmp/adv-shared-sqlite
+          mkdir -p /tmp/adv-pack /tmp/adv-shared-sqlite
           TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
           export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm --prefix /tmp/adv-shared-sqlite install --no-save --no-audit --no-fund --no-update-notifier "$AGENTGUARD_ADVERSARIAL_TARBALL"
+          export AGENTGUARD_ADVERSARIAL_SHARED_INSTALL_DIR="/tmp/adv-shared-sqlite"
           npm run test:adversarial
 
       - name: Report adversarial harness mode and per-suite results (SQLite)
@@ -256,9 +259,12 @@ jobs:
           ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-postgres-results.jsonl
         run: |
           rm -f /tmp/adversarial-postgres-results.jsonl
-          mkdir -p /tmp/adv-pack
+          rm -rf /tmp/adv-pack /tmp/adv-shared-pg
+          mkdir -p /tmp/adv-pack /tmp/adv-shared-pg
           TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
           export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm --prefix /tmp/adv-shared-pg install --no-save --no-audit --no-fund --no-update-notifier "$AGENTGUARD_ADVERSARIAL_TARBALL"
+          export AGENTGUARD_ADVERSARIAL_SHARED_INSTALL_DIR="/tmp/adv-shared-pg"
           npm run test:adversarial:pg
 
       - name: Report adversarial harness mode and per-suite results

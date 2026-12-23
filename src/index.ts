@@ -543,17 +543,26 @@ app.use((req: Request, res: Response, next: NextFunction) => {
         return;
     }
     const configuredOrigin = process.env.CORS_ORIGIN?.trim();
-    const resolvedOrigin: cors.CorsOptions["origin"] = configuredOrigin
-        ? configuredOrigin === "*"
-            ? "*"
-            : configuredOrigin.includes(",")
-              ? configuredOrigin
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-              : configuredOrigin
-        : false;
-    cors({ origin: resolvedOrigin })(req, res, next);
+    if (!configuredOrigin || configuredOrigin.toLowerCase() === "false") {
+        cors({ origin: false })(req, res, next);
+        return;
+    }
+    const allowAllOrigins = configuredOrigin === "*";
+    const allowedOrigins = new Set(
+        configuredOrigin
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+    );
+    cors({
+        origin(requestOrigin, callback) {
+            if (!requestOrigin) {
+                callback(null, false);
+                return;
+            }
+            callback(null, allowAllOrigins || allowedOrigins.has(requestOrigin));
+        },
+    })(req, res, next);
 });
 app.use(morgan(":method :url :status :res[content-length] - :response-time ms [req-id: :req[x-request-id]]"));
 

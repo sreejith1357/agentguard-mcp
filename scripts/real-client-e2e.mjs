@@ -93,12 +93,17 @@ function installTarballInCleanDir(tmpDir, tarballPath) {
     try {
         execFileSync(
             "npm",
-            ["install", "--no-audit", "--no-fund", tarballPath],
+            ["install", "--no-audit", "--no-fund", "--no-update-notifier", tarballPath],
             {
                 cwd: tmpDir,
-                env: { ...process.env, npm_config_cache: tmpCache },
+                env: {
+                    ...process.env,
+                    npm_config_cache: tmpCache,
+                    npm_config_update_notifier: "false",
+                },
                 encoding: "utf8",
                 stdio: ["ignore", "pipe", "pipe"],
+                timeout: 120_000,
             }
         );
         return "npm-install";
@@ -112,6 +117,21 @@ function installTarballInCleanDir(tmpDir, tarballPath) {
         }
         seedOfflineInstallFromWorkspace(tmpDir, tarballPath);
         return "tarball-offline-seeded";
+    }
+}
+
+async function withTimeout(promise, ms, label) {
+    let timer;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms during: ${label}`)), ms);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }
 
@@ -222,17 +242,23 @@ export async function runRealClientE2e() {
             cwd: tmpDir,
             env: {
                 ...process.env,
+                npm_config_update_notifier: "false",
+                npm_config_yes: "true",
                 AGENTGUARD_DB_PATH: stdioDbPath,
                 AGENTGUARD_WEBHOOK_KEK: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                AGENTGUARD_AUDIT_KEY: "audit_e2e_secret_key_0123456789abcdef",
             },
             stderr: "pipe",
         });
+        stdioTransport.stderr?.on("data", () => {
+            // drain child stderr to avoid pipe backpressure stalls
+        });
         const stdioClient = new Client({ name: "real-e2e-stdio", version: "1.0.0" });
-        await stdioClient.connect(stdioTransport);
-        const stdioTools = await stdioClient.listTools();
+        await withTimeout(stdioClient.connect(stdioTransport), 30_000, "stdioClient.connect");
+        const stdioTools = await withTimeout(stdioClient.listTools(), 30_000, "stdioClient.listTools");
         assert.equal(stdioTools.tools.length, 12, `Expected 12 tools over stdio, got ${stdioTools.tools.length}`);
-        await runFourToolCalls(stdioClient, "stdio");
-        await stdioClient.close();
+        await withTimeout(runFourToolCalls(stdioClient, "stdio"), 30_000, "stdioClient.runFourToolCalls");
+        await withTimeout(stdioClient.close(), 15_000, "stdioClient.close");
 
         // Optional MCP Inspector CLI check when available in PATH
         let inspectorChecked = false;
@@ -265,6 +291,8 @@ export async function runRealClientE2e() {
             cwd: tmpDir,
             env: {
                 ...process.env,
+                npm_config_update_notifier: "false",
+                npm_config_yes: "true",
                 HOST: "127.0.0.1",
                 PORT: String(port),
                 AGENTGUARD_DB_PATH: httpDbPath,
@@ -274,6 +302,9 @@ export async function runRealClientE2e() {
                 AGENTGUARD_AUDIT_KEY: "audit_e2e_secret_key_0123456789abcdef",
             },
             stdio: ["ignore", "pipe", "pipe"],
+        });
+        httpProc.stdout?.on("data", () => {
+            // drain child stdout to avoid pipe backpressure stalls
         });
         httpProc.stderr.on("data", (chunk) => { stderrRef.buf += chunk.toString(); });
 
@@ -290,11 +321,11 @@ export async function runRealClientE2e() {
                 }
             );
             const httpClient = new Client({ name: "real-e2e-http", version: "1.0.0" });
-            await httpClient.connect(httpTransport);
-            const httpTools = await httpClient.listTools();
+            await withTimeout(httpClient.connect(httpTransport), 30_000, "httpClient.connect");
+            const httpTools = await withTimeout(httpClient.listTools(), 30_000, "httpClient.listTools");
             assert.equal(httpTools.tools.length, 12, `Expected 12 tools over Streamable HTTP, got ${httpTools.tools.length}`);
-            await runFourToolCalls(httpClient, "http");
-            await httpClient.close();
+            await withTimeout(runFourToolCalls(httpClient, "http"), 30_000, "httpClient.runFourToolCalls");
+            await withTimeout(httpClient.close(), 15_000, "httpClient.close");
         } finally {
             httpProc.kill("SIGTERM");
             await new Promise((resolve) => {

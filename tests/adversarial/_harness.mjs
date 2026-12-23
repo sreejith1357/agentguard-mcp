@@ -116,29 +116,50 @@ export function createInstalledEnv() {
 
     const strictInstall =
         process.env.AGENTGUARD_ADVERSARIAL_STRICT_INSTALL === "true" || process.env.CI === "true";
+    const sharedInstallDir = process.env.AGENTGUARD_ADVERSARIAL_SHARED_INSTALL_DIR?.trim();
 
     let installMode = "npm-install";
-    try {
-        execFileSync("npm", ["install", "--no-audit", "--no-fund", tarballPath], {
-            cwd: cleanDir,
-            env: { ...process.env, npm_config_cache: npmCache },
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
+    if (
+        sharedInstallDir &&
+        fs.existsSync(path.join(sharedInstallDir, "node_modules", "agentguard-mcp-server"))
+    ) {
+        fs.cpSync(path.join(sharedInstallDir, "node_modules"), path.join(cleanDir, "node_modules"), {
+            recursive: true,
+            verbatimSymlinks: true,
         });
-    } catch (err) {
-        if (strictInstall) {
-            throw err;
+        installMode = "npm-install-shared";
+    } else {
+        try {
+            execFileSync(
+                "npm",
+                ["install", "--no-audit", "--no-fund", "--no-update-notifier", tarballPath],
+                {
+                    cwd: cleanDir,
+                    env: {
+                        ...process.env,
+                        npm_config_cache: npmCache,
+                        npm_config_update_notifier: "false",
+                    },
+                    encoding: "utf8",
+                    stdio: ["ignore", "pipe", "pipe"],
+                    timeout: 120_000,
+                }
+            );
+        } catch (err) {
+            if (strictInstall) {
+                throw err;
+            }
+            const msg = `${err?.message || ""}\n${err?.stderr || ""}`;
+            if (
+                !/ENOTFOUND|EAI_AGAIN|ECONN|ENET|ETIMEDOUT|ENOTCACHED|EROFS|E403|403 Forbidden|network|cache/i.test(
+                    msg
+                )
+            ) {
+                throw err;
+            }
+            seedOfflineInstallFromRepo(cleanDir, tarballPath);
+            installMode = "tarball-offline-seeded";
         }
-        const msg = `${err?.message || ""}\n${err?.stderr || ""}`;
-        if (
-            !/ENOTFOUND|EAI_AGAIN|ECONN|ENET|ETIMEDOUT|ENOTCACHED|EROFS|E403|403 Forbidden|network|cache/i.test(
-                msg
-            )
-        ) {
-            throw err;
-        }
-        seedOfflineInstallFromRepo(cleanDir, tarballPath);
-        installMode = "tarball-offline-seeded";
     }
     lastInstallMode = installMode;
     if (!loggedInstallBanner) {

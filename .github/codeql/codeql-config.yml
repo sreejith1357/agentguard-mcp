@@ -2,3 +2,9 @@ name: "AgentGuard CodeQL Config"
 
 paths-ignore:
   - tests/**
+
+# AgentGuard does not store user passwords; SHA-256 is used strictly to index
+# high-entropy API keys and chain tamper-evident audit log entries.
+query-filters:
+  - exclude:
+      id: js/insufficient-password-hash
