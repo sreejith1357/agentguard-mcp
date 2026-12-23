@@ -819,4 +819,57 @@ describe("PostgreSQL Repository Implementation", () => {
             factory.setBackend("sqlite");
         }
     });
+
+    it("does not re-connect an active pg.PoolClient when running webhook secret migrations or rotations", async () => {
+        const { migrateWebhookSecretsPostgres, rotateWebhookSecretsPostgres, decryptWebhookSecret } =
+            await import("../src/utils/webhookCrypto.js");
+        const prevKek = process.env.AGENTGUARD_WEBHOOK_KEK;
+        const oldKek = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const newKek = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        process.env.AGENTGUARD_WEBHOOK_KEK = oldKek;
+
+        const storedRows = [{ id: "wh-pg-client-1", secret: "whsec_plain_pg_client_secret" }];
+        const activePoolClient = {
+            connect() {
+                throw new Error("Client has already been connected. You cannot reuse a client.");
+            },
+            release() {
+                // pg.PoolClient exposes release(); migrate/rotate must treat this as an already-open client
+            },
+            async query(text: string, values: unknown[] = []) {
+                if (text.includes("SELECT id, secret FROM webhooks")) {
+                    return {
+                        rows: storedRows.map((r) => ({ ...r })),
+                        rowCount: storedRows.length,
+                    };
+                }
+                if (text.includes("UPDATE webhooks SET secret = $1 WHERE id = $2")) {
+                    const row = storedRows.find((r) => r.id === values[1]);
+                    if (row) row.secret = String(values[0]);
+                    return { rows: [], rowCount: 1 };
+                }
+                return { rows: [], rowCount: 0 };
+            },
+        };
+
+        try {
+            const migrated = await migrateWebhookSecretsPostgres(activePoolClient);
+            assert.equal(migrated, 1);
+            assert.equal(storedRows[0].secret.startsWith("enc:v2:"), true);
+
+            const rotated = await rotateWebhookSecretsPostgres(activePoolClient, newKek, oldKek);
+            assert.equal(rotated, 1);
+            process.env.AGENTGUARD_WEBHOOK_KEK = newKek;
+            assert.equal(
+                decryptWebhookSecret(storedRows[0].secret, "wh-pg-client-1"),
+                "whsec_plain_pg_client_secret"
+            );
+        } finally {
+            if (prevKek === undefined) {
+                delete process.env.AGENTGUARD_WEBHOOK_KEK;
+            } else {
+                process.env.AGENTGUARD_WEBHOOK_KEK = prevKek;
+            }
+        }
+    });
 });

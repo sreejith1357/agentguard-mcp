@@ -117,6 +117,9 @@ describe("Real Server Process Release Verification", () => {
         assert.ok(scopedKey.startsWith("ag_live_realproc_"));
 
         const cleanEnv = { ...process.env };
+        cleanEnv.STORAGE_BACKEND = "sqlite";
+        delete cleanEnv.DATABASE_URL;
+        delete cleanEnv.POSTGRES_URL;
         cleanEnv.DOTENV_CONFIG_PATH = "/dev/null";
         cleanEnv.AGENTGUARD_ADMIN_KEY = "";
         cleanEnv.AGENTGUARD_DEV_MODE = "false";

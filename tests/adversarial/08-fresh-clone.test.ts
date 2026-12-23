@@ -68,11 +68,15 @@ describe(
                 const portA = await getFreePort();
                 const procA = spawn("npm", ["start"], {
                     cwd: cloneDir,
+                    detached: process.platform !== "win32",
                     env: { ...process.env, HOST: "127.0.0.1", PORT: String(portA) },
                     stdio: ["ignore", "pipe", "pipe"],
                 });
                 let stderrA = "";
-                procA.stderr.on("data", (d) => {
+                procA.stdout?.on("data", () => {
+                    /* drain stdout to avoid pipe backpressure */
+                });
+                procA.stderr?.on("data", (d) => {
                     stderrA += d.toString();
                 });
 
@@ -83,6 +87,7 @@ describe(
                     while (Date.now() < deadline && procA.exitCode === null) {
                         try {
                             const r = await fetch(`http://127.0.0.1:${portA}/readyz`);
+                            await r.body?.cancel().catch(() => {});
                             if (r.status === 200) {
                                 readyA = 200;
                                 break;
@@ -104,8 +109,43 @@ describe(
                     mcpA = m.status;
                     await m.text();
                 } finally {
-                    procA.kill("SIGTERM");
-                    await new Promise((r) => procA.once("close", r));
+                    const sendGroupSig = (sig: NodeJS.Signals) => {
+                        if (process.platform !== "win32" && typeof procA.pid === "number" && procA.pid > 0) {
+                            try {
+                                process.kill(-procA.pid, sig);
+                                return;
+                            } catch {
+                                /* group already exited */
+                            }
+                        }
+                        try {
+                            procA.kill(sig);
+                        } catch {
+                            /* ignore */
+                        }
+                    };
+                    if (procA.exitCode === null && procA.signalCode === null) {
+                        await new Promise<void>((resolve) => {
+                            let done = false;
+                            const finish = () => {
+                                if (done) return;
+                                done = true;
+                                resolve();
+                            };
+                            const timer = setTimeout(() => {
+                                sendGroupSig("SIGKILL");
+                                finish();
+                            }, 4000);
+                            timer.unref?.();
+                            procA.once("close", () => {
+                                clearTimeout(timer);
+                                finish();
+                            });
+                            sendGroupSig("SIGTERM");
+                        });
+                    }
+                    procA.stdout?.destroy();
+                    procA.stderr?.destroy();
                 }
 
                 const readmeText = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");

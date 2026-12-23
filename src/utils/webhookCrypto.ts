@@ -289,7 +289,7 @@ async function runPostgresSecretWork<T>(
     if (typeof exec.runInTransaction === "function") {
         return exec.runInTransaction(fn);
     }
-    if (typeof exec.connect === "function") {
+    if (typeof exec.connect === "function" && typeof (exec as { release?: unknown }).release !== "function") {
         const client = await exec.connect();
         try {
             await client.query("BEGIN");

@@ -120,6 +120,50 @@ function installTarballInCleanDir(tmpDir, tarballPath) {
     }
 }
 
+async function terminateChildTree(proc, timeoutMs = 3000) {
+    if (!proc) return;
+    const signalTarget = (sig) => {
+        if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+            try {
+                process.kill(-proc.pid, sig);
+                return;
+            } catch {
+                // process group may already be gone
+            }
+        }
+        try {
+            proc.kill(sig);
+        } catch {
+            // ignore
+        }
+    };
+
+    if (proc.exitCode === null && proc.signalCode === null) {
+        await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                resolve();
+            };
+            const killTimer = setTimeout(() => {
+                signalTarget("SIGKILL");
+                finish();
+            }, timeoutMs);
+            killTimer.unref?.();
+            proc.once("close", () => {
+                clearTimeout(killTimer);
+                finish();
+            });
+            signalTarget("SIGTERM");
+        });
+    }
+
+    proc.stdout?.destroy();
+    proc.stderr?.destroy();
+    proc.stdin?.destroy?.();
+}
+
 async function withTimeout(promise, ms, label) {
     let timer;
     try {
@@ -235,6 +279,7 @@ export async function runRealClientE2e() {
         const { StdioClientTransport } = stdioMod;
         const { StreamableHTTPClientTransport } = httpMod;
 
+        const runTag = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         // 1. Official SDK Client over Stdio (via npx bin entry `agentguard-mcp-server --stdio`)
         const stdioTransport = new StdioClientTransport({
             command: "npx",
@@ -257,8 +302,9 @@ export async function runRealClientE2e() {
         await withTimeout(stdioClient.connect(stdioTransport), 30_000, "stdioClient.connect");
         const stdioTools = await withTimeout(stdioClient.listTools(), 30_000, "stdioClient.listTools");
         assert.equal(stdioTools.tools.length, 12, `Expected 12 tools over stdio, got ${stdioTools.tools.length}`);
-        await withTimeout(runFourToolCalls(stdioClient, "stdio"), 30_000, "stdioClient.runFourToolCalls");
+        await withTimeout(runFourToolCalls(stdioClient, `stdio-${runTag}`), 30_000, "stdioClient.runFourToolCalls");
         await withTimeout(stdioClient.close(), 15_000, "stdioClient.close");
+        stdioTransport.stderr?.destroy?.();
 
         // Optional MCP Inspector CLI check when available in PATH
         let inspectorChecked = false;
@@ -289,6 +335,7 @@ export async function runRealClientE2e() {
         const stderrRef = { buf: "" };
         const httpProc = spawn("npx", ["--no-install", "agentguard-mcp"], {
             cwd: tmpDir,
+            detached: process.platform !== "win32",
             env: {
                 ...process.env,
                 npm_config_update_notifier: "false",
@@ -324,14 +371,10 @@ export async function runRealClientE2e() {
             await withTimeout(httpClient.connect(httpTransport), 30_000, "httpClient.connect");
             const httpTools = await withTimeout(httpClient.listTools(), 30_000, "httpClient.listTools");
             assert.equal(httpTools.tools.length, 12, `Expected 12 tools over Streamable HTTP, got ${httpTools.tools.length}`);
-            await withTimeout(runFourToolCalls(httpClient, "http"), 30_000, "httpClient.runFourToolCalls");
+            await withTimeout(runFourToolCalls(httpClient, `http-${runTag}`), 30_000, "httpClient.runFourToolCalls");
             await withTimeout(httpClient.close(), 15_000, "httpClient.close");
         } finally {
-            httpProc.kill("SIGTERM");
-            await new Promise((resolve) => {
-                httpProc.once("exit", resolve);
-                setTimeout(resolve, 3000);
-            });
+            await terminateChildTree(httpProc, 3000);
         }
 
         return {
