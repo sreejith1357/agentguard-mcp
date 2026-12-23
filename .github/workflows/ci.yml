@@ -333,6 +333,7 @@ jobs:
       - uses: github/codeql-action/init@51f77329afa6477de8c49fc9c7046c15b9a4e79d # v3.29.5
         with:
           languages: ${{ matrix.language }}
+          config-file: ./.github/codeql/codeql-config.yml
 
       - uses: github/codeql-action/autobuild@51f77329afa6477de8c49fc9c7046c15b9a4e79d # v3.29.5
 
@@ -421,7 +422,7 @@ jobs:
           tags: agentguard-mcp:ci
 
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: agentguard-mcp:ci
           format: table
@@ -444,7 +445,7 @@ jobs:
       - name: Generate .env and verify Compose persistence across restart
         run: |
           npm run init:env
-          docker compose -f deploy/docker-compose.yml up -d --build
+          docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
           node -e '
             (async () => {
               const fs = require("node:fs");
@@ -486,8 +487,8 @@ jobs:
               assert.equal(logRes.status, 200);
             })().catch((e) => { console.error(e); process.exit(1); });
           '
-          docker compose -f deploy/docker-compose.yml down
-          docker compose -f deploy/docker-compose.yml up -d
+          docker compose --env-file .env -f deploy/docker-compose.yml down
+          docker compose --env-file .env -f deploy/docker-compose.yml up -d
           node -e '
             (async () => {
               const fs = require("node:fs");
@@ -528,5 +529,5 @@ jobs:
       - name: Cleanup Compose stack
         if: always()
         run: |
-          docker compose -f deploy/docker-compose.yml down -v || true
+          docker compose --env-file .env -f deploy/docker-compose.yml down -v || true
           rm -f .env

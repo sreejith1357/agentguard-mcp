@@ -1892,9 +1892,15 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
         assert.match(ci, /init:env|scripts\/init-env\.mjs/);
-        assert.match(ci, /docker compose(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+up/);
+        assert.match(
+            ci,
+            /docker compose(?:\s+--env-file\s+\.env)?(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+up/
+        );
         assert.match(ci, /\/readyz/);
-        assert.match(ci, /docker compose(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+down/);
+        assert.match(
+            ci,
+            /docker compose(?:\s+--env-file\s+\.env)?(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+down/
+        );
     });
 
     it("agrees across schema.ts, docker-compose.yml, Dockerfile, and README on DB path resolution (AGENTGUARD_DB_PATH preferred over DB_PATH)", async () => {

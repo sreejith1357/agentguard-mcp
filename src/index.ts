@@ -1766,6 +1766,8 @@ export async function startHttpMode(): Promise<void> {
 
     const httpServer = app.listen(PORT, HOST, () => {
         const addr = httpServer.address();
+        const boundHost = addr && typeof addr === "object" && addr.address ? addr.address : "localhost";
+        const boundPort = addr && typeof addr === "object" && addr.port ? addr.port : 3000;
         if (addr && typeof addr === "object" && addr.address) {
             setServerListenHost(addr.address);
         }
@@ -1773,11 +1775,11 @@ export async function startHttpMode(): Promise<void> {
         console.log(`┌${"─".repeat(boxWidth - 2)}┐`);
         console.log(padLine(`     ${SERVER_NAME} v${SERVER_VERSION}`));
         console.log(`├${"─".repeat(boxWidth - 2)}┤`);
-        console.log(padLine(`Listening     : ${HOST}:${PORT}`));
-        console.log(padLine(`MCP endpoint  : http://localhost:${PORT}/mcp`));
-        console.log(padLine(`SSE endpoint  : http://localhost:${PORT}/sse`));
-        console.log(padLine(`Admin Console : http://localhost:${PORT}/admin`));
-        console.log(padLine(`Health check  : http://localhost:${PORT}/health`));
+        console.log(padLine(`Listening     : ${boundHost}:${boundPort}`));
+        console.log(padLine(`MCP endpoint  : http://localhost:${boundPort}/mcp`));
+        console.log(padLine(`SSE endpoint  : http://localhost:${boundPort}/sse`));
+        console.log(padLine(`Admin Console : http://localhost:${boundPort}/admin`));
+        console.log(padLine(`Health check  : http://localhost:${boundPort}/health`));
         console.log(`├${"─".repeat(boxWidth - 2)}┤`);
         console.log(padLine("Registered tools:"));
         REGISTERED_TOOLS.forEach((t) => console.log(padLine(`  • ${t}`)));

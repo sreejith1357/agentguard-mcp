@@ -1,0 +1,4 @@
+name: "AgentGuard CodeQL Config"
+
+paths-ignore:
+  - tests/**
