@@ -129,9 +129,24 @@ async function fetchData() {
       fetch(`${serverUrl}/admin/audit-logs`, { headers }).catch(() => null),
     ]);
 
-    if ([usageRes, tenantsRes, keysRes, circuitsRes, webhooksRes, auditRes].some(r => r && r.status === 401)) {
+    const responses = [usageRes, tenantsRes, keysRes, circuitsRes, webhooksRes, auditRes];
+    if (responses.some(r => r && r.status === 401)) {
       document.getElementById('authModal').classList.remove('hidden');
       indicator.textContent = '● Auth Required';
+      indicator.classList.remove('syncing');
+      return;
+    }
+
+    if (responses.every(r => r === null)) {
+      throw new Error('Server unreachable');
+    }
+
+    const failedResponses = responses.filter(r => r && !r.ok);
+    if (failedResponses.length > 0 && responses.every(r => !r || !r.ok)) {
+      const firstErr = failedResponses[0];
+      errorAlert.innerText = '⚠ Admin API returned HTTP ' + firstErr.status + (firstErr.statusText ? ' (' + firstErr.statusText + ')' : '') + '.';
+      errorAlert.classList.remove('hidden');
+      indicator.textContent = '● Error · HTTP ' + firstErr.status;
       indicator.classList.remove('syncing');
       return;
     }
@@ -269,7 +284,13 @@ async function fetchData() {
       renderAuditTable(allAuditCache);
     }
 
-    indicator.textContent = '● Live · ' + new Date().toLocaleTimeString();
+    if (failedResponses.length > 0) {
+      errorAlert.innerText = '⚠ Partial sync failure: HTTP ' + failedResponses.map(r => r.status).join(', ');
+      errorAlert.classList.remove('hidden');
+      indicator.textContent = '● Degraded · ' + new Date().toLocaleTimeString();
+    } else {
+      indicator.textContent = '● Live · ' + new Date().toLocaleTimeString();
+    }
     indicator.classList.remove('syncing');
 
   } catch (err) {
@@ -346,8 +367,10 @@ function renderKeysTable(list) {
   if (!tbody) return;
   if (list.length > 0) {
     tbody.innerHTML = list.map(k => {
-      const scopeBadge = Array.isArray(k.scopes) && k.scopes.length > 0
-        ? escapeHtml(k.scopes.join(', '))
+      const scopeBadge = Array.isArray(k.scopes)
+        ? (k.scopes.length > 0
+            ? escapeHtml(k.scopes.join(', '))
+            : '<span style="color:#f87171;">No access</span>')
         : '<span style="color:#64748b;">All tools</span>';
       const expiresCell = k.expires_at
         ? escapeHtml(k.expires_at.slice(0, 10))
@@ -399,7 +422,7 @@ document.addEventListener('click', (e) => {
   const action = btn.getAttribute('data-action');
   if (action === 'reset-circuit') {
     handleResetCircuit(
-      encodeURIComponent(btn.getAttribute('data-circuit') || ''),
+      btn.getAttribute('data-circuit') || '',
       btn.getAttribute('data-tenant') || 'default-tenant',
       btn.getAttribute('data-project') || 'default-project'
     );
@@ -621,7 +644,7 @@ async function handleRevokeKey(id) {
 
 async function handleResetCircuit(circuitName, tenantId, projectId) {
   try {
-    const res = await fetch(`${getServerUrl()}/admin/circuits/${circuitName}/reset`, {
+    const res = await fetch(`${getServerUrl()}/admin/circuits/${encodeURIComponent(circuitName)}/reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({

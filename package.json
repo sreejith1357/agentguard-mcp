@@ -61,6 +61,7 @@
     "init:env": "node scripts/init-env.mjs",
     "verify:action-pins": "node scripts/verify-action-pins.mjs",
     "demo": "node scripts/demo.mjs",
+    "ralph": "node scripts/ralph.mjs",
     "test": "node scripts/run-tests-with-min.mjs --min 180 \"tests/*.test.ts\"",
     "test:adversarial": "node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
     "test:adversarial:pg": "cross-env STORAGE_BACKEND=postgres node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
