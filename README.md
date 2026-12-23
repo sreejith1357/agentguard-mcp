@@ -12,7 +12,7 @@
 [![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg?style=flat-square)](Dockerfile)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
-[Quickstart](#60-second-quickstart) • [Demo](docs/DEMO.md) • [12 Tools](#the-12-mcp-tools) • [Architecture](#architecture) • [Threat Model](#threat-model-summary) • [Comparison](#comparison-with-alternatives) • [Security](SECURITY.md)
+[Quickstart](#60-second-quickstart) • [Docs](docs/README.md) • [12 Tools](#the-12-mcp-tools) • [Architecture](#architecture) • [Threat Model](#threat-model-summary) • [Comparison](#comparison-with-alternatives) • [Security](SECURITY.md)
 
 ---
 
@@ -26,7 +26,7 @@ AgentGuard MCP is a self-hosted Model Context Protocol server offering **advisor
 
 ## 60-Second Quickstart
 
-Requires **Node.js `>=22`**. Check out [docs/DEMO.md](docs/DEMO.md) or run `npm run demo` to watch a live loop-and-circuit trip with webhook delivery in under a minute.
+Requires **Node.js `>=22`**. Run `npm run demo` (described in [docs/README.md](docs/README.md)) to watch a live loop-and-circuit trip with webhook delivery in under a minute.
 
 > [!IMPORTANT]
 > **Fail-Closed Auth Defaults (v4.0.0)**:
@@ -63,7 +63,7 @@ docker run -p 3000:3000 --env-file .env sreejith1357/agentguard-mcp
 > - Running Option C without `.env` intentionally prints `[AgentGuard] WARNING` lines on `stderr` for unset `AGENTGUARD_WEBHOOK_KEK` / `AGENTGUARD_AUDIT_KEY`; use `npm run init:env` to silence them.
 > - `src/db/schema.ts` reads `AGENTGUARD_DB_PATH` (preferred) with fallback to `DB_PATH`, defaulting to `./agentguard.db` (or `/app/data/agentguard.db` in Docker Compose). Set `STORAGE_BACKEND=postgres` and `DATABASE_URL=...` for multi-instance PostgreSQL 16 deployments.
 > - `npm ci` and uncached `npx` require network registry connectivity when packages are not already cached locally.
-> - Try the 60-second end-to-end demo locally against dev mode: `npm run demo` ([docs/DEMO.md](docs/DEMO.md)).
+> - Try the 60-second end-to-end demo locally against dev mode: `npm run demo` (see [docs/README.md](docs/README.md)).
 
 ### MCP Client (`stdio`) Snippet
 
@@ -177,7 +177,7 @@ Use **AgentGuard MCP** when you want an open, self-hosted stateful guardrail ser
 AgentGuard MCP was developed with AI assistance and verified across multiple layers:
 - Fast unit and integration suite (`npm test` — `tests/*.test.ts`),
 - Static analysis and supply-chain checks (`eslint`, strict `tsc --noEmit --noUnusedLocals --noUnusedParameters`, Prettier, CodeQL, Gitleaks, CycloneDX SBOM, Trivy),
-- Packed-tarball black-box adversarial suite (`npm run test:adversarial` on SQLite and `npm run test:adversarial:pg` on PostgreSQL 16 in CI, covering SSRF corpora, auth matrices, cross-tenant fuzzing, 200-way quota races, crash recovery after `kill -9`, and multi-instance concurrency), summarized in [docs/ADVERSARIAL_RESULTS.md](docs/ADVERSARIAL_RESULTS.md).
+- Packed-tarball black-box adversarial suite (`npm run test:adversarial` on SQLite and `npm run test:adversarial:pg` on PostgreSQL 16 in CI, covering SSRF corpora, auth matrices, cross-tenant fuzzing, 200-way quota races, crash recovery after `kill -9`, and multi-instance concurrency), indexed in [docs/README.md](docs/README.md).
 
 **Call for Independent Security Review**: Automated suites and AI-assisted reviews are not a substitute for independent human scrutiny. If you audit the SSRF guard, authentication boundaries, cryptographic webhook/audit storage, or parser limits and find an edge case or bypass, please report it privately via [SECURITY.md](SECURITY.md) or share hardening feedback in GitHub Discussions.
 
@@ -186,5 +186,5 @@ AgentGuard MCP was developed with AI assistance and verified across multiple lay
 ## Ecosystem & License
 
 - **npm**: [`agentguard-mcp-server`](https://www.npmjs.com/package/agentguard-mcp-server) • **PyPI**: [`agentguard-mcp-sdk`](https://pypi.org/project/agentguard-mcp-sdk/) • **Metadata**: [`server.json`](server.json), [`mcp.json`](mcp.json), [`glama.json`](glama.json), [`smithery.yaml`](smithery.yaml)
-- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md), documentation index in [docs/README.md](docs/README.md), runnable integrations in [examples/](examples/), deployment manifests in [deploy/](deploy/), starter tasks in [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md), and [ROADMAP.md](ROADMAP.md).
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md), the documentation index in [docs/README.md](docs/README.md) (including starter issues and runbooks), runnable integrations in [examples/](examples/), deployment manifests in [deploy/](deploy/), and [ROADMAP.md](ROADMAP.md).
 - **License**: Apache License 2.0 ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Created by **Sreejith** ([@sreejith1357](https://github.com/sreejith1357)).

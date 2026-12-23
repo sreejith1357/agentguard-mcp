@@ -117,7 +117,11 @@ function checkVersions(expectedVersion) {
     assertMatches("README.md", /^#\s*AgentGuard MCP \(v([0-9]+\.[0-9]+\.[0-9]+)\)/m, "banner");
     assertMatches("docs/admin_console_guide.md", /Admin Console \(`v([0-9]+\.[0-9]+\.[0-9]+)`\)/, "intro");
     assertMatches("docs/ARCHITECTURE.md", /\(`v([0-9]+\.[0-9]+\.[0-9]+)`\)/, "header");
-    assertMatches("docs/ADVERSARIAL_RESULTS.md", /agentguard-mcp-server@([0-9]+\.[0-9]+\.[0-9]+)/, "title");
+    assertMatches(
+        "docs/maintainers/ADVERSARIAL_RESULTS.md",
+        /agentguard-mcp-server@([0-9]+\.[0-9]+\.[0-9]+)/,
+        "title"
+    );
     assertMatches("examples/README.md", /\(`v([0-9]+\.[0-9]+\.[0-9]+)`\)/, "intro");
     assertMatches(".env.example", /^#\s*AgentGuard MCP v([0-9]+\.[0-9]+\.[0-9]+)\b/m, "header");
     assertMatches("sdk/python/README.md", /\(`([0-9]+\.[0-9]+\.[0-9]+)`\)/, "tagline");
