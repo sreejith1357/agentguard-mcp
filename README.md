@@ -12,7 +12,7 @@
 [![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg?style=flat-square)](Dockerfile)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
-[Quickstart](#-60-second-quickstart) • [Demo](docs/DEMO.md) • [12 Tools](#-the-12-mcp-tools) • [Architecture](#-architecture) • [Threat Model](#-threat-model-summary) • [Comparison](#-comparison-with-alternatives) • [Security](SECURITY.md)
+[Quickstart](#60-second-quickstart) • [Demo](docs/DEMO.md) • [12 Tools](#the-12-mcp-tools) • [Architecture](#architecture) • [Threat Model](#threat-model-summary) • [Comparison](#comparison-with-alternatives) • [Security](SECURITY.md)
 
 ---
 

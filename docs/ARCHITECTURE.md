@@ -47,5 +47,5 @@ Caller (MCP Client / Proxy / Browser / Admin CLI)
 ## 3. Data Growth & Concurrency Guarantees
 
 - **Quota exactness**: Concurrent requests across processes execute atomic SQL `INSERT ... ON CONFLICT DO UPDATE WHERE count + excluded <= limit`, guaranteeing zero quota overshoot.
-- **Lineage & Loops**: `analyze_causality` queries recursive CTEs scoped by `(tenant_id, project_id, session_id)` with cycle prevention, depth limit 100, node cap 2,000, and `lineage_truncated` reporting. `log_checkpoint` hashes normalized tool inputs (excluding `step_index`, timestamps, and request IDs) to catch repeating loops.
+- **Lineage & Loops**: `analyze_causality` queries recursive CTEs scoped by `(tenant_id, project_id, session_id)` with cycle detection, depth limit 100, node cap 2,000, and `lineage_truncated` reporting. `log_checkpoint` hashes normalized tool inputs (excluding `step_index`, timestamps, and request IDs) to catch repeating loops.
 - **Analytics at scale**: Call telemetry writes directly into `call_log_hourly_rollup` (including latency histogram buckets `h_0`..`h_22`) while raw `call_logs` retention/sampling (`CALL_LOG_MODE=sampled`, `CALL_LOG_TTL_DAYS=14`) keeps disk growth flat under steady traffic.

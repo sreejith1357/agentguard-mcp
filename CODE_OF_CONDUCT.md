@@ -34,7 +34,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer responsible for enforcement at `sjith310@gmail.com`. All complaints will be reviewed and investigated promptly and fairly, and all maintainers are obligated to respect the privacy and security of the reporter of any incident.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported via a maintainer contact issue or [GitHub Security Advisories](https://github.com/sreejith1357/agentguard-mcp/security/advisories/new) for urgent conduct/safety concerns (`conduct-contact-placeholder`). All complaints will be reviewed and investigated promptly and fairly, and all maintainers are obligated to respect the privacy and security of the reporter of any incident.
 
 ## Attribution
 

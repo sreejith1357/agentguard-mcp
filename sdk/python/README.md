@@ -1,6 +1,6 @@
 # AgentGuard Python SDK (`agentguard-mcp-sdk`)
 
-Official sync & async Python client SDK (`agentguard`) for **AgentGuard MCP** — active control plane, governance, and reliability infrastructure for AI agents.
+Official sync & async Python client SDK (`agentguard`) for **AgentGuard MCP** (`4.0.0`) — advisory guardrail tools and telemetry client for AI agents.
 
 ## Installation
 
@@ -19,7 +19,7 @@ client = AgentGuardClient(
     api_key="your-agentguard-api-key"
 )
 
-# 1. Pre-flight endpoint health check (with SSRF protection)
+# 1. Pre-flight endpoint health check (with SSRF validation)
 health = client.health_check(url="https://api.example.com/health")
 
 # 2. Log execution checkpoint to detect infinite loops
@@ -47,7 +47,7 @@ validation = client.validate_tool_response(
 )
 
 if not validation.get("valid"):
-    print(f"🛡️ Security risk blocked: {validation.get('errors')}")
+    print(f"🛡️ Validation flagged issues: {validation.get('errors')}")
 ```
 
 ### Async Client

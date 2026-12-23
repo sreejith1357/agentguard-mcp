@@ -3,7 +3,7 @@
  * AgentGuard MCP — Latency Histogram Helper for `call_log_hourly_rollup`
  *
  * Maintains fixed logarithmically spaced millisecond buckets (`h_0`..`h_22`) in
- * `call_log_hourly_rollup` so p50/p95/p99 latency percentiles reflect 100% of calls
+ * `call_log_hourly_rollup` so p50/p95/p99 latency percentiles reflect all calls
  * regardless of `CALL_LOG_MODE` sampling or raw `call_logs` truncation.
  */
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 /**
  * Extracts a single version section from CHANGELOG.md (Keep a Changelog format)
  * so release workflows can publish exact tag notes to GitHub Releases.

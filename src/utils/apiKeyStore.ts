@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — API Key & Tenant Management Store
+ * AgentGuard MCP v4.0.0 — API Key & Tenant Management Store
  *
  * Provides cryptographic generation, SHA-256 hashing, expiry & scope enforcement,
  * lookup, creation, and revocation of tenant API keys backed by SQLite.

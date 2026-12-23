@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Distributed PostgreSQL Repository & Connection Pool Implementation
+ * AgentGuard MCP v4.0.0 — Distributed PostgreSQL Repository & Connection Pool Implementation
  *
  * Implements ICircuitBreakerRepository, IBaselineRepository, and ICausalTraceRepository
  * backed by `pg` (node-postgres) Pool with parameterized SQL queries, recursive CTE lineage,

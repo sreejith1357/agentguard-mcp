@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Tool: Adaptive Baseline Learning
+ * AgentGuard MCP v4.0.0 — Tool: Adaptive Baseline Learning
  *
  * Implements online Exponential Moving Average (EMA) learning for agent metrics.
  * Learns normal baseline behavior from continuous observations in real time

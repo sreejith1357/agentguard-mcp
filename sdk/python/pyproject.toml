@@ -11,7 +11,7 @@ requires-python = ">=3.8"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [
-    {name = "Sreejith", email = "sjith310@gmail.com"}
+    {name = "Sreejith"}
 ]
 keywords = ["mcp", "agentguard", "ai-agents", "reliability", "circuit-breaker", "anomaly-detection"]
 classifiers = [

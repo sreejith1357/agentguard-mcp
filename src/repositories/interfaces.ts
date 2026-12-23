@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Unified Repository Interfaces
+ * AgentGuard MCP v4.0.0 — Unified Repository Interfaces
  *
  * Defines the persistence tier contracts (Repository Pattern) for:
  *   1. ICircuitBreakerRepository

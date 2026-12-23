@@ -1,6 +1,6 @@
 # AgentGuard MCP Admin Console — Master User Guide & Tutorial
 
-Welcome to your complete guide for the **AgentGuard MCP Admin Console (v3.2.0 Enterprise)**! 
+Welcome to your complete guide for the **AgentGuard MCP Admin Console (`v4.0.0`)**!
 
 Whether you are managing local test agents or operating a multi-tenant SaaS control plane in production, this guide breaks down **every single tab, form, button, metric, badge, and workflow** in plain, simple English.
 
@@ -30,7 +30,7 @@ Located at the very top of the screen, the header bar allows you to connect to t
 
 | UI Element | Type | Purpose & How to Use |
 | :--- | :--- | :--- |
-| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v3.2.0 Enterprise`. |
+| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v4.0.0`. |
 | **Host Input** | Text Box | Shows the backend server URL (defaults to `http://localhost:3000`). If managing a remote deployment, enter its address here. |
 | **Key Input** | Password Field | Displays `••••••••` representing your current `AGENTGUARD_ADMIN_KEY`. You can edit this field at any time to switch admin keys. |
 | **`● Live` Indicator** | Status Badge | Flashes green when the dashboard is successfully receiving real-time data from the server. |
@@ -159,7 +159,7 @@ When you generate a new key, a bright green box appears at the top of the consol
 #### Understanding Circuit Breaker States:
 
 * **`CLOSED` (Green Badge)**: Normal state. All tool calls pass through without interference.
-* **`OPEN` (Red Badge)**: **TRIPPED STATE!** The target tool or API failed repeatedly (5+ errors). AgentGuard blocks all calls to this tool automatically to prevent budget drain and rate limit bans.
+* **`OPEN` (Red Badge)**: **TRIPPED STATE!** The target tool or API failed repeatedly (5+ errors). `get_circuit_state` advises callers to pause downstream calls to avoid budget drain and rate limit bans until cooldown or manual reset.
 * **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard grants a single atomic probe lease (`probe_leased: true`) on `OPEN` → `HALF_OPEN` transition and instructs concurrent callers to wait (`probe_in_flight: true`).
 
 #### Controls in Circuit Grid:
@@ -177,7 +177,7 @@ When you generate a new key, a bright green box appears at the top of the consol
 3. **Events to Subscribe**: Check the event types you want to monitor:
    * `circuit.tripped`: Fires whenever an agent tool fails 5 times and trips a circuit.
    * `anomaly.detected`: Fires when unexpected tool parameter formats or prompt injection signatures are flagged.
-   * `quota.warning`: Fires when a tenant reaches 80% or 100% of their monthly request quota.
+   * `quota.warning`: Fires when a tenant reaches 80% or its full monthly request quota.
 4. **`🔔 Add Webhook` Button**: Registers the endpoint.
 
 #### B. Active Webhooks Table

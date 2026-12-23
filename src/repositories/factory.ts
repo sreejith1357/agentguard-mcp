@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.0.0 — Repository Factory & Dependency Injection Module
+ * AgentGuard MCP v4.0.0 — Repository Factory & Dependency Injection Module
  *
  * Dynamically instantiates and injects the active persistence backend
  * based on process.env.STORAGE_BACKEND ('sqlite' | 'postgres').

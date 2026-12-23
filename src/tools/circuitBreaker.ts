@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Tool: Circuit Breaker
+ * AgentGuard MCP v4.0.0 — Tool: Circuit Breaker
  *
  * Implements a persistent circuit breaker for AI agents across SQLite & PostgreSQL.
  * Thresholds are dynamically configurable via environment variables:
@@ -47,7 +47,7 @@ export function circuitBreakerTools(server: McpServer): void {
                 "Report the success or failure of any tool or API call to the circuit breaker. " +
                 "Call this AFTER every tool call your agent makes that could fail. " +
                 "AgentGuard tracks consecutive failures and automatically opens the circuit " +
-                "to prevent cascading failures.",
+                "to help callers isolate cascading failures.",
             inputSchema: {
                 tool_name: z
                     .string()

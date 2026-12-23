@@ -1,6 +1,6 @@
-# Release Gates Report (`fix/phase2` — `v3.2.0`)
+# Release Gates Report (Historical Phase-2 Audit Snapshot)
 
-Verification status of every release gate on branch `fix/phase2` (`Node v24.18.0`, `engines.node: ">=22"`).
+Historical verification snapshot of phase-2 release gates prior to `v4.0.0` tagging (`Node v24.18.0`, `engines.node: ">=22"`).
 Only gates executed directly in this session are marked **PASS**; external CI jobs and deferred runs are marked **UNVERIFIED (CI)** or **PENDING** explicitly.
 
 ---
@@ -42,5 +42,5 @@ Only gates executed directly in this session are marked **PASS**; external CI jo
 ## 3. Release Sign-Off Notes
 
 1. Merge/push to GitHub Actions to confirm **PostgreSQL 16 (`test-postgres`)**, **CodeQL**, **Gitleaks**, **CycloneDX SBOM**, and **Docker + Trivy** gates pass remotely.
-2. Bump package manifests from staged `3.2.0` to **`4.0.0`** before tagging (per SemVer breaking changes documented in `CHANGELOG.md`).
+2. Package manifests have since been bumped to **`4.0.0`** (per SemVer breaking changes documented in `CHANGELOG.md`).
 3. Decide whether to purge historical `agentguard.db` blobs (`AG-007`) via `git filter-repo` before public release.

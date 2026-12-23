@@ -22,7 +22,7 @@ Take a full custom-format dump prior to starting the upgraded image:
 pg_dump --format=custom --no-owner --file=/backups/agentguard-pre-upgrade.dump "$DATABASE_URL"
 ```
 
-*(See [`docs/PG_RESTORE_RUNBOOK.md`](PG_RESTORE_RUNBOOK.md) for point-in-time and full restore commands.)*
+*(See [`docs/RUNBOOK_BACKUP_RESTORE.md`](RUNBOOK_BACKUP_RESTORE.md) for point-in-time and full restore commands.)*
 
 ---
 
@@ -78,6 +78,6 @@ Do **not** downgrade the binary directly against an upgraded database—older re
      rm -f /app/data/agentguard.db-wal /app/data/agentguard.db-shm
      cp /backups/agentguard-pre-upgrade.db /app/data/agentguard.db
      ```
-   - **PostgreSQL**: Restore from `/backups/agentguard-pre-upgrade.dump` following [`docs/PG_RESTORE_RUNBOOK.md`](PG_RESTORE_RUNBOOK.md).
+   - **PostgreSQL**: Restore from `/backups/agentguard-pre-upgrade.dump` following [`docs/RUNBOOK_BACKUP_RESTORE.md`](RUNBOOK_BACKUP_RESTORE.md).
 3. **Deploy the previous container image / git tag (`v3.1.2`)** with the previous environment configuration.
 4. **Verify** `/health` returns `200` and existing API keys / webhooks operate normally.

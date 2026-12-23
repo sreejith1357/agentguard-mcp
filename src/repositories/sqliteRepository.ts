@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.0.0 — SQLite Repository Implementation
+ * AgentGuard MCP v4.0.0 — SQLite Repository Implementation
  *
  * Implements ICircuitBreakerRepository, IBaselineRepository, and ICausalTraceRepository
  * using better-sqlite3 WAL mode + in-memory L1 cache.

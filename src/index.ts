@@ -451,7 +451,7 @@ const server = createMcpServer();
 
 export const app = express();
 
-// Reverse proxy trust: disabled by default to prevent X-Forwarded-For IP spoofing.
+// Reverse proxy trust: disabled by default to stop X-Forwarded-For IP spoofing.
 // Set TRUST_PROXY=1 (or hop count / true) only when deployed behind a trusted proxy.
 const trustProxyRaw = process.env.TRUST_PROXY?.trim();
 const trustProxyValue =
@@ -1725,7 +1725,7 @@ export async function startHttpMode(): Promise<void> {
     );
     maintenanceInterval.unref();
 
-    // Periodic SQLite WAL checkpoint to prevent unbounded WAL growth between maintenance runs
+    // Periodic SQLite WAL checkpoint to bound WAL growth between maintenance runs
     const walCheckpointIntervalMs = parseEnvInt("WAL_CHECKPOINT_INTERVAL_MS", 60_000, 10);
     const walCheckpointInterval = setInterval(() => {
         if (RepositoryFactory.getInstance().getBackend() === "sqlite") {

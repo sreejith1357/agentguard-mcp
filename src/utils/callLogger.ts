@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.2.0 — Call Logger, Usage Analytics & Prometheus Metrics Utility
+ * AgentGuard MCP v4.0.0 — Call Logger, Usage Analytics & Prometheus Metrics Utility
  *
  * Delegates persistence across SQLite and PostgreSQL via IControlPlaneRepository,
  * maintaining percentile latency analytics (P50/P95/P99) and Prometheus metrics.

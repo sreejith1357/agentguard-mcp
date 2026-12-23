@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Admin Audit Logger Utility
+ * AgentGuard MCP v4.0.0 — Admin Audit Logger Utility
  *
  * Provides persistent SQLite audit trail logging for administrative actions
  * with filterable querying (action, tenant_id, since, limit).

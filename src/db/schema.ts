@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v2.1.0 — Multi-Tenant SQLite Database Layer
+ * AgentGuard MCP v4.0.0 — Multi-Tenant SQLite Database Layer
  *
  * Opens a single WAL-mode SQLite database at the project root and ensures all
  * required multi-tenant tables and indices exist before the server starts accepting traffic.

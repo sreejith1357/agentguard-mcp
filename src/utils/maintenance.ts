@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.2.0 — Scheduled Database Maintenance Utility
+ * AgentGuard MCP v4.0.0 — Scheduled Database Maintenance Utility
  *
  * Runs periodic maintenance across the active backend (SQLite or PostgreSQL):
  *  1. Rolling TTL cleanup for expired session checkpoints and time-series observations.

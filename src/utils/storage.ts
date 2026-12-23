@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.0.0 — Unified Session Storage Utility
+ * AgentGuard MCP v4.0.0 — Unified Session Storage Utility
  *
  * Provides transaction-safe storage for reasoning checkpoints and causal dependency graphs,
  * delegating to the active persistence repository (SQLite or PostgreSQL) via RepositoryFactory.

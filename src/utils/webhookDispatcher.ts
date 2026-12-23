@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Async SSRF-Protected Webhook Event Dispatcher
+ * AgentGuard MCP v4.0.0 — Async SSRF-Protected Webhook Event Dispatcher
  *
  * Provides event subscription management and async, non-blocking webhook delivery:
  *  - Validates webhook target URLs against SSRF / private CIDR ranges on creation and delivery

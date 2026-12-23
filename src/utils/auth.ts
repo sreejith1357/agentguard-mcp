@@ -34,7 +34,7 @@ export interface TenantIdentity {
     credentialId?: string;
     /** True when HTTP ingress already checked scopes/rate-limit/quota for this request. */
     httpIngressChecked?: boolean;
-    /** Counter incremented by per-tool governance wrapper to prevent duplicate call logs. */
+    /** Counter incremented by per-tool governance wrapper to avoid duplicate call logs. */
     toolCallsLogged?: number;
 }
 

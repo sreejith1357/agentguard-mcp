@@ -2,7 +2,7 @@
   "name": "agentguard-mcp-server",
   "version": "4.0.0",
   "description": "Self-hosted MCP server with advisory guardrail tools that detect execution loops, SSRF/signature risks, circuit-breaker failures, and metric anomalies for AI agents.",
-  "author": "Sreejith <sjith310@gmail.com>",
+  "author": "Sreejith (@sreejith1357)",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -56,6 +56,7 @@
     "audit:export-hash": "node dist/utils/exportAuditHash.js",
     "audit:rotate": "node dist/utils/rotateAuditKey.js",
     "check:versions": "node scripts/check-versions.mjs",
+    "check:consistency": "node scripts/check-consistency.mjs",
     "check:packaging": "node scripts/check-packaging.mjs --require-python",
     "init:env": "node scripts/init-env.mjs",
     "verify:action-pins": "node scripts/verify-action-pins.mjs",

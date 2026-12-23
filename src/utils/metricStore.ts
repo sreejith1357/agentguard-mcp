@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.1.2 — Metric Store
+ * AgentGuard MCP v4.0.0 — Metric Store
  *
  * Unified data-access layer delegating to the active persistence repository
  * (SQLite or PostgreSQL) via RepositoryFactory.
