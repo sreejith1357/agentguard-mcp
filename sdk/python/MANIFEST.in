@@ -1,7 +1,7 @@
 include README.md pyproject.toml LICENSE NOTICE
 recursive-include agentguard *.py
 prune tests
-prune load-test
+prune benchmarks
 prune scratch
 prune dist
 prune build

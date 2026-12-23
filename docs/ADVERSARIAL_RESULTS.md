@@ -157,7 +157,7 @@ Executed `git clone <repo> <tmp>` followed by README Quickstart Option A (`npm c
 
 ### 9. Throughput Profiling & 30-Minute Mixed Soak
 
-#### 5-Minute Baseline Comparison (`load-test/soak_audit.mjs`, 16 connections, `PREFILL_CAPS=true`, `soak_preload.cjs`)
+#### 5-Minute Baseline Comparison (`benchmarks/soak_audit.mjs`, 16 connections, `PREFILL_CAPS=true`, `soak_preload.cjs`)
 
 | Build | RPS | p50 (ms) | p97.5 (ms) | p99 (ms) | Errors | RSS (MB) | GC Heap (MB) | DB (MB) | WAL (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

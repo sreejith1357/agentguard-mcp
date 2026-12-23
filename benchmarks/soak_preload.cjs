@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Isolated test-harness preload for local mixed-workload soak runs ONLY.
- * Loaded strictly via `node --expose-gc --require ./load-test/soak_preload.cjs dist/index.js`:
+ * Loaded strictly via `node --expose-gc --require ./benchmarks/soak_preload.cjs dist/index.js`:
  *   1. Maps `soak-mock.example.com` DNS lookups to `93.184.216.34` and redirects ONLY port 80
  *      connections for that host/IP to the local mock HTTP server so production `ssrfGuard.ts`
  *      validation, CIDR checks, and IP pinning execute unmodified.

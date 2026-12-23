@@ -30,7 +30,7 @@ This roadmap tracks planned capabilities beyond the current `v4.0.x` advisory gu
 - **Goal**: Add an optional external webhook/HTTP classifier hook alongside the built-in 256 KB signature scanner so operators with GPU inference or third-party guardrail APIs can combine deterministic signature checks with ML semantic classification while preserving fail-closed timeouts.
 
 ### 5. Automated CI Benchmarks & Regression Gate
-- **Goal**: Run the 5-minute `load-test/soak_audit.mjs` mixed-workload benchmark in CI on release candidates to detect latency or RSS regressions automatically prior to tagging.
+- **Goal**: Run the 5-minute `benchmarks/soak_audit.mjs` mixed-workload benchmark in CI on release candidates to detect latency or RSS regressions automatically prior to tagging.
 
 ---
 

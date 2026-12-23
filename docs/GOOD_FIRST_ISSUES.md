@@ -17,7 +17,7 @@ Each starter issue below is self-contained, preserves multi-tenant security inva
   - Both Node `verifyWebhookSignature` and Python `verify_webhook_signature` continue honoring explicit boolean arguments while allowing strict default behavior via documented config/helpers without breaking existing `v1+v2` callers.
 - **Test hint**: Extend `tests/webhooks.test.ts` and `sdk/python/tests/test_sdk.py` (`test_v2_verification_and_v1_backward_compat`).
 
-### 3. Add Latency Bucket Histogram Sanity Diagnostic to `npm run benchmark` / `load-test/`
+### 3. Add Latency Bucket Histogram Sanity Diagnostic to `npm run benchmark` / `benchmarks/`
 - **Files to touch**: `src/utils/latencyHistogram.ts`, `tests/auditDataReliability.test.ts`
 - **Acceptance criteria**:
   - Export a helper returning human-readable bucket labels alongside boundary ms values (`getHistogramBucketRanges()`), ensuring computed percentiles match bucket midpoints cleanly.

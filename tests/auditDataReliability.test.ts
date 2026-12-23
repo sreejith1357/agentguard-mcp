@@ -1184,7 +1184,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             }
 
             const configDoc = fs.readFileSync("docs/CONFIG_REFERENCE.md", "utf8");
-            const composeYml = fs.readFileSync("docker-compose.yml", "utf8");
+            const composeYml = fs.readFileSync("deploy/docker-compose.yml", "utf8");
             const upgradeDoc = fs.readFileSync("docs/UPGRADING.md", "utf8");
             assert.match(configDoc, /\|\s*`SHUTDOWN_GRACE_MS`\s*\|\s*`5000`/);
             assert.match(composeYml, /SHUTDOWN_GRACE_MS/);

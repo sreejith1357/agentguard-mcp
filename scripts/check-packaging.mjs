@@ -10,8 +10,8 @@ import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const FORBIDDEN_PATTERNS = [
-    /(?:^|\/)(?:load-test|scratch|tests)\//i,
-    /(?:^|\/)(?:load-test|scratch|tests)\/?$/i,
+    /(?:^|\/)(?:benchmarks|load-test|scratch|tests)\//i,
+    /(?:^|\/)(?:benchmarks|load-test|scratch|tests)\/?$/i,
     /\.db(?:-(?:wal|shm))?$/i,
     /(?:^|\/)\.env(?:[._-].*)?$/i,
     /preload/i,

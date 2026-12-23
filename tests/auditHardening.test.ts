@@ -28,7 +28,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         for (const required of [
             ".git",
             "tests/",
-            "load-test/",
+            "benchmarks/",
             "docs/",
             "sdk/",
             ".github/",
@@ -952,10 +952,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(checkOut, /python sdist OK/i);
         assert.match(checkOut, /python wheel OK/i);
 
-        // Clean repo must never pack tests, load-test, scratch, db, .env, or preload files in npm or python
+        // Clean repo must never pack tests, benchmarks, load-test, scratch, db, .env, or preload files in npm or python
         const { findForbiddenPackEntries, assertValidPackEntries } =
             await import("../scripts/check-packaging.mjs");
         for (const forbidden of [
+            "benchmarks/soak_audit.mjs",
             "load-test/soak_audit.mjs",
             "scratch/debug.txt",
             "tests/tools.test.ts",
@@ -1865,8 +1866,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
 
-        const compose = fs.readFileSync("docker-compose.yml", "utf8");
-        assert.match(compose, /env_file:\s*\n\s*-\s*\.env/);
+        const compose = fs.readFileSync("deploy/docker-compose.yml", "utf8");
+        assert.match(compose, /env_file:\s*\n\s*-\s*(?:\.\.\/)?\.env/);
         assert.match(compose, /POSTGRES_PASSWORD:\s*\$\{POSTGRES_PASSWORD:\?/);
         assert.equal(
             /POSTGRES_PASSWORD:.*:-/.test(compose),
@@ -1885,9 +1886,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
         assert.match(ci, /init:env|scripts\/init-env\.mjs/);
-        assert.match(ci, /docker compose up/);
+        assert.match(ci, /docker compose(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+up/);
         assert.match(ci, /\/readyz/);
-        assert.match(ci, /docker compose down/);
+        assert.match(ci, /docker compose(?:\s+-f\s+deploy\/docker-compose\.yml)?\s+down/);
     });
 
     it("agrees across schema.ts, docker-compose.yml, Dockerfile, and README on DB path resolution (AGENTGUARD_DB_PATH preferred over DB_PATH)", async () => {
@@ -1935,8 +1936,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             }
         }
 
-        // 2. Dockerfile, docker-compose.yml, and README.md agreement
-        const compose = fs.readFileSync("docker-compose.yml", "utf8");
+        // 2. Dockerfile, deploy/docker-compose.yml, and README.md agreement
+        const compose = fs.readFileSync("deploy/docker-compose.yml", "utf8");
         assert.match(compose, /AGENTGUARD_DB_PATH/);
         assert.match(compose, /DB_PATH/);
         assert.match(compose, /AGENTGUARD_DB_PATH=\$\{AGENTGUARD_DB_PATH:-\$\{DB_PATH:-/);

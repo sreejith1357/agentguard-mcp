@@ -54,8 +54,9 @@ npx agentguard-mcp-server
 # Option C: Local loopback dev mode without `.env` (emits expected WARNING lines on stderr)
 AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npx agentguard-mcp-server
 
-# Option D: Docker container with generated `.env`
+# Option D: Docker container or Compose (`deploy/docker-compose.yml`) with generated `.env`
 docker run -p 3000:3000 --env-file .env sreejith1357/agentguard-mcp
+# or: docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 > **Startup Notes, Storage Paths & Network**:

@@ -2,7 +2,7 @@
  * AgentGuard MCP — 30-Minute Mixed-Workload Soak & Percentile Load Test Harness (autocannon)
  *
  * Usage:
- *   npm run build && node load-test/soak_audit.mjs
+ *   npm run build && node benchmarks/soak_audit.mjs
  *
  * Environment variables:
  *   WORKLOAD          "mixed" (default: 40/20/15/10/10/5 across 20 tenants) | "detect_anomaly"
@@ -424,7 +424,7 @@ async function run() {
     });
     await new Promise((resolve) => mockServer.listen(mockHttpPort, "127.0.0.1", resolve));
 
-    const preloadPath = path.resolve("load-test/soak_preload.cjs");
+    const preloadPath = path.resolve("benchmarks/soak_preload.cjs");
     const serverProc = spawn(
         process.execPath,
         ["--expose-gc", "--require", preloadPath, "dist/index.js"],

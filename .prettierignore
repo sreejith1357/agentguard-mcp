@@ -2,7 +2,7 @@ dist/
 node_modules/
 package-lock.json
 sdk/
-load-test/
+benchmarks/
 public/
 *.md
 *.yml

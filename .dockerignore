@@ -14,7 +14,7 @@ data/*.jsonl
 *.db-shm
 scratch/
 tests/
-load-test/
+benchmarks/
 docs/
 examples/
 deploy/
