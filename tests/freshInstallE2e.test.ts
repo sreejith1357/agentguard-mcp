@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
@@ -38,16 +39,6 @@ function getFreePort(): Promise<number> {
         });
         srv.on("error", reject);
     });
-}
-
-function removeDbFiles(dbPath: string): void {
-    for (const suffix of ["", "-wal", "-shm"]) {
-        try {
-            fs.unlinkSync(`${dbPath}${suffix}`);
-        } catch {
-            /* ignore */
-        }
-    }
 }
 
 async function waitForHealth(baseUrl: string, proc: ChildProcess): Promise<void> {
@@ -250,16 +241,18 @@ async function parseHttpRpcResponse(res: Response): Promise<any> {
 }
 
 describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
-    const tempFiles: string[] = [];
+    const tempDirs: string[] = [];
 
     after(() => {
-        for (const f of tempFiles) removeDbFiles(f);
+        for (const dir of tempDirs) {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     it("(a) clean DB -> stdio mode executes all 12 tools cleanly", async () => {
-        const dbFile = `/tmp/agentguard-fresh-stdio-${Date.now()}.db`;
-        tempFiles.push(dbFile);
-        removeDbFiles(dbFile);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-fresh-stdio-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
         assert.equal(fs.existsSync(dbFile), false);
 
         const proc = spawn(process.execPath, [DIST_INDEX, "--stdio"], {
@@ -362,10 +355,10 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
     });
 
     it("(b) clean DB -> HTTP dev mode executes all 12 tools cleanly", async () => {
-        const dbFile = `/tmp/agentguard-fresh-dev-${Date.now()}.db`;
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-fresh-dev-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
         const port = await getFreePort();
-        tempFiles.push(dbFile);
-        removeDbFiles(dbFile);
 
         const proc = spawn(process.execPath, [DIST_INDEX], {
             cwd: "/tmp",
@@ -416,12 +409,12 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
     });
 
     it("(c) clean DB -> HTTP keyed mode (master key + custom X-Tenant-ID) executes all 12 tools cleanly", async () => {
-        const dbFile = `/tmp/agentguard-fresh-keyed-${Date.now()}.db`;
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-fresh-keyed-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
         const port = await getFreePort();
         const apiKey = `ag_fresh_${crypto.randomBytes(16).toString("hex")}`;
         const adminKey = `ag_adm_fresh_${crypto.randomBytes(16).toString("hex")}`;
-        tempFiles.push(dbFile);
-        removeDbFiles(dbFile);
 
         const proc = spawn(process.execPath, [DIST_INDEX], {
             cwd: "/tmp",
@@ -528,9 +521,9 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
     });
 
     it("(d) stdio mode with a .env fixture loads env quietly (DOTENV_CONFIG_QUIET=false still quiet) and emits only JSON-RPC frames on stdout", async () => {
-        const tmpDir = fs.mkdtempSync(`/tmp/ag-stdio-dotenv-${Date.now()}-`);
-        const dbFile = `${tmpDir}/agentguard-dotenv.db`;
-        tempFiles.push(dbFile);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-stdio-dotenv-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard-dotenv.db");
         const envFixturePath = `${tmpDir}/.env`;
         fs.writeFileSync(
             envFixturePath,

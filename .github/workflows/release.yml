@@ -45,7 +45,7 @@ jobs:
           npx --no-install tsc --noEmit --noUnusedLocals --noUnusedParameters
 
       - name: Run unit & integration test suite (quoted glob, >=180 tests required)
-        run: AGENTGUARD_DB_PATH=/tmp/agentguard-release-test.db node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
+        run: node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
 
       - name: Pack exact npm release tarball, verify checksum, real-client E2E & adversarial suite
         env:

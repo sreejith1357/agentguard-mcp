@@ -83,7 +83,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const backupMod: any = await import("../src/utils/backup.js");
 
         assert.equal(typeof backupMod.createOnlineSqliteBackup, "function");
-        const tmpDest = path.join(os.tmpdir(), `agentguard-backup-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-backup-"));
+        const tmpDest = path.join(tmpDir, "agentguard-backup.db");
         const tid = `ag044-${Date.now()}`;
         db.prepare(
             "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'free', 1000, 'active', ?)"
@@ -104,7 +105,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             }
         } finally {
             db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tid);
-            fs.rmSync(tmpDest, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
 
         const runbook = fs.readFileSync("docs/RUNBOOK_BACKUP_RESTORE.md", "utf8");
@@ -205,7 +206,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
         const { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } = await import("../src/utils/auditHash.js");
 
-        const tmpAuditDb = path.join(os.tmpdir(), `agentguard-audit-verify-${Date.now()}.db`);
+        const tmpAuditDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-verify-"));
+        const tmpAuditDb = path.join(tmpAuditDir, "audit.db");
         const isolatedDb = new Database(tmpAuditDb);
         isolatedDb.exec(`
             CREATE TABLE admin_audit_logs (
@@ -308,7 +310,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.equal(afterHeadDelete.brokenAtId, "a3");
         } finally {
             isolatedDb.close();
-            fs.rmSync(tmpAuditDb, { force: true });
+            fs.rmSync(tmpAuditDir, { recursive: true, force: true });
         }
 
         const readme = fs.readFileSync("README.md", "utf8");
@@ -328,7 +330,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const path = await import("node:path");
         const fs = await import("node:fs");
 
-        const tmpDb = path.join(os.tmpdir(), `agentguard-prune-anchor-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-prune-anchor-"));
+        const tmpDb = path.join(tmpDir, "audit.db");
         const signingKey = "audit_checkpoint_hmac_secret_test_123456";
         const runner = `
             import assert from "node:assert/strict";
@@ -430,7 +433,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
 
         const secDoc = fs.readFileSync("SECURITY.md", "utf8");
@@ -442,7 +445,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const os = await import("node:os");
         const path = await import("node:path");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-audit-key-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-key-"));
+        const tmpDb = path.join(tmpDir, "audit.db");
 
         const script = `
             import assert from "node:assert/strict";
@@ -550,7 +554,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
 
@@ -558,7 +562,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const os = await import("node:os");
         const path = await import("node:path");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-audit-rotate-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-rotate-"));
+        const tmpDb = path.join(tmpDir, "audit.db");
 
         const k1 = "audit_rotation_key_1_min32_chars_secret";
         const k2 = "audit_rotation_key_2_min32_chars_secret";
@@ -651,7 +656,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
 
         const secDoc = fs.readFileSync("SECURITY.md", "utf8");
@@ -665,7 +670,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const os = await import("node:os");
         const path = await import("node:path");
         const { execFileSync, spawnSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `ag-audit-empty-pruned-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-empty-pruned-"));
+        const tmpDb = path.join(tmpDir, "audit.db");
         const signingKey = "test_audit_signing_key_0123456789abcdef";
         const seedScript = `
             const { initializeDatabase, default: schemaDefault } = await import("./src/db/schema.js");
@@ -721,7 +727,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.ok((parsed.checkpointPrunedCount ?? 0) > 0);
             assert.match(res.stderr + (parsed.warning || ""), /0 active rows|pruned|truncation|warning/i);
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
 
@@ -1269,7 +1275,8 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         };
         const devPort = await getFreePort();
         const prodPort = await getFreePort();
-        const tmpDb = path.join(os.tmpdir(), `ag-insecure-test-${Date.now()}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-insecure-test-"));
+        const tmpDb = path.join(tmpDir, "agentguard.db");
         try {
             let prodFailed = false;
             try {
@@ -1368,7 +1375,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.match(prodAllowLogs, /AGENTGUARD_WEBHOOK_KEK/);
             assert.match(prodAllowLogs, /AGENTGUARD_AUDIT_KEY/);
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
 
@@ -1543,8 +1550,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
                 });
             });
 
-        const dbDefault = path.join(os.tmpdir(), `ag-rej-exit-${Date.now()}.db`);
-        const dbLog = path.join(os.tmpdir(), `ag-rej-log-${Date.now()}.db`);
+        const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-rej-policy-"));
+        const dbDefault = path.join(dbDir, "exit.db");
+        const dbLog = path.join(dbDir, "log.db");
         const portExit = await getPort();
         const portLog = await getPort();
 
@@ -1627,9 +1635,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             childLog.kill("SIGTERM");
             await new Promise((r) => childLog.on("close", () => r(undefined)));
         } finally {
-            for (const f of [dbDefault, dbLog]) {
-                for (const s of ["", "-wal", "-shm"]) fs.rmSync(f + s, { force: true });
-            }
+            fs.rmSync(dbDir, { recursive: true, force: true });
         }
     });
 
@@ -1897,9 +1903,10 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const { execFileSync } = await import("node:child_process");
 
         // 1. Runtime precedence check on schema.ts: AGENTGUARD_DB_PATH > DB_PATH
-        const dbPreferred = path.join(os.tmpdir(), `ag-pref-${Date.now()}.db`);
-        const dbLegacy = path.join(os.tmpdir(), `ag-leg-${Date.now()}.db`);
-        const dbOnlyLegacy = path.join(os.tmpdir(), `ag-only-leg-${Date.now()}.db`);
+        const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-db-precedence-"));
+        const dbPreferred = path.join(dbDir, "pref.db");
+        const dbLegacy = path.join(dbDir, "leg.db");
+        const dbOnlyLegacy = path.join(dbDir, "only-leg.db");
         const probeScript = `
             const mod = await import("./src/db/schema.js");
             mod.initializeDatabase();
@@ -1931,9 +1938,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             ).trim();
             assert.equal(outLegacy, dbOnlyLegacy, "DB_PATH must work when AGENTGUARD_DB_PATH is unset");
         } finally {
-            for (const p of [dbPreferred, dbLegacy, dbOnlyLegacy]) {
-                for (const s of ["", "-wal", "-shm"]) fs.rmSync(p + s, { force: true });
-            }
+            fs.rmSync(dbDir, { recursive: true, force: true });
         }
 
         // 2. Dockerfile, deploy/docker-compose.yml, and README.md agreement
@@ -2033,7 +2038,13 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as {
             scripts?: Record<string, string>;
         };
-        assert.match(pkg.scripts?.test || "", /^cross-env AGENTGUARD_DB_PATH=/);
+        assert.match(pkg.scripts?.test || "", /scripts\/run-tests-with-min\.mjs/);
+        assert.equal(
+            (pkg.scripts?.test || "").includes("/tmp/agentguard-test.db"),
+            false,
+            "package.json test script must not use fixed /tmp/agentguard-test.db"
+        );
+        assert.match(pkg.scripts?.["test:adversarial:pg"] || "", /^cross-env /);
 
         const secMd = fs.readFileSync("SECURITY.md", "utf8");
         assert.match(secMd, /allowScripts/);

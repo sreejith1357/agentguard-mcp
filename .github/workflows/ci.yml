@@ -88,7 +88,6 @@ jobs:
 
       - name: Run unit & integration suite with coverage thresholds (Node 22)
         run: >
-          AGENTGUARD_DB_PATH=/tmp/agentguard-cov.db
           node scripts/run-tests-with-min.mjs --min 180
           --experimental-test-coverage
           --test-coverage-exclude="dist/**"
@@ -145,7 +144,6 @@ jobs:
         env:
           STORAGE_BACKEND: postgres
           DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
-          AGENTGUARD_DB_PATH: /tmp/agentguard-pg-cov.db
         run: node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
 
   adversarial-sqlite:

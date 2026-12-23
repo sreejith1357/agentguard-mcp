@@ -15,6 +15,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import Database from "better-sqlite3";
 import db from "../src/db/schema.js";
@@ -35,12 +37,13 @@ function getFreePort(): Promise<number> {
     });
 }
 
-function cleanupDbFiles(dbPath: string): void {
-    for (const s of ["", "-wal", "-shm"]) {
-        if (fs.existsSync(dbPath + s)) {
-            fs.unlinkSync(dbPath + s);
-        }
-    }
+function createTempDbPath(prefix: string, filename = "agentguard.db"): { dir: string; dbPath: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    return { dir, dbPath: path.join(dir, filename) };
+}
+
+function cleanupTempDir(dir: string): void {
+    fs.rmSync(dir, { recursive: true, force: true });
 }
 
 function runSubprocessNode(
@@ -62,8 +65,7 @@ function runSubprocessNode(
 
 describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
     it("AG-003: enables auto_vacuum=INCREMENTAL, reclaims deleted pages, and checkpoints WAL", async () => {
-        const tmpDb = `/tmp/audit06-vacuum-${Date.now()}.db`;
-        cleanupDbFiles(tmpDb);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-audit06-vac-");
 
         try {
             const script = `
@@ -111,8 +113,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(parsed.walAfterMaintBytes, 0, "Expected WAL checkpoint truncate in maintenance");
 
             // Existing WAL DB created with auto_vacuum=NONE(0) must receive one-time VACUUM migration in schema_migrations
-            const legacyNoneDb = `/tmp/audit06-none-av-${Date.now()}.db`;
-            cleanupDbFiles(legacyNoneDb);
+            const { dir: legacyDir, dbPath: legacyNoneDb } = createTempDbPath("ag-audit06-noneav-");
             try {
                 const pre = new Database(legacyNoneDb);
                 pre.pragma("auto_vacuum = NONE");
@@ -191,10 +192,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     await cpClosed;
                 }
             } finally {
-                cleanupDbFiles(legacyNoneDb);
+                cleanupTempDir(legacyDir);
             }
         } finally {
-            cleanupDbFiles(tmpDb);
+            cleanupTempDir(tmpDir);
         }
     });
 
@@ -374,8 +375,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
     });
 
     it("AG-026: enforces tenant_id FKs across tenant tables and triggers SQLITE_BUSY under exclusive writer contention", async () => {
-        const tmpDb = `/tmp/audit06-fk-busy-${Date.now()}.db`;
-        cleanupDbFiles(tmpDb);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-audit06-fkbusy-");
 
         try {
             const script = `
@@ -443,13 +443,12 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             }
             assert.equal(parsed.busyCode, "SQLITE_BUSY");
         } finally {
-            cleanupDbFiles(tmpDb);
+            cleanupTempDir(tmpDir);
         }
     });
 
     it("AG-006: migrates legacy circuit_breakers and metric_baselines without data loss via versioned schema_migrations", async () => {
-        const legDb = `/tmp/audit06-legacy-${Date.now()}.db`;
-        cleanupDbFiles(legDb);
+        const { dir: legDir, dbPath: legDb } = createTempDbPath("ag-audit06-legacy-");
 
         try {
             const seed = new Database(legDb);
@@ -553,7 +552,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             assert.equal(migAfterAbort, undefined);
             rbDb.close();
         } finally {
-            cleanupDbFiles(legDb);
+            cleanupTempDir(legDir);
         }
     });
 
@@ -932,8 +931,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
     it("AG-004: verifies SQLite SELECT 1 health check on closed DB, /livez, /readyz, and SIGTERM drain", async () => {
         // 1. SQLite getDatabaseHealth() detects closed/unreadable DB handle
-        const tmpDb = `/tmp/audit06-health-${Date.now()}.db`;
-        cleanupDbFiles(tmpDb);
+        const { dir: healthDir, dbPath: tmpDb } = createTempDbPath("ag-audit06-health-");
         try {
             const script = `
                 (async () => {
@@ -950,17 +948,16 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             assert.equal(res.exitCode, 0, res.stderr);
             assert.equal(JSON.parse(res.stdout.trim()).healthy, false);
         } finally {
-            cleanupDbFiles(tmpDb);
+            cleanupTempDir(healthDir);
         }
 
         // 2. AG-027 fail-fast config validation & SIGTERM drain with active SSE + keep-alive socket
         const port = await getFreePort();
-        const sigDb = `/tmp/audit06-sig-${Date.now()}.db`;
-        cleanupDbFiles(sigDb);
+        const { dir: sigDir, dbPath: sigDb } = createTempDbPath("ag-audit06-sig-");
+        const { dir: badDir, dbPath: badDb } = createTempDbPath("ag-audit06-bad-");
         try {
             // Invalid STORAGE_BACKEND=typo_db must fail fast with non-zero exit and never create SQLite DB
             const badBackendPort = await getFreePort();
-            const badDb = `/tmp/audit06-bad-backend-${Date.now()}.db`;
             const badProc = spawn(process.execPath, ["dist/index.js"], {
                 env: {
                     ...process.env,
@@ -991,7 +988,6 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 false,
                 "Expected invalid STORAGE_BACKEND not to create SQLite file"
             );
-            cleanupDbFiles(badDb);
 
             // Invalid PORT=notaport must fail fast with non-zero exit
             const badPortProc = spawn(process.execPath, ["dist/index.js"], {
@@ -1122,13 +1118,13 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             assert.equal(exitCode, 0);
             assert.ok(drainMs < 3000, `Expected fast SIGTERM drain under 3s, got ${drainMs}ms`);
         } finally {
-            cleanupDbFiles(sigDb);
+            cleanupTempDir(badDir);
+            cleanupTempDir(sigDir);
         }
     });
 
     it("defaults SHUTDOWN_GRACE_MS to 5000ms on SIGTERM and documents Docker/Kubernetes grace settings", async () => {
-        const sigDb = `/tmp/audit06-shutdown-default-${Date.now()}.db`;
-        cleanupDbFiles(sigDb);
+        const { dir: sigDir, dbPath: sigDb } = createTempDbPath("ag-audit06-shutdef-");
         const port = await getFreePort();
         const childEnv = { ...process.env };
         delete childEnv.SHUTDOWN_GRACE_MS;
@@ -1192,7 +1188,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             assert.match(upgradeDoc, /SHUTDOWN_GRACE_MS.*5000|5000.*SHUTDOWN_GRACE_MS/);
             assert.match(upgradeDoc, /terminationGracePeriodSeconds/);
         } finally {
-            cleanupDbFiles(sigDb);
+            cleanupTempDir(sigDir);
         }
     });
 
@@ -1334,12 +1330,9 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
     });
 
     it("uses tenant_monthly_quotas single UPSERT without call_logs table scan, backfills in migration, and defaults CALL_LOG_TTL_DAYS=14", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const fs = await import("node:fs");
         const { execFileSync } = await import("node:child_process");
 
-        const tmpDb = path.join(os.tmpdir(), `agentguard-quota-perf-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-quota-perf-");
         const seedDb = new Database(tmpDb);
         const monthKey = new Date().toISOString().slice(0, 7);
         const now = new Date().toISOString();
@@ -1432,16 +1425,13 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
             });
             assert.match(out, /"ok":true/);
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
     });
 
     it("metric_observations trim uses covering idx_metric_obs_tenant_metric_id without TEMP B-TREE sort", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const fs = await import("node:fs");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-trim-eqp-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-trim-eqp-");
 
         const checkScript = `
             import assert from "node:assert/strict";
@@ -1470,16 +1460,13 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
     });
 
     it("enforces CALL_LOG_MODE=sampled|failures|full, serves analytics from call_log_hourly_rollup, and prunes rollups at 400 days", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const fs = await import("node:fs");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-call-rollup-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-call-rollup-");
         const monthKey = new Date().toISOString().slice(0, 7);
         const nowIso = new Date().toISOString();
         const hourKey = nowIso.slice(0, 13);
@@ -1583,15 +1570,13 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
     });
 
     it("computes p50/p95/p99 from call_log_hourly_rollup histogram across 10,000 synthetic calls even in sampled mode and after call_logs truncation", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-hist-lat-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-hist-lat-");
         const nowIso = new Date().toISOString();
         const monthKey = nowIso.slice(0, 7);
 
@@ -1691,16 +1676,13 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
     });
 
     it("enforces per-tenant row caps on session_checkpoints, metric_observations, and call_logs, defaults SESSION_TTL_DAYS=7, and avoids TEMP B-TREE", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const fs = await import("node:fs");
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = path.join(os.tmpdir(), `agentguard-tenant-caps-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-tenant-caps-");
 
         const script = `
             import assert from "node:assert/strict";
@@ -1784,7 +1766,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
     });
 
@@ -2002,7 +1984,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
     it("enforces per-tenant caps for circuit_breakers and metric_baselines (default 1000) in SQLite and PostgreSQL", async () => {
         const { execFileSync } = await import("node:child_process");
-        const tmpDb = `/tmp/audit-cb-mb-cap-${Date.now()}.db`;
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-cb-mb-cap-");
         const script = `
             import assert from "node:assert/strict";
             import dbMod from "./src/db/schema.js";
@@ -2058,7 +2040,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
 
         // PostgreSQL repository cap enforcement
@@ -2226,12 +2208,9 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
     });
 
     it("migrations 3.2.6 and 3.2.8 create orphaned call_logs tenants as suspended (never active) in SQLite and PostgreSQL", async () => {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const fs = await import("node:fs");
         const { execFileSync } = await import("node:child_process");
 
-        const tmpDb = path.join(os.tmpdir(), `agentguard-orphan-mig-${Date.now()}.db`);
+        const { dir: tmpDir, dbPath: tmpDb } = createTempDbPath("ag-orphan-mig-");
         const seedDb = new Database(tmpDb);
         const now = new Date().toISOString();
         const monthKey = now.slice(0, 7);
@@ -2292,7 +2271,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 encoding: "utf8",
             });
         } finally {
-            for (const s of ["", "-wal", "-shm"]) fs.rmSync(tmpDb + s, { force: true });
+            cleanupTempDir(tmpDir);
         }
 
         // Check PostgreSQL migrations 3.2.6 and 3.2.8 SQL strings do not insert 'active' tenants

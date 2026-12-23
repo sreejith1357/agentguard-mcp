@@ -61,7 +61,7 @@
     "init:env": "node scripts/init-env.mjs",
     "verify:action-pins": "node scripts/verify-action-pins.mjs",
     "demo": "node scripts/demo.mjs",
-    "test": "cross-env AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node scripts/run-tests-with-min.mjs --min 180 \"tests/*.test.ts\"",
+    "test": "node scripts/run-tests-with-min.mjs --min 180 \"tests/*.test.ts\"",
     "test:adversarial": "node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
     "test:adversarial:pg": "cross-env STORAGE_BACKEND=postgres node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
     "soak:adversarial": "node --expose-gc --test tests/adversarial/09-soak.test.mjs"

@@ -7,6 +7,9 @@
  * and fails non-zero if fewer than `--min` (default 150) tests execute.
  */
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const args = process.argv.slice(2);
 let minTests = 150;
@@ -21,11 +24,39 @@ for (let i = 0; i < args.length; i += 1) {
     }
 }
 
+const childEnv = { ...process.env };
+let ownedDbDir = null;
+if (!childEnv.AGENTGUARD_DB_PATH && !childEnv.DB_PATH) {
+    ownedDbDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentguard-test-"));
+    childEnv.AGENTGUARD_DB_PATH = path.join(ownedDbDir, "agentguard-test.db");
+}
+
+function cleanupOwnedDbDir() {
+    if (ownedDbDir) {
+        try {
+            fs.rmSync(ownedDbDir, { recursive: true, force: true });
+        } catch {
+            // best effort
+        }
+        ownedDbDir = null;
+    }
+}
+
 const nodeArgs = ["--import", "tsx", "--test", "--test-concurrency=1", ...passThrough];
 const child = spawn(process.execPath, nodeArgs, {
+    env: childEnv,
     stdio: ["inherit", "pipe", "pipe"],
     shell: false,
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+        child.kill(sig);
+        cleanupOwnedDbDir();
+        process.exit(1);
+    });
+}
+process.on("exit", cleanupOwnedDbDir);
 
 let combined = "";
 child.stdout.on("data", (chunk) => {
@@ -40,6 +71,7 @@ child.stderr.on("data", (chunk) => {
 });
 
 child.on("close", (code, signal) => {
+    cleanupOwnedDbDir();
     if (signal) {
         console.error(`Test runner killed by signal ${signal}`);
         process.exit(1);

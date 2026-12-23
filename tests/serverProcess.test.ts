@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import crypto from "node:crypto";
@@ -48,23 +49,22 @@ async function waitForHealth(baseUrl: string, proc: ChildProcess): Promise<void>
 }
 
 describe("Real Server Process Release Verification", () => {
-    const tempFiles: string[] = [];
+    const tempDirs: string[] = [];
 
     after(() => {
-        for (const f of tempFiles) {
-            for (const suffix of ["", "-wal", "-shm"]) {
-                try {
-                    fs.unlinkSync(`${f}${suffix}`);
-                } catch {
-                    /* ignore */
-                }
+        for (const dir of tempDirs) {
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            } catch {
+                /* ignore */
             }
         }
     });
 
     it("refuses to start when AGENTGUARD_ADMIN_KEY equals AGENTGUARD_API_KEY", () => {
-        const dbFile = `/tmp/agentguard-samekey-${Date.now()}.db`;
-        tempFiles.push(dbFile);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-srvproc-samekey-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
         const distIndexPath = path.resolve(process.cwd(), "dist", "index.js");
 
         const res = spawnSync("node", [distIndexPath], {
@@ -89,8 +89,9 @@ describe("Real Server Process Release Verification", () => {
 
     it("enforces scoped-key rejections (single, batch, SSE) and refuses /admin without admin key on real server", async () => {
         const port = await getFreePort();
-        const dbFile = `/tmp/agentguard-realproc-${Date.now()}.db`;
-        tempFiles.push(dbFile);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-srvproc-real-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
 
         // Pre-seed a tenant and a scoped API key directly in the isolated SQLite DB
         // so the real server can run with NO AGENTGUARD_ADMIN_KEY configured.
@@ -260,8 +261,9 @@ describe("Real Server Process Release Verification", () => {
 
     it("AG-032: reuses pooled McpServer instances across stateless POST /mcp requests", async () => {
         const port = await getFreePort();
-        const dbFile = path.join("/tmp", `ag-real-pool-${Date.now()}.db`);
-        tempFiles.push(dbFile, `${dbFile}-wal`, `${dbFile}-shm`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-srvproc-pool-"));
+        tempDirs.push(tmpDir);
+        const dbFile = path.join(tmpDir, "agentguard.db");
 
         const adminKey = `ag_adm_${crypto.randomBytes(24).toString("hex")}`;
         const apiKey = `ag_api_${crypto.randomBytes(24).toString("hex")}`;
