@@ -8,6 +8,8 @@ backups/
 REVIEW_PACK_*
 sbom*.json
 .agent/
+.planning/
+.roo/
 .env
 *.env.local
 *.env.*.local

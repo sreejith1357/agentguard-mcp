@@ -1,6 +1,6 @@
 # AGENTS.md — AgentGuard MCP Working Rules
 
-Shared operating specification for AI coding, planning, loop, and review tools (**Antigravity**, **GSD**, **Ralph Loop**, **Roo Code**, **CodeRabbit**) working in this repository.
+Shared operating specification for AI coding and review tools (**Antigravity**, **CodeRabbit**) working in this repository.
 
 ---
 
@@ -16,8 +16,6 @@ Shared operating specification for AI coding, planning, loop, and review tools (
 - `src/db/` — Versioned idempotent SQLite migrations (`schema.ts`, `migrations.ts`) using `node:fs` / `node:path` imports.
 - `src/utils/` — Fail-closed auth/scopes (`auth.ts`, `apiKeyStore.ts`), SSRF socket pinning (`ssrfGuard.ts`), `v2` webhook signing & AES-256-GCM KEK encryption (`webhookCrypto.ts`, `webhookDispatcher.ts`), SHA-256 tamper-evident audit chain (`auditHash.ts`, `auditLogger.ts`, `verifyAuditLog.ts`, `rotateAuditKey.ts`), quota/RPM metering (`rateLimiter.ts`), and `re2`/worker regex runner (`injectionDetector.ts`, `validateToolResponse.ts`).
 - `tests/` — Unit/integration suite (`tests/*.test.ts`) and black-box tarball suite (`tests/adversarial/*.test.ts`).
-- `.planning/` — GSD specifications (`PROJECT.md`, `ROADMAP.md`, `STATE.md`).
-- `PRD.md` — Ordered task checklist executed by Ralph Loop (`npm run ralph`).
 
 ## 3. Non-Negotiable Engineering & Security Invariants
 1. **Fail-Closed Tenancy**: Never reintroduce a `"default-tenant"` fallback inside HTTP request paths (`getTenantContext()` throws `MissingTenantContextError` outside `--stdio`). Keep `AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE` defaulting to `"false"`.
