@@ -1,8 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Shared Type Definitions
  * Central contract types used across all tools and utilities.
  */
-
 
 // Health Check
 // ---------------------------------------------------------------------------
@@ -47,7 +47,10 @@ export interface SecurityScanMatch {
 
 export interface SecurityScanResult {
     prompt_injection_detected: boolean;
+    detection_method?: "signature-based";
+    limitations?: string;
     risk_level: "none" | "low" | "medium" | "high" | "critical";
+    scan_truncated?: boolean;
     matches: SecurityScanMatch[];
 }
 
@@ -67,13 +70,7 @@ export interface ValidationResult {
 // ---------------------------------------------------------------------------
 
 export type CheckpointType =
-    | "reasoning"
-    | "decision"
-    | "tool_call"
-    | "error"
-    | "milestone"
-    | "observation"
-    | string;
+    "reasoning" | "decision" | "tool_call" | "error" | "milestone" | "observation" | string;
 
 export interface CheckpointEntry {
     id: string;
@@ -86,6 +83,8 @@ export interface CheckpointEntry {
     tags?: string[];
     /** UUID of the parent checkpoint this one causally depends on. null = root node. */
     parent_checkpoint_id: string | null;
+    /** True when the original parent checkpoint was evicted (FK ON DELETE SET NULL). */
+    parent_evicted?: boolean;
     created_at: string;
 }
 
@@ -216,6 +215,7 @@ export interface BaselineRow {
     observation_count: number;
     status: BaselineStatus;
     winsorized_count: number;
+    outlier_window?: string;
     first_observed_at: string;
     last_observed_at: string;
     window_size: number;
@@ -231,4 +231,3 @@ export interface ObservationRow {
     value: number;
     recorded_at: string;
 }
-

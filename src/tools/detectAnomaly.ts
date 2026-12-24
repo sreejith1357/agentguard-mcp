@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Tool: detect_anomaly
  *
@@ -27,7 +28,9 @@ import type {
     BaselineSummaryString,
 } from "../types/index.js";
 
-const MAX_STRING_SIMILARITY_LEN = 4096;
+const MAX_STRING_SIMILARITY_LEN = 1024;
+const MAX_STRING_BASELINE_ITEMS = 100;
+const MAX_STRING_BASELINE_TOTAL_CHARS = 65_536;
 
 function mean(values: number[]): number {
     return values.reduce((s, v) => s + v, 0) / values.length;
@@ -35,8 +38,7 @@ function mean(values: number[]): number {
 
 function stddev(values: number[], avg: number): number {
     if (values.length < 2) return 0;
-    const variance =
-        values.reduce((s, v) => s + Math.pow(v - avg, 2), 0) / (values.length - 1);
+    const variance = values.reduce((s, v) => s + Math.pow(v - avg, 2), 0) / (values.length - 1);
     return Math.sqrt(variance);
 }
 
@@ -82,11 +84,9 @@ const SIMILARITY_THRESHOLDS: Record<AnomalySensitivity, number> = {
     high: 0.7,
 };
 
-function classifyNumericSeverity(
-    zScore: number,
-    sensitivity: AnomalySensitivity
-): AnomalySeverity {
+function classifyNumericSeverity(zScore: number, sensitivity: AnomalySensitivity): AnomalySeverity {
     const absZ = Math.abs(zScore);
+    if (Number.isNaN(absZ)) return "none";
     if (absZ <= Z_SCORE_THRESHOLDS[sensitivity]) return "none";
     if (absZ < 2.0) return "low";
     if (absZ < 3.0) return "medium";
@@ -94,10 +94,7 @@ function classifyNumericSeverity(
     return "critical";
 }
 
-function classifyStringSeverity(
-    sim: number,
-    sensitivity: AnomalySensitivity
-): AnomalySeverity {
+function classifyStringSeverity(sim: number, sensitivity: AnomalySensitivity): AnomalySeverity {
     const threshold = SIMILARITY_THRESHOLDS[sensitivity];
     if (sim >= threshold) return "none";
     if (sim >= 0.6) return "low";
@@ -113,6 +110,9 @@ function detectNumeric(
     metricName: string,
     context?: string
 ): AnomalyReport {
+    if (!Number.isFinite(value) || !baseline.every((b) => Number.isFinite(b))) {
+        throw new Error("INVALID_NUMERIC_INPUT: Observed value and baseline entries must be finite numbers.");
+    }
     const avg = mean(baseline);
     const sd = stddev(baseline, avg);
     const minVal = Math.min(...baseline);
@@ -121,13 +121,20 @@ function detectNumeric(
 
     let zScore: number;
     if (sd === 0) {
-        zScore = value === avg ? 0 : (value > avg ? Infinity : -Infinity);
+        zScore = value === avg ? 0 : value > avg ? Infinity : -Infinity;
     } else {
         zScore = (value - avg) / sd;
     }
 
     const anomalyDetected = Math.abs(zScore) > threshold;
     const severity = classifyNumericSeverity(zScore, sensitivity);
+
+    const safeZScore = Number.isFinite(zScore)
+        ? Math.round(zScore * 10000) / 10000
+        : zScore > 0
+          ? Number.MAX_SAFE_INTEGER
+          : -Number.MAX_SAFE_INTEGER;
+    const zDisplay = Number.isFinite(zScore) ? zScore.toFixed(3) : zScore > 0 ? "+INF" : "-INF";
 
     const baselineSummary: BaselineSummaryNumeric = {
         mean: Math.round(avg * 10000) / 10000,
@@ -138,16 +145,12 @@ function detectNumeric(
     };
 
     const verdict = anomalyDetected
-        ? `⚠️ Anomaly detected on "${metricName}": z-score ${zScore.toFixed(3)} exceeds ${threshold}σ threshold (${sensitivity} sensitivity)`
-        : `✅ "${metricName}" is within normal range: z-score ${zScore.toFixed(3)} ≤ ${threshold}σ`;
+        ? `⚠️ Anomaly detected on "${metricName}": z-score ${zDisplay} exceeds ${threshold}σ threshold (${sensitivity} sensitivity)`
+        : `✅ "${metricName}" is within normal range: z-score ${zDisplay} ≤ ${threshold}σ`;
 
     const recommendation = anomalyDetected
         ? `Severity is ${severity.toUpperCase()}. Investigate "${metricName}" before proceeding. Value ${value} deviates significantly from baseline mean of ${avg.toFixed(4)}.`
         : `Value is statistically consistent with baseline. Safe to proceed.`;
-
-    const safeZScore = Number.isFinite(zScore)
-        ? Math.round(zScore * 10000) / 10000
-        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
 
     return {
         anomaly_detected: anomalyDetected,
@@ -173,7 +176,18 @@ function detectString(
     metricName: string,
     context?: string
 ): AnomalyReport {
-    const similarities = baseline.map((b) => similarity(value, b));
+    const cappedBaseline: string[] = [];
+    let totalChars = 0;
+    for (const item of baseline.slice(0, MAX_STRING_BASELINE_ITEMS)) {
+        const sliced = item.slice(0, MAX_STRING_SIMILARITY_LEN);
+        if (totalChars + sliced.length > MAX_STRING_BASELINE_TOTAL_CHARS && cappedBaseline.length > 0) {
+            break;
+        }
+        cappedBaseline.push(sliced);
+        totalChars += sliced.length;
+    }
+
+    const similarities = cappedBaseline.map((b) => similarity(value, b));
     const minSim = Math.min(...similarities);
     const maxSim = Math.max(...similarities);
     const avgSim = similarities.reduce((s, v) => s + v, 0) / similarities.length;
@@ -226,12 +240,12 @@ export function detectAnomalyTool(server: McpServer): void {
                 "Compare an agent output or metric against expected baseline patterns and flag statistical outliers before they propagate downstream. Uses z-score analysis for numeric values and Levenshtein similarity for strings.",
             inputSchema: {
                 value: z
-                    .union([safeNumericSchema, z.string()])
+                    .union([safeNumericSchema, z.string().max(16384)])
                     .describe("The current observed value or agent output to check"),
                 baseline: z
                     .union([
                         z.array(safeNumericSchema).min(1).max(1000),
-                        z.array(z.string()).min(1).max(1000),
+                        z.array(z.string().max(16384)).min(1).max(1000),
                     ])
                     .optional()
                     .describe(
@@ -262,9 +276,7 @@ export function detectAnomalyTool(server: McpServer): void {
             try {
                 const sens = sensitivity ?? "medium";
                 const hasManualBaseline =
-                    baseline !== undefined &&
-                    Array.isArray(baseline) &&
-                    baseline.length > 0;
+                    baseline !== undefined && Array.isArray(baseline) && baseline.length > 0;
 
                 if (hasManualBaseline) {
                     if (typeof value === "number") {
@@ -277,13 +289,17 @@ export function detectAnomalyTool(server: McpServer): void {
                                 baseline_summary: { mean: 0, stddev: 0, min: 0, max: 0, count: 0 },
                                 severity: "none",
                                 sensitivity_used: sens,
-                                verdict: "❌ Type mismatch: value is numeric but baseline contains non-numeric values",
-                                recommendation: "Ensure all baseline values are numbers when checking a numeric metric",
+                                verdict:
+                                    "❌ Type mismatch: value is numeric but baseline contains non-numeric values",
+                                recommendation:
+                                    "Ensure all baseline values are numbers when checking a numeric metric",
                                 baseline_source: "manual",
                                 timestamp: new Date().toISOString(),
                             });
                         }
-                        return buildResponse(detectNumeric(value, baseline as number[], sens, metric_name, context));
+                        return buildResponse(
+                            detectNumeric(value, baseline as number[], sens, metric_name, context)
+                        );
                     } else {
                         if (!baseline!.every((b) => typeof b === "string")) {
                             return buildResponse<AnomalyReport>({
@@ -291,23 +307,34 @@ export function detectAnomalyTool(server: McpServer): void {
                                 metric_name,
                                 observed_value: value,
                                 value_type: "string",
-                                baseline_summary: { min_similarity: 0, max_similarity: 0, avg_similarity: 0, count: 0 },
+                                baseline_summary: {
+                                    min_similarity: 0,
+                                    max_similarity: 0,
+                                    avg_similarity: 0,
+                                    count: 0,
+                                },
                                 severity: "none",
                                 sensitivity_used: sens,
-                                verdict: "❌ Type mismatch: value is string but baseline contains non-string values",
-                                recommendation: "Ensure all baseline values are strings when checking a string metric",
+                                verdict:
+                                    "❌ Type mismatch: value is string but baseline contains non-string values",
+                                recommendation:
+                                    "Ensure all baseline values are strings when checking a string metric",
                                 baseline_source: "manual",
                                 timestamp: new Date().toISOString(),
                             });
                         }
-                        return buildResponse(detectString(value, baseline as string[], sens, metric_name, context));
+                        return buildResponse(
+                            detectString(value, baseline as string[], sens, metric_name, context)
+                        );
                     }
                 }
 
                 const { MIN_ACTIVE_SAMPLES } = getBaselineConfig();
                 const learnedRow = await getBaselineAsync(metric_name);
+                const isDegraded = learnedRow?.status === "degraded";
                 const isBaselineActive =
                     learnedRow !== undefined &&
+                    !isDegraded &&
                     (learnedRow.status === "active" || learnedRow.observation_count >= MIN_ACTIVE_SAMPLES);
 
                 const confidencePercent = learnedRow
@@ -317,14 +344,28 @@ export function detectAnomalyTool(server: McpServer): void {
                     : 0;
 
                 if (learnedRow && isBaselineActive && typeof value === "number") {
+                    if (!Number.isFinite(value)) {
+                        throw new Error("INVALID_NUMERIC_INPUT: Observed value must be a finite number.");
+                    }
                     const avg = learnedRow.ema_mean;
                     const rawSd = Math.sqrt(learnedRow.ema_variance);
-                    const sd = Math.max(rawSd, 0.05 * Math.abs(avg), 1.0);
+                    const sd = Math.max(rawSd, 0.05 * Math.abs(avg), 1e-6);
                     const threshold = Z_SCORE_THRESHOLDS[sens];
 
                     const zScore = sd === 0 ? (value === avg ? 0 : Infinity) : (value - avg) / sd;
                     const anomalyDetected = Math.abs(zScore) > threshold;
                     const severity = classifyNumericSeverity(zScore, sens);
+
+                    const safeZScore = Number.isFinite(zScore)
+                        ? Math.round(zScore * 10000) / 10000
+                        : zScore > 0
+                          ? Number.MAX_SAFE_INTEGER
+                          : -Number.MAX_SAFE_INTEGER;
+                    const zDisplay = Number.isFinite(zScore)
+                        ? zScore.toFixed(3)
+                        : zScore > 0
+                          ? "+INF"
+                          : "-INF";
 
                     const baselineSummary: BaselineSummaryNumeric = {
                         mean: Math.round(avg * 10000) / 10000,
@@ -335,16 +376,12 @@ export function detectAnomalyTool(server: McpServer): void {
                     };
 
                     const verdict = anomalyDetected
-                        ? `⚠️ Anomaly detected on "${metric_name}": z-score ${zScore.toFixed(3)} exceeds ${threshold}σ threshold (${sens} sensitivity)`
-                        : `✅ "${metric_name}" is within normal range: z-score ${zScore.toFixed(3)} ≤ ${threshold}σ`;
+                        ? `⚠️ Anomaly detected on "${metric_name}": z-score ${zDisplay} exceeds ${threshold}σ threshold (${sens} sensitivity)`
+                        : `✅ "${metric_name}" is within normal range: z-score ${zDisplay} ≤ ${threshold}σ`;
 
                     const recommendation = anomalyDetected
                         ? `Severity is ${severity.toUpperCase()}. Investigate "${metric_name}" before proceeding. Value ${value} deviates significantly from learned baseline mean of ${avg.toFixed(4)}.`
                         : `Value is statistically consistent with learned baseline. Safe to proceed.`;
-
-                    const safeZScore = Number.isFinite(zScore)
-                        ? Math.round(zScore * 10000) / 10000
-                        : (zScore > 0 ? Number.MAX_SAFE_INTEGER : -Number.MAX_SAFE_INTEGER);
 
                     if (anomalyDetected) {
                         const ctx = getTenantContext();
@@ -381,6 +418,17 @@ export function detectAnomalyTool(server: McpServer): void {
                             confidence_percent: confidencePercent,
                             observation_count: learnedRow.observation_count,
                         },
+                        timestamp: new Date().toISOString(),
+                    });
+                }
+
+                if (isDegraded) {
+                    return buildResponse({
+                        error: "BASELINE_DEGRADED",
+                        metric_name,
+                        status: "degraded",
+                        message: `Learned baseline for "${metric_name}" is degraded (poisoned outlier rate or stale observations). Call reset_baseline or pass a manual baseline array.`,
+                        hint: "Use reset_baseline to clear compromised baseline data before relying on adaptive anomaly detection.",
                         timestamp: new Date().toISOString(),
                     });
                 }

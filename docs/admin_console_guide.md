@@ -1,6 +1,6 @@
 # AgentGuard MCP Admin Console — Master User Guide & Tutorial
 
-Welcome to your complete masterclass for the **AgentGuard MCP Admin Console (v3.1.0 Enterprise)**! 
+Welcome to your complete guide for the **AgentGuard MCP Admin Console (`v4.0.0`)**!
 
 Whether you are managing local test agents or operating a multi-tenant SaaS control plane in production, this guide breaks down **every single tab, form, button, metric, badge, and workflow** in plain, simple English.
 
@@ -30,7 +30,7 @@ Located at the very top of the screen, the header bar allows you to connect to t
 
 | UI Element | Type | Purpose & How to Use |
 | :--- | :--- | :--- |
-| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v3.1.0 Enterprise`. |
+| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v4.0.0`. |
 | **Host Input** | Text Box | Shows the backend server URL (defaults to `http://localhost:3000`). If managing a remote deployment, enter its address here. |
 | **Key Input** | Password Field | Displays `••••••••` representing your current `AGENTGUARD_ADMIN_KEY`. You can edit this field at any time to switch admin keys. |
 | **`● Live` Indicator** | Status Badge | Flashes green when the dashboard is successfully receiving real-time data from the server. |
@@ -56,7 +56,7 @@ Directly beneath the header bar, four metric cards give you an instant heartbeat
 * **Why it matters**: Each external API or tool used by your agents has a dedicated circuit breaker to stop cascading failures.
 
 ### 4. `AVG LATENCY`
-* **What it displays**: The average database response time (typically `< 10ms` thanks to SQLite WAL mode).
+* **What it displays**: The average database response time (sub-millisecond for in-memory L1 cache reads; typically single-digit to low-tens of milliseconds end-to-end on HTTP calls).
 * **Why it matters**: Verifies that AgentGuard's governance layer adds zero noticeable delay to your agent's execution loop.
 
 ---
@@ -112,7 +112,7 @@ Use this form to onboard a new company, project, or developer:
 #### Action Buttons in Tenants Table:
 * **`📝` (Edit Notes)**: Opens a popup window to edit internal customer notes at any time.
 * **`⏸️` / `▶️` (Suspend / Activate)**: 
-  * Clicking `⏸️` **suspends** the tenant immediately. All API keys associated with this tenant will instantly return `403 Forbidden` errors to the agent!
+  * Clicking `⏸️` **suspends** the tenant. API keys associated with this tenant return `401 Unauthorized` errors (immediately locally, or up to the L1 auth cache TTL across Postgres replicas)!
   * Clicking `▶️` **reactivates** a suspended tenant.
 * **`🗑️` (Delete)**: Permanently deletes the tenant and revokes all their API keys.
 
@@ -125,15 +125,17 @@ Use this form to onboard a new company, project, or developer:
 #### A. "Generate Live API Key" Form
 1. **Assign to Tenant**: Select which registered tenant owns this key from the drop-down list.
 2. **Key Description**: Give the key a clear label (e.g. `Production Customer Service Agent` or `Staging Bot`).
-3. **`🔑 Generate Key` Button**: Generates a cryptographically strong 256-bit API key.
+3. **Tool Scopes (Optional CSV)**: Restrict this key to specific MCP tools (e.g. `health_check,detect_anomaly`). Leave blank for full tool access.
+4. **Expires In Days (Optional)**: Set an automatic expiration window (`1`–`3650` days). Leave blank for non-expiring keys.
+5. **`🔑 Generate Key` Button**: Generates a cryptographically random 192-bit API key (`24` random bytes).
 
 #### B. The New Key Alert Box (CRITICAL!)
 When you generate a new key, a bright green box appears at the top of the console showing two critical pieces of information:
 
 1. **Raw API Key**: E.g., `ag_live_a1b2c3d4e5f6...`
    * **Important**: This key is shown **ONLY ONCE**. Copy it immediately!
-2. **Bearer Token Format**: E.g., `Bearer ag_live_a1b2c3d4e5f6...`
-   * Contains a handy `Copy Bearer` button so you can copy the exact header format needed in HTTP/MCP clients.
+2. **Authorization Header**: `Bearer ag_live_a1b2c3d4e5f6...`
+   * Contains a handy `Copy Bearer` button so you can copy the exact header value needed in HTTP/MCP clients.
 
 #### C. Active API Keys Table
 
@@ -142,9 +144,11 @@ When you generate a new key, a bright green box appears at the top of the consol
 | **Prefix** | The safe public identifier of the key (e.g. `ag_live_a1b2...`). The secret portion is hidden. |
 | **Name** | The description label you assigned to the key. |
 | **Tenant ID** | The tenant who owns this key. |
-| **Created** | Date and time the key was generated. |
-| **Last Used** | Timestamp of the key's last successful API request (or `Never`). |
-| **Action (`🚫 Revoke`)** | Immediately invalidates the key. Any agent using this key will be blocked instantly. |
+| **Scopes** | Allowed MCP tool scopes for the key (`All tools` if unrestricted). |
+| **Expires** | Expiration date (`Never` if non-expiring). |
+| **Created** | Date the key was generated. |
+| **Last Used** | Date of the key's last successful API request (or `Never`). |
+| **Action (`Revoke`)** | Immediately invalidates the key. Any agent using this key will be blocked instantly. |
 
 ---
 
@@ -155,11 +159,11 @@ When you generate a new key, a bright green box appears at the top of the consol
 #### Understanding Circuit Breaker States:
 
 * **`CLOSED` (Green Badge)**: Normal state. All tool calls pass through without interference.
-* **`OPEN` (Red Badge)**: **TRIPPED STATE!** The target tool or API failed repeatedly (5+ errors). AgentGuard blocks all calls to this tool automatically to prevent budget drain and rate limit bans.
-* **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard allows 1 test call through to see if the target service has recovered.
+* **`OPEN` (Red Badge)**: **TRIPPED STATE!** The target tool or API failed repeatedly (5+ errors). `get_circuit_state` advises callers to pause downstream calls to avoid budget drain and rate limit bans until cooldown or manual reset.
+* **`HALF_OPEN` (Yellow Badge)**: Testing recovery. AgentGuard grants a single atomic probe lease (`probe_leased: true`) on `OPEN` → `HALF_OPEN` transition and instructs concurrent callers to wait (`probe_in_flight: true`).
 
 #### Controls in Circuit Grid:
-* **`⚡ Reset Circuit` Button**: If a circuit is `OPEN` (red) or `HALF_OPEN` (yellow), clicking this button manually forces the circuit back to `CLOSED` (green), allowing calls to resume immediately.
+* **`⚡ Reset Circuit` Button**: If a circuit is `OPEN` (red) or `HALF_OPEN` (yellow), clicking this button atomically resets the circuit back to `CLOSED` (green) in the database without clobbering concurrent status updates.
 
 ---
 
@@ -173,17 +177,27 @@ When you generate a new key, a bright green box appears at the top of the consol
 3. **Events to Subscribe**: Check the event types you want to monitor:
    * `circuit.tripped`: Fires whenever an agent tool fails 5 times and trips a circuit.
    * `anomaly.detected`: Fires when unexpected tool parameter formats or prompt injection signatures are flagged.
-   * `quota.warning`: Fires when a tenant reaches 80% or 100% of their monthly request quota.
+   * `quota.warning`: Fires when a tenant reaches 80% or its full monthly request quota.
 4. **`🔔 Add Webhook` Button**: Registers the endpoint.
 
 #### B. Active Webhooks Table
 Shows all registered webhooks, their tenant assignment, subscribed event badges, and a `🗑️ Delete` button to unregister them.
 
+#### C. Webhook Signature Verification & `v1 -> v2` Migration
+Outbound webhook POST requests include:
+- `X-AgentGuard-Signature-Version: v2`
+- `X-AgentGuard-Signature: t=<unix_seconds>,v2=<hex_hmac_v2>,v1=<hex_hmac_v1>` by default (`v2` signs `` `${t}.${raw_body}` ``; legacy `v1` signs `` `${raw_body}` `` unless `WEBHOOK_SIGNATURE_V1=false` is set).
+
+**Migration steps for receivers:**
+1. Update your webhook verification middleware (or Python SDK `verify_webhook_signature`) to read `X-AgentGuard-Signature-Version` and verify `v2` over `${t}.${raw_body}` within a 300s timestamp tolerance.
+2. During transition, both legacy `v1`-only receivers (reading `v1=` from `X-AgentGuard-Signature`) and new `v2` receivers continue validating deliveries side by side.
+3. Once all receivers validate `v2`, set `WEBHOOK_SIGNATURE_V1=false` on AgentGuard and require `signature_version="v2"` in receivers to reject legacy `v1` downgrades.
+
 ---
 
 ### Tab 6: 🛡️ Security Audit Trail
 
-**Purpose**: An immutable, append-only security log recording every administrative action performed in the system.
+**Purpose**: A tamper-evident (SHA-256 hash-chained), TTL-retained security log (`AUDIT_LOG_TTL_DAYS`) recording administrative actions performed in the system.
 
 #### Audit Trail Table Columns:
 

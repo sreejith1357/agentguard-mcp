@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Tool: log_checkpoint
  *
@@ -10,16 +11,69 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildResponse, buildErrorResponse } from "../utils/response.js";
-import {
-    append,
-    querySessionHistoryAsync,
-    CheckpointLimitError,
-    MAX_CHECKPOINTS,
-} from "../utils/storage.js";
+import { append, parentCheckpointExistsInSessionAsync, querySessionHistoryAsync } from "../utils/storage.js";
 import { detectExecutionLoop } from "../utils/loopDetector.js";
 import { getTenantContext } from "../utils/auth.js";
 import { dispatchWebhookEvent } from "../utils/webhookDispatcher.js";
 import type { CheckpointEntry, LogCheckpointResult } from "../types/index.js";
+
+const MAX_PAYLOAD_BYTES = 32_768;
+const MAX_PAYLOAD_KEYS = 200;
+const MAX_PAYLOAD_DEPTH = 16;
+
+function validateJsonPayloadLimits(val: unknown, fieldName: string): string | null {
+    if (val === undefined) return null;
+
+    const stack: Array<{ node: unknown; depth: number }> = [{ node: val, depth: 1 }];
+    let keyCount = 0;
+
+    while (stack.length > 0) {
+        const { node, depth } = stack.pop()!;
+        if (depth > MAX_PAYLOAD_DEPTH) {
+            return `${fieldName} exceeds maximum nesting depth (${MAX_PAYLOAD_DEPTH}).`;
+        }
+        if (node !== null && typeof node === "object") {
+            if (Array.isArray(node)) {
+                keyCount += node.length;
+                if (keyCount > MAX_PAYLOAD_KEYS) {
+                    return `${fieldName} exceeds maximum key/item count (${MAX_PAYLOAD_KEYS}).`;
+                }
+                for (let i = 0; i < node.length; i++) {
+                    stack.push({ node: node[i], depth: depth + 1 });
+                }
+            } else {
+                const keys = Object.keys(node as Record<string, unknown>);
+                keyCount += keys.length;
+                if (keyCount > MAX_PAYLOAD_KEYS) {
+                    return `${fieldName} exceeds maximum key count (${MAX_PAYLOAD_KEYS}).`;
+                }
+                for (const k of keys) {
+                    stack.push({ node: (node as Record<string, unknown>)[k], depth: depth + 1 });
+                }
+            }
+        }
+    }
+
+    try {
+        const serialized = JSON.stringify(val);
+        if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > MAX_PAYLOAD_BYTES) {
+            return `${fieldName} exceeds maximum serialized JSON size (${MAX_PAYLOAD_BYTES} bytes).`;
+        }
+    } catch {
+        return `${fieldName} contains non-serializable structure.`;
+    }
+
+    return null;
+}
+
+function addPayloadLimitSuperRefine(fieldName: string) {
+    return (val: unknown, ctx: z.RefinementCtx) => {
+        const msg = validateJsonPayloadLimits(val, fieldName);
+        if (msg) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, message: msg });
+        }
+    };
+}
 
 export function logCheckpointTool(server: McpServer): void {
     server.registerTool(
@@ -51,7 +105,8 @@ export function logCheckpointTool(server: McpServer): void {
                         "The agent's current reasoning, decision rationale, tool call summary, or error description."
                     ),
                 metadata: z
-                    .record(z.string(), z.unknown())
+                    .record(z.string().max(128), z.unknown())
+                    .superRefine(addPayloadLimitSuperRefine("metadata"))
                     .optional()
                     .describe(
                         "Optional structured context: tool names, input hashes, confidence scores, model parameters, etc."
@@ -83,6 +138,7 @@ export function logCheckpointTool(server: McpServer): void {
                     .describe("Optional status (e.g. 'started', 'completed', 'failed')"),
                 tool_input: z
                     .unknown()
+                    .superRefine(addPayloadLimitSuperRefine("tool_input"))
                     .optional()
                     .describe("Optional tool input parameters for parameter-repetition loop detection"),
                 step_index: z
@@ -124,11 +180,49 @@ export function logCheckpointTool(server: McpServer): void {
             loop_threshold,
         }) => {
             try {
+                const metaErr = validateJsonPayloadLimits(metadata, "metadata");
+                const inputErr = validateJsonPayloadLimits(tool_input, "tool_input");
+                const limitError = metaErr || inputErr;
+                if (limitError) {
+                    return buildResponse({
+                        logged: false,
+                        error: "PAYLOAD_LIMIT_EXCEEDED",
+                        message: limitError,
+                        limits: {
+                            max_bytes: MAX_PAYLOAD_BYTES,
+                            max_keys: MAX_PAYLOAD_KEYS,
+                            max_depth: MAX_PAYLOAD_DEPTH,
+                        },
+                        timestamp: new Date().toISOString(),
+                    });
+                }
+
+                if (parent_checkpoint_id !== undefined) {
+                    const parentExists = await parentCheckpointExistsInSessionAsync(
+                        session_id,
+                        parent_checkpoint_id
+                    );
+                    if (!parentExists) {
+                        return buildResponse({
+                            logged: false,
+                            error: "PARENT_NOT_FOUND",
+                            parent_checkpoint_id,
+                            session_id,
+                            message:
+                                "Referenced parent_checkpoint_id does not exist in the current tenant, project, and session.",
+                            timestamp: new Date().toISOString(),
+                        });
+                    }
+                }
+
                 const checkpointId = crypto.randomUUID();
                 const now = new Date().toISOString();
 
                 const mergedMetadata: Record<string, unknown> | undefined =
-                    metadata || tool_name !== undefined || tool_input !== undefined || step_index !== undefined
+                    metadata ||
+                    tool_name !== undefined ||
+                    tool_input !== undefined ||
+                    step_index !== undefined
                         ? {
                               ...(metadata ?? {}),
                               ...(tool_name !== undefined ? { tool_name } : {}),
@@ -206,17 +300,6 @@ export function logCheckpointTool(server: McpServer): void {
 
                 return buildResponse(result);
             } catch (error) {
-                if (error instanceof CheckpointLimitError) {
-                    return buildResponse({
-                        logged: false,
-                        error: "CHECKPOINT_LIMIT_REACHED",
-                        session_id: error.sessionId,
-                        limit: error.limit,
-                        message: error.message,
-                        hint: `Set MAX_CHECKPOINTS env var above ${MAX_CHECKPOINTS} to increase the limit, or use a new session_id to start fresh.`,
-                        timestamp: new Date().toISOString(),
-                    });
-                }
                 return buildErrorResponse("log_checkpoint", error);
             }
         }

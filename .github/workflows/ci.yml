@@ -2,17 +2,137 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "audit/**", "fix/**"]
   pull_request:
     branches: [main, master]
 
-jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+permissions:
+  contents: read
 
-      - uses: actions/setup-node@v4
+jobs:
+  consistency:
+    name: Consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies and build package
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run repository consistency checks
+        run: node scripts/check-consistency.mjs
+
+  lint-and-typecheck:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint, format check, strict typecheck, and build
+        run: |
+          npm run lint
+          npm run format:check
+          npm run build
+
+      - name: Strict unused-symbols check
+        run: npx --no-install tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: Verify manifest version consistency
+        run: node scripts/check-versions.mjs
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Python SDK bytecode compile check
+        run: python -m compileall -q sdk/python/agentguard sdk/python/tests
+
+  test-matrix:
+    name: Test Matrix (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript build
+        run: npm run build
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python build tooling & SDK dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools build
+          python -m pip install -e sdk/python
+
+      - name: Run unit & integration suite with coverage thresholds (Node 22)
+        run: >
+          node scripts/run-tests-with-min.mjs --min 180
+          --experimental-test-coverage
+          --test-coverage-exclude="dist/**"
+          --test-coverage-exclude="tests/**"
+          --test-coverage-lines=80
+          --test-coverage-branches=70
+          --test-coverage-functions=75
+          "tests/*.test.ts"
+
+      - name: Run Python SDK tests & build packages
+        run: |
+          PYTHONPATH=sdk/python python -m unittest discover -s sdk/python/tests -v
+          python -m build sdk/python
+
+  test-postgres:
+    name: Full Suite (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentguard_ci_password
+          POSTGRES_DB: agentguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
         with:
           node-version: "22"
           cache: "npm"
@@ -23,6 +143,420 @@ jobs:
       - name: TypeScript build
         run: npm run build
 
-      - name: Run unit and integration tests
-        run: npm test
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
 
+      - name: Install Python build tooling & SDK dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools build
+          python -m pip install -e sdk/python
+
+      - name: Run fast unit & integration suite against PostgreSQL backend
+        env:
+          STORAGE_BACKEND: postgres
+          DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
+        run: node scripts/run-tests-with-min.mjs --min 180 "tests/*.test.ts"
+
+  adversarial-sqlite:
+    name: Adversarial Suite (Packed Tarball + SQLite + Strict npm install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and build package
+        run: |
+          python -m pip install --upgrade pip setuptools build
+          python -m pip install -e sdk/python
+          npm ci
+          npm run build
+
+      - name: Pack npm tarball and run adversarial suite against SQLite
+        env:
+          STORAGE_BACKEND: sqlite
+          AGENTGUARD_ADVERSARIAL_STRICT_INSTALL: "true"
+          ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-sqlite-results.jsonl
+        run: |
+          rm -f /tmp/adversarial-sqlite-results.jsonl
+          rm -rf /tmp/adv-pack /tmp/adv-shared-sqlite
+          mkdir -p /tmp/adv-pack /tmp/adv-shared-sqlite
+          TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
+          export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm --prefix /tmp/adv-shared-sqlite install --no-save --no-audit --no-fund --no-update-notifier "$AGENTGUARD_ADVERSARIAL_TARBALL"
+          export AGENTGUARD_ADVERSARIAL_SHARED_INSTALL_DIR="/tmp/adv-shared-sqlite"
+          npm run test:adversarial
+
+      - name: Report adversarial harness mode and per-suite results (SQLite)
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/adversarial-sqlite-results.jsonl";
+            if (!fs.existsSync(p)) {
+              console.log("No adversarial JSONL results recorded.");
+              process.exit(0);
+            }
+            const rows = fs.readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+            const modes = [...new Set(rows.map((r) => `${r.installMode}:${r.storageBackend}`))];
+            const by = {};
+            for (const r of rows) {
+              by[r.suite] ??= { total: 0, pass: 0, fail: 0 };
+              by[r.suite].total += 1;
+              by[r.suite][r.status === "PASS" ? "pass" : "fail"] += 1;
+            }
+            const summary = {
+              modes,
+              total: rows.length,
+              pass: rows.filter((r) => r.status === "PASS").length,
+              fail: rows.filter((r) => r.status === "FAIL").length,
+              by,
+            };
+            console.log(JSON.stringify(summary, null, 2));
+            for (const f of rows.filter((r) => r.status !== "PASS")) {
+              console.log(`::error::[${f.suite}] ${f.id}: observed=${f.observed}; evidence=${f.evidence}`);
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `### Adversarial SQLite Summary\n- Harness mode(s): \`${modes.join(", ")}\`\n- Total checks: ${summary.total}, Pass: ${summary.pass}, Fail: ${summary.fail}\n`
+              );
+            }
+          '
+
+  adversarial-postgres:
+    name: Adversarial Suite (Packed Tarball + PostgreSQL 16 + Strict npm install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentguard_ci_password
+          POSTGRES_DB: agentguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and build package
+        run: |
+          python -m pip install --upgrade pip setuptools build
+          python -m pip install -e sdk/python
+          npm ci
+          npm run build
+
+      - name: Pack npm tarball and run adversarial suite against PostgreSQL 16
+        env:
+          STORAGE_BACKEND: postgres
+          DATABASE_URL: postgresql://postgres:agentguard_ci_password@127.0.0.1:5432/agentguard
+          AGENTGUARD_ADVERSARIAL_STRICT_INSTALL: "true"
+          ADVERSARIAL_RESULTS_JSONL: /tmp/adversarial-postgres-results.jsonl
+        run: |
+          rm -f /tmp/adversarial-postgres-results.jsonl
+          rm -rf /tmp/adv-pack /tmp/adv-shared-pg
+          mkdir -p /tmp/adv-pack /tmp/adv-shared-pg
+          TARBALL="$(npm pack --pack-destination /tmp/adv-pack | tail -n 1)"
+          export AGENTGUARD_ADVERSARIAL_TARBALL="/tmp/adv-pack/${TARBALL}"
+          npm --prefix /tmp/adv-shared-pg install --no-save --no-audit --no-fund --no-update-notifier "$AGENTGUARD_ADVERSARIAL_TARBALL"
+          export AGENTGUARD_ADVERSARIAL_SHARED_INSTALL_DIR="/tmp/adv-shared-pg"
+          npm run test:adversarial:pg
+
+      - name: Report adversarial harness mode and per-suite results
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/adversarial-postgres-results.jsonl";
+            if (!fs.existsSync(p)) {
+              console.log("No adversarial JSONL results recorded.");
+              process.exit(0);
+            }
+            const rows = fs.readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+            const modes = [...new Set(rows.map((r) => `${r.installMode}:${r.storageBackend}`))];
+            const by = {};
+            for (const r of rows) {
+              by[r.suite] ??= { total: 0, pass: 0, fail: 0 };
+              by[r.suite].total += 1;
+              by[r.suite][r.status === "PASS" ? "pass" : "fail"] += 1;
+            }
+            const summary = {
+              modes,
+              total: rows.length,
+              pass: rows.filter((r) => r.status === "PASS").length,
+              fail: rows.filter((r) => r.status === "FAIL").length,
+              by,
+            };
+            console.log(JSON.stringify(summary, null, 2));
+            for (const f of rows.filter((r) => r.status !== "PASS")) {
+              console.log(`::error::[${f.suite}] ${f.id}: observed=${f.observed}; evidence=${f.evidence}`);
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                `### Adversarial PostgreSQL Summary\n- Harness mode(s): \`${modes.join(", ")}\`\n- Total checks: ${summary.total}, Pass: ${summary.pass}, Fail: ${summary.fail}\n`
+              );
+            }
+          '
+
+  real-client-e2e:
+    name: Real-Client E2E (Packed Tarball + npx + SDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies and build package
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run clean tarball real-client e2e over stdio & Streamable HTTP
+        run: node scripts/real-client-e2e.mjs --strict-npm-install
+
+  codeql:
+    name: CodeQL SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["javascript-typescript", "python"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: github/codeql-action/init@51f77329afa6477de8c49fc9c7046c15b9a4e79d # v3.29.5
+        with:
+          languages: ${{ matrix.language }}
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - uses: github/codeql-action/autobuild@51f77329afa6477de8c49fc9c7046c15b9a4e79d # v3.29.5
+
+      - uses: github/codeql-action/analyze@51f77329afa6477de8c49fc9c7046c15b9a4e79d # v3.29.5
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/dependency-review-action@9129d7d40b8c12c1ed0f60400d00c92d437adcce # v4.1.3
+        with:
+          fail-on-severity: high
+          deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0
+
+  supply-chain-audit:
+    name: npm audit & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run npm audit
+        run: npm audit --audit-level=high
+
+      - name: Verify GitHub Action SHA pins match commented tags
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-action-pins.mjs
+
+      - name: Generate CycloneDX SBOM
+        run: npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --output-file sbom.cdx.json
+
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: cyclonedx-sbom
+          path: sbom.cdx.json
+
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  docker-build-and-scan:
+    name: Docker Build & Trivy Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build container image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: agentguard-mcp:ci
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: agentguard-mcp:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  docker-compose-persistence:
+    name: Docker Compose Persistence E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Generate .env and verify Compose persistence across restart
+        run: |
+          npm run init:env
+          docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+          node -e '
+            (async () => {
+              const fs = require("node:fs");
+              const assert = require("node:assert/strict");
+              const envText = fs.readFileSync(".env", "utf8");
+              const apiKey = envText.match(/^AGENTGUARD_API_KEY=(.+)$/m)[1].trim();
+              const waitReady = async () => {
+                for (let i = 0; i < 60; i++) {
+                  try {
+                    const r = await fetch("http://127.0.0.1:3000/readyz");
+                    if (r.status === 200) return;
+                  } catch {}
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+                throw new Error("Timed out waiting for /readyz");
+              };
+              await waitReady();
+              const logRes = await fetch("http://127.0.0.1:3000/mcp", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json, text/event-stream",
+                  Authorization: "Bearer " + apiKey,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: {
+                    name: "log_checkpoint",
+                    arguments: {
+                      session_id: "compose-persist-e2e",
+                      checkpoint_type: "milestone",
+                      content: "Persisted across compose restart",
+                    },
+                  },
+                }),
+              });
+              assert.equal(logRes.status, 200);
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+          docker compose --env-file .env -f deploy/docker-compose.yml down
+          docker compose --env-file .env -f deploy/docker-compose.yml up -d
+          node -e '
+            (async () => {
+              const fs = require("node:fs");
+              const assert = require("node:assert/strict");
+              const envText = fs.readFileSync(".env", "utf8");
+              const apiKey = envText.match(/^AGENTGUARD_API_KEY=(.+)$/m)[1].trim();
+              for (let i = 0; i < 60; i++) {
+                try {
+                  const r = await fetch("http://127.0.0.1:3000/readyz");
+                  if (r.status === 200) break;
+                } catch {}
+                if (i === 59) throw new Error("Timed out waiting for /readyz after restart");
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+              const histRes = await fetch("http://127.0.0.1:3000/mcp", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json, text/event-stream",
+                  Authorization: "Bearer " + apiKey,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: {
+                    name: "get_session_history",
+                    arguments: { session_id: "compose-persist-e2e" },
+                  },
+                }),
+              });
+              assert.equal(histRes.status, 200);
+              const body = await histRes.text();
+              assert.ok(body.includes("Persisted across compose restart"), "Checkpoint did not persist across compose down/up");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+      - name: Cleanup Compose stack
+        if: always()
+        run: |
+          docker compose --env-file .env -f deploy/docker-compose.yml down -v || true
+          rm -f .env

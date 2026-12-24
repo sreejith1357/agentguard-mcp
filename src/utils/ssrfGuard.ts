@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Socket-Level SSRF & DNS Rebinding Guard
  *
@@ -16,6 +17,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { URL } from "node:url";
+import { PACKAGE_VERSION } from "./version.js";
 
 // ---------------------------------------------------------------------------
 // SSRF Block Categories
@@ -121,6 +123,7 @@ export function parseIPv6(ipStr: string): number[] | null {
     const fullHex = [...firstHex, ...zeros, ...secondHex];
 
     if (fullHex.length !== 8) return null;
+    if (fullHex.some((h) => !/^[0-9a-f]{1,4}$/i.test(h))) return null;
 
     const words = fullHex.map((h) => parseInt(h, 16));
     if (words.some((w) => isNaN(w) || w < 0 || w > 0xffff)) return null;
@@ -155,15 +158,44 @@ export function extractEmbeddedIPv4(words: number[]): string | null {
 // CIDR Range Validation Engine
 // ---------------------------------------------------------------------------
 
+function stripUserinfoAndTrailingDot(hostname: string): string {
+    let clean = hostname.trim();
+    const atIdx = clean.lastIndexOf("@");
+    if (atIdx !== -1) {
+        clean = clean.slice(atIdx + 1);
+    }
+    clean = clean.replace(/\.+$/, "");
+    if (clean.startsWith("[") && clean.endsWith("]")) {
+        clean = clean.slice(1, -1).replace(/\.+$/, "");
+    }
+    return clean;
+}
+
+/**
+ * Canonicalizes decimal/octal/hex/shorthand IPv4 representations (e.g. `2130706433`,
+ * `0177.0.0.1`, `0x7f000001`, `127.1`) into standard dotted-quad IPv4 strings, or null.
+ */
+export function canonicalizeIPv4Literal(hostname: string): string | null {
+    const clean = stripUserinfoAndTrailingDot(hostname);
+    if (!clean || clean.includes(":")) return null;
+    if (net.isIPv4(clean)) return clean;
+    try {
+        const parsed = new URL(`http://${clean}`);
+        if (net.isIPv4(parsed.hostname)) {
+            return parsed.hostname;
+        }
+    } catch {
+        // Not a valid WHATWG IPv4 literal
+    }
+    return null;
+}
+
 /**
  * Returns the specific BlockedCategory if hostname or IP address is private/reserved,
  * or null if safe.
  */
 export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
-    let cleanHost = hostname.trim();
-    if (cleanHost.startsWith("[") && cleanHost.endsWith("]")) {
-        cleanHost = cleanHost.slice(1, -1);
-    }
+    const cleanHost = stripUserinfoAndTrailingDot(hostname);
     const lowerHost = cleanHost.toLowerCase();
 
     // 1. Reserved hostname check
@@ -177,9 +209,10 @@ export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
         return "hostname_reserved";
     }
 
-    // 2. Direct IPv4 address check
-    if (net.isIPv4(cleanHost)) {
-        return checkIPv4Octets(cleanHost.split(".").map(Number));
+    // 2. Direct & canonicalized IPv4 address check (handles decimal/octal/hex/shorthand literals)
+    const canonicalIpv4 = canonicalizeIPv4Literal(cleanHost);
+    if (canonicalIpv4) {
+        return checkIPv4Octets(canonicalIpv4.split(".").map(Number));
     }
 
     // 3. IPv6 Address check
@@ -189,6 +222,19 @@ export function getSSRFBlockCategory(hostname: string): BlockedCategory | null {
         const isAllZero = words.every((w) => w === 0);
         const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
         if (isAllZero || isLoopback) return "ipv6_loopback";
+
+        // IPv4-translated / NAT64 well-known (64:ff9b::/96), local-use NAT64 (64:ff9b:1::/48),
+        // 6to4 (2002::/16), and Teredo tunneling (2001::/32)
+        if (
+            words[0] === 0x0064 &&
+            words[1] === 0xff9b &&
+            ((words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) || words[2] === 0x0001)
+        ) {
+            return "ipv6_mapped";
+        }
+        if (words[0] === 0x2002 || (words[0] === 0x2001 && words[1] === 0x0000)) {
+            return "ipv6_mapped";
+        }
 
         // Check embedded IPv4 (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
         const embeddedIPv4 = extractEmbeddedIPv4(words);
@@ -228,12 +274,15 @@ function checkIPv4Octets(octets: number[]): BlockedCategory | null {
     // Loopback / Current network (127.0.0.0/8, 0.0.0.0/8)
     if (a === 127 || a === 0) return "ipv4_loopback";
 
-    // Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, TEST-NETs, Benchmark)
+    // Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 192.0.0.0/24 IETF,
+    // 192.88.99.0/24 6to4 relay anycast, TEST-NETs, Benchmark)
     if (a === 10) return "ipv4_private";
     if (a === 172 && b >= 16 && b <= 31) return "ipv4_private";
     if (a === 192 && b === 168) return "ipv4_private";
     if (
+        (a === 192 && b === 0 && c === 0) ||
         (a === 192 && b === 0 && c === 2) ||
+        (a === 192 && b === 88 && c === 99) ||
         (a === 198 && b === 51 && c === 100) ||
         (a === 203 && b === 0 && c === 113) ||
         (a === 198 && (b === 18 || b === 19))
@@ -271,30 +320,28 @@ export async function resolveAndValidateTarget(
     hostname: string,
     options: { allowLoopback?: boolean } = {}
 ): Promise<string[]> {
-    const staticCategory = getSSRFBlockCategory(hostname);
+    const normalizedHost = stripUserinfoAndTrailingDot(hostname);
+    const staticCategory = getSSRFBlockCategory(normalizedHost);
     if (
         staticCategory &&
-        !(
-            options.allowLoopback &&
-            (staticCategory === "ipv4_loopback" || staticCategory === "ipv6_loopback")
-        )
+        !(options.allowLoopback && (staticCategory === "ipv4_loopback" || staticCategory === "ipv6_loopback"))
     ) {
-        throw new SSRFBlockError(
-            `Hostname/IP "${hostname}" is in a private/reserved range (${staticCategory})`,
-            staticCategory,
-            hostname
-        );
+        throw new SSRFBlockError(`SSRF_BLOCKED (${staticCategory})`, staticCategory, hostname);
     }
 
-    // If target is already a valid IP string (IPv4 or IPv6), static check was sufficient
-    if (net.isIP(hostname)) {
-        return [hostname];
+    // If target is already a valid or canonicalized IP string (IPv4 or IPv6), static check was sufficient
+    const canonicalIpv4 = canonicalizeIPv4Literal(normalizedHost);
+    if (canonicalIpv4) {
+        return [canonicalIpv4];
+    }
+    if (net.isIP(normalizedHost)) {
+        return [normalizedHost];
     }
 
     // Resolve A (IPv4) and AAAA (IPv6) records concurrently
     const [aResults, aaaaResults] = await Promise.all([
-        dns.resolve4(hostname).catch(() => [] as string[]),
-        dns.resolve6(hostname).catch(() => [] as string[]),
+        dns.resolve4(normalizedHost).catch(() => [] as string[]),
+        dns.resolve6(normalizedHost).catch(() => [] as string[]),
     ]);
 
     const allResolved = [...new Set([...aResults, ...aaaaResults])];
@@ -302,7 +349,7 @@ export async function resolveAndValidateTarget(
     if (allResolved.length === 0) {
         // Try standard lookup fallback if resolve4/resolve6 returned nothing
         try {
-            const lookupRes = await dns.lookup(hostname, { all: true });
+            const lookupRes = await dns.lookup(normalizedHost, { all: true });
             for (const item of lookupRes) {
                 if (item.address) allResolved.push(item.address);
             }
@@ -318,16 +365,9 @@ export async function resolveAndValidateTarget(
         const category = getSSRFBlockCategory(ip);
         if (
             category &&
-            !(
-                options.allowLoopback &&
-                (category === "ipv4_loopback" || category === "ipv6_loopback")
-            )
+            !(options.allowLoopback && (category === "ipv4_loopback" || category === "ipv6_loopback"))
         ) {
-            throw new SSRFBlockError(
-                `Hostname "${hostname}" resolved to restricted IP "${ip}" (${category})`,
-                category,
-                ip
-            );
+            throw new SSRFBlockError(`SSRF_BLOCKED (${category})`, category, ip);
         }
     }
 
@@ -342,11 +382,11 @@ export async function resolveAndValidateTarget(
  * Custom lookup function for http.Agent / https.Agent options.
  * Re-validates target IP at socket connection time.
  */
-export function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
+function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
     return async (
         hostname: string,
-        opts: LookupOptions,
-        callback: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void
+        _opts: LookupOptions,
+        callback: (err: NodeJS.ErrnoException | null, address: string, family?: number) => void
     ) => {
         try {
             const safeIps = await resolveAndValidateTarget(hostname, options);
@@ -359,16 +399,21 @@ export function createSSRFLookup(options: { allowLoopback?: boolean } = {}) {
             const family = net.isIPv6(chosen) ? 6 : 4;
             callback(null, chosen, family);
         } catch (error) {
-            const err = new Error(
-                `SSRF_BLOCKED: ${error instanceof Error ? error.message : String(error)}`
-            ) as NodeJS.ErrnoException;
+            if (error instanceof SSRFBlockError) {
+                const blockedErr = Object.assign(
+                    new SSRFBlockError(`SSRF_BLOCKED (${error.category})`, error.category, error.blockedIp),
+                    { code: "ENOTFOUND" }
+                );
+                return callback(blockedErr, "", 4);
+            }
+            const err = new Error("SSRF_BLOCKED (hostname_reserved)") as NodeJS.ErrnoException;
             err.code = "ENOTFOUND";
             callback(err, "", 4);
         }
     };
 }
 
-export function createSSRFSafeAgents(options: { allowLoopback?: boolean } = {}): {
+function createSSRFSafeAgents(options: { allowLoopback?: boolean } = {}): {
     httpAgent: http.Agent;
     httpsAgent: https.Agent;
 } {
@@ -386,8 +431,25 @@ export interface SSRFRequestOptions {
     timeoutMs?: number;
     maxRedirects?: number;
     allowLoopback?: boolean;
+    allowSchemeDowngrade?: boolean;
     captureBody?: boolean;
     maxBodyBytes?: number;
+    allowedPorts?: number[];
+}
+
+export function getAllowedOutboundPorts(override?: number[]): Set<number> {
+    if (override && override.length > 0) {
+        return new Set(override.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535));
+    }
+    const raw = process.env.ALLOWED_HTTP_PORTS || process.env.SSRF_ALLOWED_PORTS;
+    if (raw && raw.trim()) {
+        const parsed = raw
+            .split(",")
+            .map((s) => parseInt(s.trim(), 10))
+            .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+        if (parsed.length > 0) return new Set(parsed);
+    }
+    return new Set([80, 443]);
 }
 
 export interface SSRFResponse {
@@ -415,46 +477,63 @@ export async function executeSSRFRequest(
         timeoutMs = 5000,
         maxRedirects = 5,
         allowLoopback = false,
+        allowSchemeDowngrade = false,
         captureBody = false,
         maxBodyBytes = 65536,
+        allowedPorts,
     } = options;
 
+    const allowedPortsSet = getAllowedOutboundPorts(allowedPorts);
+
     let currentUrlStr = targetUrlStr;
+    let currentMethod = method.toUpperCase();
+    let currentBody = body;
+    const currentHeaders: Record<string, string> = { ...headers };
     let redirectCount = 0;
+    const totalStartTime = Date.now();
+    const requestDeadline = totalStartTime + timeoutMs;
 
     const agents = createSSRFSafeAgents({ allowLoopback });
 
     try {
         while (true) {
-            const startTime = Date.now();
+            const remainingMs = requestDeadline - Date.now();
+            if (remainingMs <= 0) {
+                throw new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`);
+            }
             const parsed = new URL(currentUrlStr);
 
             if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-                throw new SSRFBlockError(
-                    `Protocol "${parsed.protocol}" is not allowed`,
-                    "hostname_reserved"
-                );
+                throw new SSRFBlockError("SSRF_BLOCKED (hostname_reserved)", "hostname_reserved");
+            }
+
+            const isHttps = parsed.protocol === "https:";
+            const defaultPort = isHttps ? 443 : 80;
+            const port = parsed.port ? parseInt(parsed.port, 10) : defaultPort;
+            if (!allowedPortsSet.has(port)) {
+                throw new SSRFBlockError("PORT_BLOCKED (hostname_reserved)", "hostname_reserved");
             }
 
             // 1. DNS Pre-Resolution & Validation (throws immediately if ANY IP is blocked)
             const validatedIps = await resolveAndValidateTarget(parsed.hostname, { allowLoopback });
 
-            const isHttps = parsed.protocol === "https:";
-            const defaultPort = isHttps ? 443 : 80;
-            const port = parsed.port ? parseInt(parsed.port, 10) : defaultPort;
             const pinnedIp = validatedIps[0] || parsed.hostname;
 
             // 2. Format request options for IP Pinning
             const hostHeader = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
 
             const reqHeaders: Record<string, string> = {
-                "User-Agent": "AgentGuard-SSRFGuard/3.1",
-                ...headers,
+                "User-Agent": `AgentGuard-SSRFGuard/${PACKAGE_VERSION}`,
+                ...currentHeaders,
                 Host: hostHeader,
             };
 
-            if (body !== undefined && reqHeaders["Content-Length"] === undefined && reqHeaders["content-length"] === undefined) {
-                reqHeaders["Content-Length"] = String(Buffer.byteLength(body));
+            if (
+                currentBody !== undefined &&
+                reqHeaders["Content-Length"] === undefined &&
+                reqHeaders["content-length"] === undefined
+            ) {
+                reqHeaders["Content-Length"] = String(Buffer.byteLength(currentBody));
             }
 
             const client = isHttps ? https : http;
@@ -464,10 +543,10 @@ export async function executeSSRFRequest(
                 hostname: pinnedIp,
                 port,
                 path: parsed.pathname + parsed.search,
-                method,
+                method: currentMethod,
                 headers: reqHeaders,
                 agent,
-                timeout: timeoutMs,
+                timeout: remainingMs,
             };
 
             if (isHttps) {
@@ -482,6 +561,35 @@ export async function executeSSRFRequest(
                 body?: string;
                 location?: string;
             }>((resolve, reject) => {
+                let settled = false;
+                let timerHandle: ReturnType<typeof setTimeout> | null = null;
+
+                const clearTimer = () => {
+                    if (timerHandle !== null) {
+                        clearTimeout(timerHandle);
+                    }
+                };
+
+                const finishResolve = (val: {
+                    status: number;
+                    statusText: string;
+                    headers: Record<string, string>;
+                    body?: string;
+                    location?: string;
+                }) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimer();
+                    resolve(val);
+                };
+
+                const finishReject = (err: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimer();
+                    reject(err);
+                };
+
                 const req = client.request(requestOptions, (res) => {
                     const resHeaders: Record<string, string> = {};
                     for (const [k, v] of Object.entries(res.headers)) {
@@ -492,27 +600,40 @@ export async function executeSSRFRequest(
                     const isRedirect = status >= 300 && status < 400 && Boolean(resHeaders["location"]);
 
                     if (!captureBody || isRedirect) {
-                        resolve({
+                        finishResolve({
                             status,
                             statusText: res.statusMessage || "",
                             headers: resHeaders,
                             location: resHeaders["location"],
                         });
-                        res.resume(); // Discard body
+                        res.destroy();
                         return;
                     }
 
                     const chunks: Buffer[] = [];
                     let totalBytes = 0;
                     res.on("data", (chunk: Buffer) => {
+                        if (settled) return;
                         if (totalBytes < maxBodyBytes) {
                             const remaining = maxBodyBytes - totalBytes;
-                            chunks.push(chunk.subarray(0, remaining));
-                            totalBytes += chunk.length;
+                            const slice = chunk.subarray(0, remaining);
+                            chunks.push(slice);
+                            totalBytes += slice.length;
+                        }
+                        if (totalBytes >= maxBodyBytes) {
+                            finishResolve({
+                                status,
+                                statusText: res.statusMessage || "",
+                                headers: resHeaders,
+                                body: Buffer.concat(chunks).toString("utf8"),
+                                location: resHeaders["location"],
+                            });
+                            res.destroy();
+                            req.destroy();
                         }
                     });
                     res.on("end", () => {
-                        resolve({
+                        finishResolve({
                             status,
                             statusText: res.statusMessage || "",
                             headers: resHeaders,
@@ -520,30 +641,69 @@ export async function executeSSRFRequest(
                             location: resHeaders["location"],
                         });
                     });
-                    res.on("error", (err) => reject(err));
+                    res.on("error", (err) => finishReject(err));
                 });
 
-                req.on("error", (err) => reject(err));
-                req.on("timeout", () => {
+                timerHandle = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
                     req.destroy();
                     reject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
+                }, remainingMs);
+
+                req.on("error", (err) => finishReject(err));
+                req.on("timeout", () => {
+                    req.destroy();
+                    finishReject(new Error(`TIMEOUT: Request timed out after ${timeoutMs}ms`));
                 });
 
-                if (body !== undefined) {
-                    req.write(body);
+                if (currentBody !== undefined) {
+                    req.write(currentBody);
                 }
                 req.end();
             });
 
-            const elapsed = Date.now() - startTime;
+            const elapsed = Date.now() - totalStartTime;
 
-            // 4. Handle Redirects Manually (Note: only follow redirects for GET/HEAD or 307/308 safely)
+            // 4. Handle Redirects Manually (strip sensitive headers across origins & downgrade 301/302/303 to GET)
             if (response.status >= 300 && response.status < 400 && response.location) {
                 if (redirectCount >= maxRedirects) {
                     throw new Error(`TOO_MANY_REDIRECTS: Exceeded max redirects (${maxRedirects})`);
                 }
 
                 const redirectUrl = new URL(response.location, currentUrlStr);
+                if (
+                    !allowSchemeDowngrade &&
+                    parsed.protocol === "https:" &&
+                    redirectUrl.protocol === "http:"
+                ) {
+                    throw new SSRFBlockError("SCHEME_DOWNGRADE (hostname_reserved)", "hostname_reserved");
+                }
+                if (redirectUrl.origin !== parsed.origin) {
+                    for (const k of Object.keys(currentHeaders)) {
+                        const lower = k.toLowerCase();
+                        if (
+                            lower === "authorization" ||
+                            lower === "cookie" ||
+                            lower === "proxy-authorization"
+                        ) {
+                            delete currentHeaders[k];
+                        }
+                    }
+                }
+                if (
+                    (response.status === 301 || response.status === 302 || response.status === 303) &&
+                    currentMethod !== "GET" &&
+                    currentMethod !== "HEAD"
+                ) {
+                    currentMethod = "GET";
+                    currentBody = undefined;
+                    for (const k of Object.keys(currentHeaders)) {
+                        if (k.toLowerCase() === "content-length" || k.toLowerCase() === "content-type") {
+                            delete currentHeaders[k];
+                        }
+                    }
+                }
                 currentUrlStr = redirectUrl.toString();
                 redirectCount++;
                 continue;

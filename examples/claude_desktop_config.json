@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agentguard": {
+      "command": "npx",
+      "args": ["-y", "agentguard-mcp-server", "--stdio"],
+      "env": {
+        "AGENTGUARD_STDIO_TENANT_ID": "default-tenant",
+        "AGENTGUARD_DB_PATH": "./agentguard.db",
+        "RATE_LIMIT_MAX": "5000"
+      }
+    }
+  }
+}

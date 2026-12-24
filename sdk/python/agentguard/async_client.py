@@ -3,11 +3,12 @@ import json
 from typing import Any, Dict, List, Optional, Union
 import httpx
 from .client import AgentGuardError
+from ._http_utils import extract_error_message
 
 
 class AsyncAgentGuardClient:
     """
-    Asynchronous Python Client SDK for AgentGuard MCP v3.1.2.
+    Asynchronous Python Client SDK for AgentGuard MCP v4.0.0.
     Designed for async frameworks (LangChain, LlamaIndex, FastAPI, asyncio agents).
     """
 
@@ -42,7 +43,12 @@ class AsyncAgentGuardClient:
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
 
-    async def _call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        retry_on_error: bool = True,
+    ) -> Dict[str, Any]:
         url = f"{self.endpoint}/mcp"
         payload = {
             "jsonrpc": "2.0",
@@ -54,18 +60,17 @@ class AsyncAgentGuardClient:
             },
         }
 
+        max_attempts = (self.max_retries + 1) if retry_on_error else 1
         last_exc: Optional[Exception] = None
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(max_attempts):
             try:
                 response = await self._client.post(url, json=payload)
                 if response.status_code == 429:
-                    err_data = response.json()
-                    raise AgentGuardError(f"Rate limit / Quota exceeded: {err_data.get('message')}")
+                    raise AgentGuardError(f"Rate limit / Quota exceeded: {extract_error_message(response)}")
                 if response.status_code in (401, 403):
-                    err_data = response.json()
-                    raise AgentGuardError(f"Auth error ({response.status_code}): {err_data.get('message')}")
+                    raise AgentGuardError(f"Auth error ({response.status_code}): {extract_error_message(response)}")
 
-                if response.status_code >= 500 and attempt < self.max_retries:
+                if response.status_code >= 500 and attempt < max_attempts - 1:
                     await asyncio.sleep(0.25 * (2 ** attempt))
                     continue
 
@@ -96,7 +101,7 @@ class AsyncAgentGuardClient:
                 return result
             except (httpx.TransportError, httpx.TimeoutException) as e:
                 last_exc = e
-                if attempt < self.max_retries:
+                if attempt < max_attempts - 1:
                     await asyncio.sleep(0.25 * (2 ** attempt))
                     continue
                 raise AgentGuardError(f"HTTP request failed after {attempt + 1} attempts: {e}") from e
@@ -107,14 +112,16 @@ class AsyncAgentGuardClient:
 
     async def health_check(
         self,
-        url: str,
+        url: Optional[str] = None,
         expected_status: int = 200,
         timeout_ms: int = 5000,
         expected_body_contains: Optional[str] = None,
         include_headers: bool = False,
+        target_url: Optional[str] = None,
     ) -> Dict[str, Any]:
+        resolved_target = url or target_url or "https://example.com"
         args: Dict[str, Any] = {
-            "url": url,
+            "url": resolved_target,
             "expected_status": expected_status,
             "timeout_ms": timeout_ms,
         }
@@ -126,15 +133,19 @@ class AsyncAgentGuardClient:
 
     async def validate_tool_response(
         self,
-        data: Union[str, Dict[str, Any], List[Any]],
+        data: Optional[Union[str, Dict[str, Any], List[Any]]] = None,
         schema: Optional[Dict[str, str]] = None,
         required_fields: Optional[List[str]] = None,
         max_age_seconds: Optional[float] = None,
         custom_rules: Optional[List[Dict[str, Any]]] = None,
         check_prompt_injection: bool = True,
         tool_name: Optional[str] = None,
+        raw_response: Optional[Union[str, Dict[str, Any], List[Any]]] = None,
     ) -> Dict[str, Any]:
-        args: Dict[str, Any] = {"data": data, "check_prompt_injection": check_prompt_injection}
+        payload_data = raw_response if data is None else data
+        if payload_data is None:
+            raise ValueError("Either 'data' or 'raw_response' must be provided.")
+        args: Dict[str, Any] = {"data": payload_data, "check_prompt_injection": check_prompt_injection}
         if schema is not None:
             args["schema"] = schema
         if required_fields is not None:
@@ -165,7 +176,7 @@ class AsyncAgentGuardClient:
             args["error_message"] = error_message
         if response_time_ms is not None:
             args["response_time_ms"] = response_time_ms
-        return await self._call_tool("report_tool_result", args)
+        return await self._call_tool("report_tool_result", args, retry_on_error=False)
 
     async def reset_circuit(
         self, tool_name: str, reason: Optional[str] = None, reset_counters: bool = False
@@ -253,7 +264,7 @@ class AsyncAgentGuardClient:
             args["tool_input"] = tool_input
         if step_index is not None:
             args["step_index"] = step_index
-        return await self._call_tool("log_checkpoint", args)
+        return await self._call_tool("log_checkpoint", args, retry_on_error=False)
 
     async def get_session_history(
         self,

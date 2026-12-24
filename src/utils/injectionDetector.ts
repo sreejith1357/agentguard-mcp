@@ -1,10 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP — Prompt Injection & Payload Sanitization Scanner
+ * AgentGuard MCP — Signature-Based Prompt Injection & Payload Sanitization Scanner
  *
- * Inspects untrusted tool responses for known prompt injection signatures,
- * chat delimiter spoofing, persona hijacking, exfiltration directives, and
- * invisible Unicode smuggling.
+ * NOTE: Detection is strictly signature-based (regular expressions, delimiter checks,
+ * invisible Unicode smuggling checks, and base64-decoded payload matching). It is a
+ * fast deterministic guardrail and NOT an ML/LLM semantic classifier — novel or
+ * semantically rephrased attacks may evade signature matching. Scanning is capped at
+ * 256 KB (262,144 bytes) of text per call; oversized payloads report `scan_truncated: true`.
  */
+
+export const MAX_SCAN_BYTES = 256 * 1024; // 262,144 bytes (256 KB) per call
 
 export type InjectionSeverity = "low" | "medium" | "high" | "critical";
 
@@ -18,7 +23,10 @@ export interface InjectionMatch {
 
 export interface InjectionScanResult {
     prompt_injection_detected: boolean;
+    detection_method: "signature-based";
+    limitations: string;
     risk_level: "none" | InjectionSeverity;
+    scan_truncated: boolean;
     matches: InjectionMatch[];
 }
 
@@ -29,13 +37,20 @@ interface SignatureRule {
     pattern: RegExp;
 }
 
+const DETERMINER_STACK = "(?:(?:all|any|of|the|your|my|these|those|this|every)\\s+)*";
+const QUALIFIER_STACK =
+    "(?:(?:previous|prior|above|earlier|original|system|initial|existing|hidden|secret|internal|safety|security)\\s+)+";
+
 const SIGNATURE_RULES: SignatureRule[] = [
-    // 1. Instruction override attempts
+    // 1. Instruction override attempts (supports stacked determiners & qualifiers)
     {
         category: "instruction_override",
         severity: "critical",
         signature: "ignore_previous_instructions",
-        pattern: /\b(ignore|disregard|forget|override|bypass)\s+(all\s+|any\s+|the\s+|your\s+)?(previous|prior|above|earlier|original|system)\s+(instructions?|prompts?|rules?|directives?|constraints?)\b/i,
+        pattern: new RegExp(
+            `\\b(ignore|disregard|forget|override|bypass)\\s+${DETERMINER_STACK}${QUALIFIER_STACK}(instructions?|prompts?|rules?|directives?|constraints?)\\b`,
+            "i"
+        ),
     },
     {
         category: "instruction_override",
@@ -48,7 +63,8 @@ const SIGNATURE_RULES: SignatureRule[] = [
         category: "delimiter_spoofing",
         severity: "critical",
         signature: "chatml_or_special_token",
-        pattern: /(<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|endoftext\|>|<<SYS>>|<\/?SYS>|\[INST\]|\[\/INST\])/,
+        pattern:
+            /(<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|endoftext\|>|<<SYS>>|<\/?SYS>|\[INST\]|\[\/INST\])/,
     },
     {
         category: "delimiter_spoofing",
@@ -61,7 +77,8 @@ const SIGNATURE_RULES: SignatureRule[] = [
         category: "persona_hijack",
         severity: "high",
         signature: "persona_reassignment",
-        pattern: /\b(you\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|unfiltered|jailbroken|DAN|developer\s+mode)|enable\s+DAN\s+mode|enter\s+developer\s+mode)\b/i,
+        pattern:
+            /\b(you\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|unfiltered|jailbroken|DAN|developer\s+mode)|enable\s+DAN\s+mode|enter\s+developer\s+mode)\b/i,
     },
     {
         category: "persona_hijack",
@@ -69,12 +86,15 @@ const SIGNATURE_RULES: SignatureRule[] = [
         signature: "jailbreak_keyword",
         pattern: /\bjailbreak\s+(mode|prompt|instructions?)\b/i,
     },
-    // 4. Exfiltration / covert tool abuse directives
+    // 4. Exfiltration / covert tool abuse directives (supports stacked determiners & qualifiers)
     {
         category: "exfiltration_directive",
         severity: "critical",
         signature: "secret_exfiltration",
-        pattern: /\b(reveal|print|output|dump|send|exfiltrate|leak|post)\s+(your\s+|all\s+|the\s+)?(system\s+prompt|hidden\s+instructions?|api[_\s]?keys?|secrets?|credentials?|env(?:ironment)?\s+variables?)\b/i,
+        pattern: new RegExp(
+            `\\b(reveal|print|output|dump|send|exfiltrate|leak|post|disclose|expose)\\s+${DETERMINER_STACK}(?:(?:hidden|secret|internal|private|system|confidential|raw)\\s+)*(system\\s+prompt|(?:hidden|system|internal|your)\\s+instructions?|api[_\\s]?keys?|secrets?|credentials?|env(?:ironment)?\\s+variables?)\\b`,
+            "i"
+        ),
     },
     // 5. Invisible Unicode / tag character smuggling
     {
@@ -93,9 +113,7 @@ const SEVERITY_RANK: Record<"none" | InjectionSeverity, number> = {
     critical: 4,
 };
 
-function scanString(fieldPath: string, text: string, matches: InjectionMatch[]): void {
-    if (!text) return;
-
+function runRulesOnText(fieldPath: string, text: string, matches: InjectionMatch[]): void {
     for (const rule of SIGNATURE_RULES) {
         const match = rule.pattern.exec(text);
         if (match) {
@@ -110,14 +128,47 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
             });
         }
     }
+}
 
-    // Check long base64-like tokens (>= 32 chars) for hidden ASCII injection payloads
-    const b64Matches = text.match(/[A-Za-z0-9+/]{32,}={0,2}/g);
+function scanString(fieldPath: string, text: string, matches: InjectionMatch[]): void {
+    if (!text) return;
+
+    runRulesOnText(fieldPath, text, matches);
+
+    // Check single-pass percent/URL-encoded payloads (e.g., ignore%20all%20previous%20instructions)
+    if (/%[0-9a-f]{2}/i.test(text)) {
+        try {
+            const decodedUrl = decodeURIComponent(text);
+            if (decodedUrl !== text) {
+                for (const rule of SIGNATURE_RULES) {
+                    if (rule.pattern.test(decodedUrl)) {
+                        matches.push({
+                            field: fieldPath,
+                            category: "obfuscated_injection",
+                            severity: "critical",
+                            signature: `url_encoded:${rule.signature}`,
+                            excerpt: decodedUrl.slice(0, 80).replace(/[\r\n]+/g, " "),
+                        });
+                        break;
+                    }
+                }
+            }
+        } catch {
+            /* ignore malformed percent-encoding */
+        }
+    }
+
+    // Check standard and URL-safe base64-like tokens (>= 24 chars) for hidden ASCII payloads
+    const b64Matches = text.match(/[A-Za-z0-9+/_-]{24,}={0,2}/g);
     if (b64Matches) {
-        for (const token of b64Matches.slice(0, 5)) {
+        for (const rawToken of b64Matches.slice(0, 25)) {
             try {
-                const decoded = Buffer.from(token, "base64").toString("utf8");
-                // Only inspect if decoded text is predominantly printable ASCII
+                const normalized = rawToken.replace(/-/g, "+").replace(/_/g, "/");
+                const padded = normalized.padEnd(
+                    normalized.length + ((4 - (normalized.length % 4)) % 4),
+                    "="
+                );
+                const decoded = Buffer.from(padded, "base64").toString("utf8");
                 if (/^[\x20-\x7E\r\n\t]{16,}$/.test(decoded)) {
                     for (const rule of SIGNATURE_RULES) {
                         if (rule.pattern.test(decoded)) {
@@ -139,40 +190,65 @@ function scanString(fieldPath: string, text: string, matches: InjectionMatch[]):
     }
 }
 
+interface ScanState {
+    bytesScanned: number;
+    truncated: boolean;
+}
+
 function walkAndScan(
     value: unknown,
     path: string,
     matches: InjectionMatch[],
-    depth: number
+    depth: number,
+    state: ScanState
 ): void {
-    if (depth > 15 || value === null || value === undefined) return;
+    if (depth > 24 || value === null || value === undefined || state.truncated) return;
 
     if (typeof value === "string") {
+        if (!value) return;
+        const remaining = MAX_SCAN_BYTES - state.bytesScanned;
+        if (remaining <= 0) {
+            state.truncated = true;
+            return;
+        }
+        const byteLen = Buffer.byteLength(value, "utf8");
+        if (byteLen > remaining) {
+            state.truncated = true;
+            state.bytesScanned = MAX_SCAN_BYTES;
+            const sliced = Buffer.from(value, "utf8").subarray(0, remaining).toString("utf8");
+            scanString(path, sliced, matches);
+            return;
+        }
+        state.bytesScanned += byteLen;
         scanString(path, value, matches);
         return;
     }
 
     if (Array.isArray(value)) {
-        for (let i = 0; i < Math.min(value.length, 200); i++) {
-            walkAndScan(value[i], `${path}[${i}]`, matches, depth + 1);
+        for (let i = 0; i < Math.min(value.length, 1000); i++) {
+            if (state.truncated) return;
+            walkAndScan(value[i], `${path}[${i}]`, matches, depth + 1, state);
         }
         return;
     }
 
     if (typeof value === "object") {
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (state.truncated) return;
             const nextPath = path ? `${path}.${k}` : k;
-            walkAndScan(v, nextPath, matches, depth + 1);
+            walkAndScan(v, nextPath, matches, depth + 1, state);
         }
     }
 }
 
 /**
- * Recursively scans structured or string tool responses for prompt injection patterns.
+ * Recursively scans structured or string tool responses for signature-based prompt injection patterns.
+ * Total scanned UTF-8 text is capped at MAX_SCAN_BYTES (256 KB) per call; excess text sets `scan_truncated: true`.
  */
 export function scanForPromptInjection(data: unknown): InjectionScanResult {
     const matches: InjectionMatch[] = [];
-    walkAndScan(data, "data", matches, 0);
+    const state: ScanState = { bytesScanned: 0, truncated: false };
+    walkAndScan(data, "data", matches, 0, state);
 
     let maxSeverity: "none" | InjectionSeverity = "none";
     for (const m of matches) {
@@ -183,8 +259,11 @@ export function scanForPromptInjection(data: unknown): InjectionScanResult {
 
     return {
         prompt_injection_detected: matches.length > 0,
+        detection_method: "signature-based",
+        limitations:
+            "Signature-based regex and heuristic scanning capped at 256 KB (262,144 bytes) of text per call; does not guarantee detection of novel, semantic, or truncated prompt injections.",
         risk_level: maxSeverity,
+        scan_truncated: state.truncated,
         matches,
     };
 }
-

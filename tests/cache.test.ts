@@ -8,11 +8,13 @@
  *  4. LRU cache eviction and cache clearing utilities.
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { getCircuit, upsertCircuit, deleteCircuit, clearCircuitCache } from "../src/utils/circuitStore.js";
 import { getBaseline, upsertBaseline, resetBaseline, clearMetricCache } from "../src/utils/metricStore.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
+import db from "../src/db/schema.js";
 
 describe("In-Memory L1 Cache & Hot Path Optimization", () => {
     const mockTenant = {
@@ -21,6 +23,17 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
         env: "prod",
         rate_limit: 100,
     };
+
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+        ).run(mockTenant.tenant_id, mockTenant.tenant_id, new Date().toISOString());
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
 
     // -----------------------------------------------------------------------
     // 1. Circuit Breaker L1 Cache Tests
@@ -34,9 +47,7 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 upsertCircuit(circuitName, { state: "CLOSED", failure_count: 0 });
 
                 // First call populates or verifies L1 cache
-                const start = performance.now();
                 const c1 = getCircuit(circuitName);
-                const duration1 = performance.now() - start;
 
                 assert.equal(c1?.state, "CLOSED");
 
@@ -49,7 +60,10 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 const totalHotDuration = performance.now() - hotStart;
                 const avgHotLatencyMs = totalHotDuration / 1000;
 
-                assert.ok(avgHotLatencyMs < 0.05, `Average hot path latency (${avgHotLatencyMs.toFixed(5)}ms) must be < 0.05ms`);
+                assert.ok(
+                    avgHotLatencyMs < 0.05,
+                    `Average hot path latency (${avgHotLatencyMs.toFixed(5)}ms) must be < 0.05ms`
+                );
             });
         });
 
@@ -100,7 +114,10 @@ describe("In-Memory L1 Cache & Hot Path Optimization", () => {
                 const duration = performance.now() - start;
                 const avgLatencyMs = duration / 1000;
 
-                assert.ok(avgLatencyMs < 0.05, `Average hot path metric latency (${avgLatencyMs.toFixed(5)}ms) must be < 0.05ms`);
+                assert.ok(
+                    avgLatencyMs < 0.05,
+                    `Average hot path metric latency (${avgLatencyMs.toFixed(5)}ms) must be < 0.05ms`
+                );
             });
         });
 

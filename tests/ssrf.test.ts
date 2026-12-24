@@ -50,6 +50,18 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
             assert.equal(getSSRFBlockCategory("192.0.2.1"), "ipv4_private"); // TEST-NET-1
             assert.equal(getSSRFBlockCategory("198.51.100.1"), "ipv4_private"); // TEST-NET-2
             assert.equal(getSSRFBlockCategory("203.0.113.1"), "ipv4_private"); // TEST-NET-3
+            assert.equal(getSSRFBlockCategory("192.0.0.1"), "ipv4_private"); // IETF Protocol Assignments 192.0.0.0/24
+            assert.equal(getSSRFBlockCategory("192.0.0.254"), "ipv4_private");
+        });
+
+        it("blocks IPv6 NAT64 (64:ff9b::/96, 64:ff9b:1::/48) and 6to4 (2002::/16) transition ranges", () => {
+            assert.notEqual(getSSRFBlockCategory("64:ff9b::127.0.0.1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b::8.8.8.8"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1::1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1:dead::1"), null);
+            assert.notEqual(getSSRFBlockCategory("64:ff9b:1::127.0.0.1"), null);
+            assert.notEqual(getSSRFBlockCategory("2002:7f00:1::"), null);
+            assert.notEqual(getSSRFBlockCategory("2002::1"), null);
         });
 
         it("blocks IPv6 loopback, link-local, ULA, and multicast", () => {
@@ -111,10 +123,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                     await resolveAndValidateTarget("127.0.0.1");
                 },
                 (err: any) => {
-                    return (
-                        err instanceof SSRFBlockError &&
-                        err.category === "ipv4_loopback"
-                    );
+                    return err instanceof SSRFBlockError && err.category === "ipv4_loopback";
                 }
             );
 
@@ -123,10 +132,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                     await resolveAndValidateTarget("169.254.169.254");
                 },
                 (err: any) => {
-                    return (
-                        err instanceof SSRFBlockError &&
-                        err.category === "ipv4_link_local"
-                    );
+                    return err instanceof SSRFBlockError && err.category === "ipv4_link_local";
                 }
             );
         });
@@ -167,33 +173,40 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
         let server: http.Server;
         let serverPort: number;
 
-        before(() => new Promise<void>((resolve) => {
-            server = http.createServer((req, res) => {
-                if (req.url === "/redirect-to-loopback") {
-                    res.writeHead(302, { Location: "http://127.0.0.1:8080/admin" });
-                    res.end();
-                } else if (req.url === "/redirect-to-metadata") {
-                    res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
-                    res.end();
-                } else if (req.url === "/redirect-to-ipv6-loopback") {
-                    res.writeHead(302, { Location: "http://[::1]:8080/secret" });
-                    res.end();
-                } else {
-                    res.writeHead(200, { "Content-Type": "text/plain" });
-                    res.end("OK");
-                }
-            });
+        before(
+            () =>
+                new Promise<void>((resolve) => {
+                    server = http.createServer((req, res) => {
+                        if (req.url === "/redirect-to-loopback") {
+                            res.writeHead(302, { Location: "http://127.0.0.1:8080/admin" });
+                            res.end();
+                        } else if (req.url === "/redirect-to-metadata") {
+                            res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                            res.end();
+                        } else if (req.url === "/redirect-to-ipv6-loopback") {
+                            res.writeHead(302, { Location: "http://[::1]:8080/secret" });
+                            res.end();
+                        } else {
+                            res.writeHead(200, { "Content-Type": "text/plain" });
+                            res.end("OK");
+                        }
+                    });
 
-            server.listen(0, "127.0.0.1", () => {
-                const addr = server.address() as any;
-                serverPort = addr.port;
-                resolve();
-            });
-        }));
+                    server.listen(0, "127.0.0.1", () => {
+                        const addr = server.address() as any;
+                        serverPort = addr.port;
+                        resolve();
+                    });
+                })
+        );
 
-        after(() => new Promise<void>((resolve) => {
-            server.close(() => resolve());
-        }));
+        after(
+            () =>
+                new Promise<void>((resolve) => {
+                    server.closeAllConnections?.();
+                    server.close(() => resolve());
+                })
+        );
 
         it("blocks redirects target resolving to loopback 127.0.0.1", async () => {
             // Directly test executeSSRFRequest against localhost redirect endpoint
@@ -248,24 +261,30 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
         let publicPort: number;
         let lastReceivedHostHeader: string | undefined;
 
-        before(() => new Promise<void>((resolve) => {
-            publicServer = http.createServer((req, res) => {
-                lastReceivedHostHeader = req.headers.host;
-                res.writeHead(200, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ status: "ok" }));
-            });
+        before(
+            () =>
+                new Promise<void>((resolve) => {
+                    publicServer = http.createServer((req, res) => {
+                        lastReceivedHostHeader = req.headers.host;
+                        res.writeHead(200, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ status: "ok" }));
+                    });
 
-            // Listen on 127.0.0.1 for local test server
-            publicServer.listen(0, "127.0.0.1", () => {
-                const addr = publicServer.address() as any;
-                publicPort = addr.port;
-                resolve();
-            });
-        }));
+                    // Listen on 127.0.0.1 for local test server
+                    publicServer.listen(0, "127.0.0.1", () => {
+                        const addr = publicServer.address() as any;
+                        publicPort = addr.port;
+                        resolve();
+                    });
+                })
+        );
 
-        after(() => new Promise<void>((resolve) => {
-            publicServer.close(() => resolve());
-        }));
+        after(
+            () =>
+                new Promise<void>((resolve) => {
+                    publicServer.close(() => resolve());
+                })
+        );
 
         it("preserves original Host header when IP pinning", async () => {
             // Mock DNS pre-resolution to return 127.0.0.1 for a custom test domain
@@ -274,14 +293,64 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                 dns.resolve4 = async () => ["127.0.0.1"];
 
                 // Bypass static category check for this specific mock domain test
-                const response = await executeSSRFRequest(`http://custom-safe-domain.org:${publicPort}/health`, {
-                    allowLoopback: true,
-                });
+                const response = await executeSSRFRequest(
+                    `http://custom-safe-domain.org:${publicPort}/health`,
+                    {
+                        allowLoopback: true,
+                        allowedPorts: [publicPort],
+                    }
+                );
 
                 assert.equal(response.status, 200);
                 assert.equal(lastReceivedHostHeader, `custom-safe-domain.org:${publicPort}`);
             } finally {
                 dns.resolve4 = origResolve4;
+            }
+        });
+
+        it("rejects non-hex IPv6 words, blocks Teredo / 6to4-relay CIDRs, and strips auth headers on cross-origin redirect", async () => {
+            assert.equal(parseIPv6("2001:zzzz::1"), null);
+            assert.equal(parseIPv6("2001:12g4::1"), null);
+            assert.equal(getSSRFBlockCategory("2001:0000:4136:e378:8000:63bf:3fff:fdd2"), "ipv6_mapped");
+            assert.equal(getSSRFBlockCategory("192.88.99.1"), "ipv4_private");
+
+            let receivedAuthOnSecondOrigin: string | undefined;
+            let receivedCookieOnSecondOrigin: string | undefined;
+            const targetServer = http.createServer((req, res) => {
+                receivedAuthOnSecondOrigin = req.headers.authorization;
+                receivedCookieOnSecondOrigin = req.headers.cookie;
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("final-ok");
+            });
+            await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", () => resolve()));
+            const targetPort = (targetServer.address() as any).port;
+
+            const bounceServer = http.createServer((_req, res) => {
+                res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/dest` });
+                res.end();
+            });
+            await new Promise<void>((resolve) => bounceServer.listen(0, "127.0.0.1", () => resolve()));
+            const bouncePort = (bounceServer.address() as any).port;
+
+            try {
+                const resp = await executeSSRFRequest(`http://127.0.0.1:${bouncePort}/start`, {
+                    allowLoopback: true,
+                    allowedPorts: [bouncePort, targetPort],
+                    captureBody: true,
+                    headers: {
+                        Authorization: "Bearer super-secret",
+                        Cookie: "session=secret",
+                    },
+                });
+                assert.equal(resp.status, 200);
+                assert.equal(resp.body, "final-ok");
+                assert.equal(receivedAuthOnSecondOrigin, undefined);
+                assert.equal(receivedCookieOnSecondOrigin, undefined);
+            } finally {
+                await Promise.all([
+                    new Promise<void>((resolve) => targetServer.close(() => resolve())),
+                    new Promise<void>((resolve) => bounceServer.close(() => resolve())),
+                ]);
             }
         });
     });

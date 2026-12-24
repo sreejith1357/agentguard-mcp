@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v3.0.0 — Unified Session Storage Utility
+ * AgentGuard MCP v4.0.0 — Unified Session Storage Utility
  *
  * Provides transaction-safe storage for reasoning checkpoints and causal dependency graphs,
  * delegating to the active persistence repository (SQLite or PostgreSQL) via RepositoryFactory.
@@ -7,30 +8,46 @@
 
 import type { CheckpointEntry } from "../types/index.js";
 import type { QueryHistoryOptions, QueryHistoryResult } from "../repositories/interfaces.js";
-import { getCausalTraceRepository } from "../repositories/factory.js";
-import db from "../db/schema.js";
+import { getCausalTraceRepository, getControlPlaneRepository } from "../repositories/factory.js";
+import { resolveTenantScope } from "./auth.js";
+import { parseEnvInt } from "./validation.js";
 
-const _parsed = parseInt(process.env.MAX_CHECKPOINTS ?? "", 10);
-export const MAX_CHECKPOINTS: number = Number.isFinite(_parsed) && _parsed > 0 ? _parsed : 10_000;
+export function getMaxCheckpointsPerSession(): number {
+    return parseEnvInt("MAX_CHECKPOINTS_PER_SESSION", 500, 1);
+}
 
-export class CheckpointLimitError extends Error {
-    readonly sessionId: string;
-    readonly limit: number;
+export function getMaxCheckpointsPerTenant(): number {
+    return parseEnvInt("MAX_CHECKPOINTS_PER_TENANT", 3000, 1);
+}
 
-    constructor(sessionId: string, limit: number) {
-        super(
-            `Session "${sessionId}" has reached the maximum of ${limit} checkpoints. ` +
-            `Increase MAX_CHECKPOINTS or archive old sessions.`
-        );
-        this.name = "CheckpointLimitError";
-        this.sessionId = sessionId;
-        this.limit = limit;
+const EVICTED_SESSION_CACHE_MAX = 10_000;
+const evictedSessionKeys = new Set<string>();
+
+function sessionEvictionKey(tenantId: string, projectId: string, sessionId: string): string {
+    return `${tenantId}\0${projectId}\0${sessionId}`;
+}
+
+/** Record that one or more checkpoints were evicted for a scoped session. */
+export function recordSessionEviction(tenantId: string, projectId: string, sessionId: string): void {
+    const key = sessionEvictionKey(tenantId, projectId, sessionId);
+    if (evictedSessionKeys.has(key)) {
+        evictedSessionKeys.delete(key);
+    } else if (evictedSessionKeys.size >= EVICTED_SESSION_CACHE_MAX) {
+        const oldest = evictedSessionKeys.values().next().value;
+        if (oldest !== undefined) evictedSessionKeys.delete(oldest);
     }
+    evictedSessionKeys.add(key);
+}
+
+/** Return true if checkpoints in this scoped session were evicted by cap enforcement. */
+export function wasSessionEvicted(sessionId: string, tenantId?: string, projectId?: string): boolean {
+    const { tenant_id, project_id } = resolveTenantScope(tenantId, projectId);
+    return evictedSessionKeys.has(sessionEvictionKey(tenant_id, project_id, sessionId));
 }
 
 /**
  * Atomically insert a checkpoint into storage scoped by tenant.
- * Enforces MAX_CHECKPOINTS limit.
+ * Enforces rolling MAX_CHECKPOINTS_PER_SESSION and MAX_CHECKPOINTS_PER_TENANT eviction caps.
  */
 export async function append<T extends object>(
     sessionId: string,
@@ -39,6 +56,23 @@ export async function append<T extends object>(
     projectId?: string
 ): Promise<void> {
     return getCausalTraceRepository().append(sessionId, record, tenantId, projectId);
+}
+
+/**
+ * Checks whether a parent checkpoint exists in the exact scoped `(tenant_id, project_id, session_id)`.
+ */
+export async function parentCheckpointExistsInSessionAsync(
+    sessionId: string,
+    parentCheckpointId: string,
+    tenantId?: string,
+    projectId?: string
+): Promise<boolean> {
+    const repo = getCausalTraceRepository();
+    if (typeof repo.checkpointExists === "function") {
+        return await repo.checkpointExists(sessionId, parentCheckpointId, tenantId, projectId);
+    }
+    const existing = await repo.readAll<CheckpointEntry>(sessionId, tenantId, projectId);
+    return existing.some((entry) => entry.id === parentCheckpointId);
 }
 
 /**
@@ -76,7 +110,12 @@ export function getLineageForFailures(
     tenantId?: string,
     projectId?: string
 ): CheckpointEntry[] {
-    const res = getCausalTraceRepository().getLineageForFailures(sessionId, failedCheckpointIds, tenantId, projectId);
+    const res = getCausalTraceRepository().getLineageForFailures(
+        sessionId,
+        failedCheckpointIds,
+        tenantId,
+        projectId
+    );
     return res instanceof Promise ? [] : res;
 }
 
@@ -89,7 +128,12 @@ export async function getLineageForFailuresAsync(
     tenantId?: string,
     projectId?: string
 ): Promise<CheckpointEntry[]> {
-    return await getCausalTraceRepository().getLineageForFailures(sessionId, failedCheckpointIds, tenantId, projectId);
+    return await getCausalTraceRepository().getLineageForFailures(
+        sessionId,
+        failedCheckpointIds,
+        tenantId,
+        projectId
+    );
 }
 
 /**
@@ -132,21 +176,15 @@ export async function getStorageStats(
  * Execute rolling TTL pruning and incremental vacuuming within a transaction.
  */
 export async function cleanupOldSessions(
-    maxAgeMs: number = parseInt(process.env.SESSION_TTL_DAYS ?? "30", 10) * 24 * 60 * 60 * 1000
+    maxAgeMs: number = parseInt(process.env.SESSION_TTL_DAYS ?? "7", 10) * 24 * 60 * 60 * 1000
 ): Promise<{ deleted_files: number; deleted_records: number }> {
-    const cutoffDate = new Date(Date.now() - maxAgeMs).toISOString();
-
-    const cleanupTx = db.transaction(() => {
-        const result = db.prepare("DELETE FROM session_checkpoints WHERE created_at < ?").run(cutoffDate);
-        return result.changes;
+    const nowMs = Date.now();
+    const sessionCutoff = new Date(nowMs - maxAgeMs).toISOString();
+    const result = await getControlPlaneRepository().runMaintenance({
+        sessionCutoff,
+        callLogCutoff: new Date(nowMs - 90 * 24 * 60 * 60 * 1000).toISOString(),
+        auditCutoff: new Date(nowMs - 180 * 24 * 60 * 60 * 1000).toISOString(),
+        rateBucketCutoffMs: nowMs - 5 * 60 * 1000,
     });
-
-    const deletedRecords = cleanupTx();
-
-    try {
-        db.exec("PRAGMA incremental_vacuum;");
-    } catch { /* ignore */ }
-
-    return { deleted_files: 0, deleted_records: deletedRecords };
+    return { deleted_files: 0, deleted_records: result.deleted_checkpoints };
 }
-

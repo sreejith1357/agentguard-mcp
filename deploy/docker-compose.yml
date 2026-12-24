@@ -1,0 +1,77 @@
+services:
+  agentguard:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: agentguard-mcp
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ../.env
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - HOST=${HOST:-0.0.0.0}
+      - NODE_ENV=production
+      # SQLite path: accepts AGENTGUARD_DB_PATH (preferred) or legacy DB_PATH
+      - AGENTGUARD_DB_PATH=${AGENTGUARD_DB_PATH:-${DB_PATH:-/app/data/agentguard.db}}
+      # SECURITY — Both keys MUST be set and MUST be distinct before going live.
+      # The server refuses to start if AGENTGUARD_ADMIN_KEY equals AGENTGUARD_API_KEY.
+      # Generate keys cleanly via: npm run init:env
+      - AGENTGUARD_API_KEY=${AGENTGUARD_API_KEY:-}
+      - AGENTGUARD_ADMIN_KEY=${AGENTGUARD_ADMIN_KEY:-}
+      # Fail-closed by default: /admin and /mcp refuse unauthenticated requests unless
+      # AGENTGUARD_DEV_MODE=true AND HOST is loopback-only (127.0.0.1 / ::1).
+      - AGENTGUARD_DEV_MODE=${AGENTGUARD_DEV_MODE:-false}
+      # Database backend: sqlite (default) or postgres
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-sqlite}
+      - DATABASE_URL=${DATABASE_URL:-}
+      # Optional CORS allowlist (comma-separated origins; leave blank to block browser cross-origin in production)
+      - CORS_ORIGIN=${CORS_ORIGIN:-}
+      # Set TRUST_PROXY=1 only when deployed behind a trusted reverse proxy
+      - TRUST_PROXY=${TRUST_PROXY:-false}
+      # Graceful drain delay after SIGTERM (/readyz flips to 503 immediately); keep stop_grace_period higher
+      - SHUTDOWN_GRACE_MS=${SHUTDOWN_GRACE_MS:-5000}
+    stop_grace_period: 25s
+    volumes:
+      - agentguard_data:/app/data
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: agentguard-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agentguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env or environment}
+      POSTGRES_DB: ${POSTGRES_DB:-agentguard}
+    volumes:
+      - agentguard_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentguard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  agentguard_data:
+  agentguard_pg:

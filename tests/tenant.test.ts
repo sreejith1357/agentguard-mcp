@@ -9,21 +9,38 @@
  *  5. Multi-tenant Session Checkpoint storage isolation.
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { authenticateRequest, tenantContextStorage, getTenantContext } from "../src/utils/auth.js";
-import { getCircuit, upsertCircuit, getAllCircuits } from "../src/utils/circuitStore.js";
-import { recordObservation, getBaseline, upsertBaseline, getBaselineStats } from "../src/utils/metricStore.js";
-import { append, readAll, countRecords, getStorageStats } from "../src/utils/storage.js";
+import { authenticateRequest, tenantContextStorage } from "../src/utils/auth.js";
+import { getCircuit, upsertCircuit } from "../src/utils/circuitStore.js";
+import { recordObservation, getBaseline, upsertBaseline } from "../src/utils/metricStore.js";
+import { append, readAll, countRecords } from "../src/utils/storage.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
+import db from "../src/db/schema.js";
 import type { Request } from "express";
 
 describe("Multi-Tenant Token Scoping & Data Isolation", () => {
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+        const now = new Date().toISOString();
+        for (const tid of ["tenant-a", "tenant-b", "tenant-alpha", "tenant-beta"]) {
+            db.prepare(
+                "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+            ).run(tid, tid, now);
+        }
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
     // -----------------------------------------------------------------------
     // 1. Bearer Token Parsing & Identity Derivation
     // -----------------------------------------------------------------------
     describe("Token Identity Derivation", () => {
-        it("parses structured Bearer token tenant_id:project_id:env:key", () => {
+        it("parses structured Bearer token tenant_id:project_id:env:key only when AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE=true (defaults to false)", () => {
             process.env.AGENTGUARD_API_KEY = "secret123";
+            const prevOverride = process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
+            delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
 
             const mockReq = {
                 headers: {
@@ -31,14 +48,25 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
                 },
             } as unknown as Request;
 
-            const res = authenticateRequest(mockReq);
-            assert.equal(res.authenticated, true);
-            assert.deepEqual(res.identity, {
-                tenant_id: "tenant-alpha",
-                project_id: "proj-x",
-                env: "production",
-                rate_limit: 10000,
-            });
+            try {
+                const defaultRes = authenticateRequest(mockReq);
+                assert.equal(defaultRes.authenticated, true);
+                assert.equal(defaultRes.identity?.tenant_id, "default-tenant");
+
+                process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = "true";
+                const res = authenticateRequest(mockReq);
+                assert.equal(res.authenticated, true);
+                assert.deepEqual(res.identity, {
+                    tenant_id: "tenant-alpha",
+                    project_id: "proj-x",
+                    env: "production",
+                    rate_limit: 10000,
+                    credentialId: res.credentialId,
+                });
+            } finally {
+                if (prevOverride === undefined) delete process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE;
+                else process.env.AGENTGUARD_ALLOW_MASTER_TENANT_OVERRIDE = prevOverride;
+            }
         });
 
         it("falls back to default identity for standard Bearer token", () => {
@@ -103,8 +131,18 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
         it("isolates adaptive baselines between distinct tenants for the same metric", () => {
             const metricName = `latency_ms_${Date.now()}`;
 
-            const identityA = { tenant_id: "tenant-a", project_id: "proj-metrics", env: "prod", rate_limit: 100 };
-            const identityB = { tenant_id: "tenant-b", project_id: "proj-metrics", env: "prod", rate_limit: 100 };
+            const identityA = {
+                tenant_id: "tenant-a",
+                project_id: "proj-metrics",
+                env: "prod",
+                rate_limit: 100,
+            };
+            const identityB = {
+                tenant_id: "tenant-b",
+                project_id: "proj-metrics",
+                env: "prod",
+                rate_limit: 100,
+            };
 
             tenantContextStorage.run(identityA, () => {
                 recordObservation(metricName, 150);
@@ -142,8 +180,18 @@ describe("Multi-Tenant Token Scoping & Data Isolation", () => {
             const sharedSessionId = `shared-session-${Date.now()}`;
             const cpId = `cp-alpha-1-${Date.now()}`;
 
-            const identityA = { tenant_id: "tenant-alpha", project_id: "proj-sec", env: "prod", rate_limit: 100 };
-            const identityB = { tenant_id: "tenant-beta", project_id: "proj-sec", env: "prod", rate_limit: 100 };
+            const identityA = {
+                tenant_id: "tenant-alpha",
+                project_id: "proj-sec",
+                env: "prod",
+                rate_limit: 100,
+            };
+            const identityB = {
+                tenant_id: "tenant-beta",
+                project_id: "proj-sec",
+                env: "prod",
+                rate_limit: 100,
+            };
 
             // Tenant Alpha writes checkpoint
             await tenantContextStorage.run(identityA, async () => {

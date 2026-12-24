@@ -1,0 +1,14 @@
+# Default owner for all files
+* @sreejith1357
+
+# Security-critical modules, CI/supply-chain, and auth/storage boundaries
+/src/utils/auth.ts @sreejith1357
+/src/utils/ssrfGuard.ts @sreejith1357
+/src/utils/webhookDispatcher.ts @sreejith1357
+/src/utils/webhookCrypto.ts @sreejith1357
+/src/utils/validation.ts @sreejith1357
+/src/repositories/ @sreejith1357
+/src/db/ @sreejith1357
+/.github/workflows/ @sreejith1357
+/Dockerfile @sreejith1357
+/SECURITY.md @sreejith1357

@@ -1,20 +1,20 @@
 {
   "name": "agentguard-mcp-server",
   "title": "AgentGuard MCP Control Plane",
-  "version": "3.1.2",
-  "description": "Active control plane & governance infrastructure for AI agents — infinite loop prevention, circuit breakers, prompt injection protection, and multi-tenant observability.",
+  "version": "4.0.0",
+  "description": "Self-hosted MCP server providing advisory guardrail tools that detect execution loops, circuit-breaker failures, signature-based prompt injection patterns, and metric anomalies with multi-tenant observability.",
   "vendor": "AgentGuard",
   "homepage": "https://github.com/sreejith1357/agentguard-mcp",
   "repository": {
     "type": "git",
     "url": "https://github.com/sreejith1357/agentguard-mcp.git"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "transports": ["http", "sse", "stdio"],
   "tools": [
     {
       "name": "health_check",
-      "description": "Proactively probe target endpoint or MCP server health and latency before agent invocation."
+      "description": "Probe target HTTP/HTTPS endpoint or MCP server health and latency before agent invocation."
     },
     {
       "name": "validate_tool_response",
@@ -30,7 +30,7 @@
     },
     {
       "name": "get_session_history",
-      "description": "Retrieve full execution trajectory, reasoning checkpoints, and telemetry for an active agent session."
+      "description": "Retrieve full execution trajectory, reasoning checkpoints, and telemetry for a persisted agent session."
     },
     {
       "name": "report_tool_result",

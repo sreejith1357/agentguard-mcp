@@ -8,10 +8,17 @@
  *  4. Administrative reset_baseline tool (soft reset & hard deletion).
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { recordObservation, getBaseline, upsertBaseline, resetBaseline } from "../src/utils/metricStore.js";
+import {
+    recordObservation,
+    getBaseline,
+    upsertBaseline,
+    resetBaseline,
+    recordAndUpdateBaselineAtomicAsync,
+} from "../src/utils/metricStore.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import db from "../src/db/schema.js";
 
 describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
@@ -21,6 +28,17 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
         env: "test",
         rate_limit: 100,
     };
+
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+        db.prepare(
+            "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
+        ).run(mockIdentity.tenant_id, mockIdentity.tenant_id, new Date().toISOString());
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
 
     // -----------------------------------------------------------------------
     // 1. Winsorization Outlier Dampening
@@ -47,7 +65,7 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
                 const alpha = 2 / (20 + 1);
                 const extremeValue = 10000;
                 const expectedClampedValue = oldMean + 4 * oldStdDev; // 120
-                const expectedMeanAfterClamping = alpha * expectedClampedValue + (1 - alpha) * oldMean;
+                void expectedClampedValue;
 
                 // Simulate record_observation calculation
                 const diff = extremeValue - oldMean;
@@ -63,7 +81,8 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 // Update baseline with dampened value
                 const newMean = alpha * effectiveValue + (1 - alpha) * oldMean;
-                const newVariance = alpha * Math.pow(effectiveValue - oldMean, 2) + (1 - alpha) * initial.ema_variance;
+                const newVariance =
+                    alpha * Math.pow(effectiveValue - oldMean, 2) + (1 - alpha) * initial.ema_variance;
 
                 upsertBaseline(metricName, {
                     ema_mean: newMean,
@@ -74,7 +93,10 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 const updated = getBaseline(metricName)!;
                 assert.equal(updated.winsorized_count, 1);
-                assert.ok(updated.ema_mean < 110, "Mean should remain close to 100 instead of skyrocketing to ~570");
+                assert.ok(
+                    updated.ema_mean < 110,
+                    "Mean should remain close to 100 instead of skyrocketing to ~570"
+                );
             });
         });
     });
@@ -99,9 +121,10 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
                 assert.equal(row.status, "learning");
 
                 // Update to 50 samples -> active
-                const status50 = 50 >= 50 ? "active" : "learning";
+                const obsCount = 50;
+                const status50 = obsCount >= 50 ? "active" : "learning";
                 upsertBaseline(metricName, {
-                    observation_count: 50,
+                    observation_count: obsCount,
                     status: status50,
                 });
 
@@ -155,6 +178,27 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
 
                 const row = getBaseline(metricName);
                 assert.equal(row, undefined);
+            });
+        });
+
+        it("preserves every observation count under concurrent atomic EMA updates", async () => {
+            await tenantContextStorage.run(mockIdentity, async () => {
+                const metricName = `atomic_base_${Date.now()}`;
+                await Promise.all(
+                    Array.from({ length: 12 }, (_, idx) =>
+                        recordAndUpdateBaselineAtomicAsync({
+                            metricName,
+                            value: 100 + idx,
+                            defaultWindowSize: 20,
+                            minActiveSamples: 50,
+                            outlierSigmaFactor: 4.0,
+                            staleDays: 14,
+                        })
+                    )
+                );
+
+                const row = getBaseline(metricName);
+                assert.equal(row?.observation_count, 12);
             });
         });
     });

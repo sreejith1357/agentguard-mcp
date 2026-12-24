@@ -2,25 +2,25 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/server.json",
   "name": "agentguard-mcp-server",
   "title": "AgentGuard MCP Control Plane",
-  "description": "Production-grade reliability and security control plane for AI agents — active execution governance, circuit breakers, adaptive anomaly detection, and multi-tenant observability.",
-  "version": "3.1.2",
+  "description": "Self-hosted MCP server providing advisory guardrail tools that detect execution loops, circuit-breaker states, adaptive metric anomalies, and SSRF/signature risks with multi-tenant observability.",
+  "version": "4.0.0",
   "vendor": "AgentGuard",
   "homepage": "https://github.com/sreejith1357/agentguard-mcp",
   "repository": {
     "type": "git",
     "url": "https://github.com/sreejith1357/agentguard-mcp.git"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "packages": [
     {
       "registry": "npm",
       "name": "agentguard-mcp-server",
-      "version": "3.1.2"
+      "version": "4.0.0"
     },
     {
       "registry": "pypi",
       "name": "agentguard-mcp-sdk",
-      "version": "3.1.2"
+      "version": "4.0.0"
     }
   ],
   "transports": [

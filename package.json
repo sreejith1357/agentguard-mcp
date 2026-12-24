@@ -1,9 +1,9 @@
 {
   "name": "agentguard-mcp-server",
-  "version": "3.1.2",
-  "description": "Production-grade reliability and security control plane for AI agents.",
-  "author": "Sreejith <sjith310@gmail.com>",
-  "license": "MIT",
+  "version": "4.0.0",
+  "description": "Self-hosted MCP server with advisory guardrail tools that detect execution loops, SSRF/signature risks, circuit-breaker failures, and metric anomalies for AI agents.",
+  "author": "Sreejith (@sreejith1357)",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/sreejith1357/agentguard-mcp.git"
@@ -35,6 +35,7 @@
     "public",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "smithery.yaml",
     "glama.json",
     "mcp.json",
@@ -43,11 +44,27 @@
   "scripts": {
     "dev": "npx tsx src/index.ts",
     "dev:stdio": "npx tsx src/index.ts --stdio",
-    "build": "tsc",
+    "build": "tsc && node scripts/check-packaging.mjs",
+    "lint": "eslint src tests --max-warnings=0 && tsc --noEmit",
+    "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\"",
     "start": "node dist/index.js",
     "start:stdio": "node dist/index.js --stdio",
-    "benchmark": "node load-test/benchmark.mjs",
-    "test": "AGENTGUARD_DB_PATH=/tmp/agentguard-test.db node --import tsx --test --test-concurrency=1 tests/**/*.test.ts"
+    "benchmark": "node benchmarks/benchmark.mjs",
+    "backup": "node dist/utils/backup.js",
+    "audit:verify": "node dist/utils/verifyAuditLog.js",
+    "audit:export-hash": "node dist/utils/exportAuditHash.js",
+    "audit:rotate": "node dist/utils/rotateAuditKey.js",
+    "check:versions": "node scripts/check-versions.mjs",
+    "check:consistency": "node scripts/check-consistency.mjs",
+    "check:packaging": "node scripts/check-packaging.mjs --require-python",
+    "init:env": "node scripts/init-env.mjs",
+    "verify:action-pins": "node scripts/verify-action-pins.mjs",
+    "demo": "node scripts/demo.mjs",
+    "test": "node scripts/run-tests-with-min.mjs --min 180 \"tests/*.test.ts\"",
+    "test:adversarial": "node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
+    "test:adversarial:pg": "cross-env STORAGE_BACKEND=postgres node scripts/run-tests-with-min.mjs --min 140 \"tests/adversarial/*.test.ts\"",
+    "soak:adversarial": "node --expose-gc --test tests/adversarial/09-soak.test.mjs"
   },
   "type": "commonjs",
   "dependencies": {
@@ -63,17 +80,29 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/morgan": "^1.9.10",
     "@types/node": "^22.20.3",
     "@types/pg": "^8.15.6",
-    "autocannon": "^8.0.0",
+    "autocannon": "^9.0.0",
+    "cross-env": "^10.1.0",
+    "eslint": "^10.17.0",
+    "fast-check": "^5.0.1",
+    "prettier": "^3.10.3",
     "tsx": "^4.23.13",
-    "typescript": "^7.0.2"
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.76.0"
   },
   "allowScripts": {
-    "better-sqlite3@13.0.3": true
+    "better-sqlite3@13.0.3": true,
+    "re2@1.27.2": true,
+    "esbuild@0.28.2": false,
+    "fsevents@2.3.3": false
+  },
+  "optionalDependencies": {
+    "re2": "^1.27.2"
   }
 }

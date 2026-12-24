@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * AgentGuard MCP — Tool: health_check
  *
@@ -35,7 +36,7 @@ async function checkSSRF(hostname: string): Promise<SSRFCheckResult> {
         return {
             blocked: true,
             category: stringCategory,
-            reason: `Hostname/IP "${hostname}" is in a private/reserved range (${stringCategory})`,
+            reason: `SSRF_BLOCKED (${stringCategory})`,
         };
     }
 
@@ -63,11 +64,7 @@ export function healthCheckTool(server: McpServer): void {
                 "Built-in OWASP SSRF & DNS rebinding protection blocks private/loopback/metadata IPs automatically. " +
                 "Returns response time, status code, optional body substring match, and a healthy/unhealthy verdict.",
             inputSchema: {
-                url: z
-                    .string()
-                    .min(1)
-                    .max(2048)
-                    .describe("The public HTTP/HTTPS endpoint URL to check"),
+                url: z.string().min(1).max(2048).describe("The public HTTP/HTTPS endpoint URL to check"),
                 expected_status: z
                     .number()
                     .int()
@@ -89,7 +86,9 @@ export function healthCheckTool(server: McpServer): void {
                     .min(1)
                     .max(500)
                     .optional()
-                    .describe("Optional substring that must appear in the response body (up to 64KB inspected)"),
+                    .describe(
+                        "Optional substring that must appear in the response body (up to 64KB inspected)"
+                    ),
                 include_headers: z
                     .boolean()
                     .optional()

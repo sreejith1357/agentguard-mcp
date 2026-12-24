@@ -1,0 +1,8 @@
+include README.md pyproject.toml LICENSE NOTICE
+recursive-include agentguard *.py
+prune tests
+prune benchmarks
+prune scratch
+prune dist
+prune build
+global-exclude *.db *.db-wal *.db-shm .env* *preload* *.pyc __pycache__

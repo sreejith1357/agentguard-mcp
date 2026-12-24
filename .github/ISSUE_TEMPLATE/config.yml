@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/sreejith1357/agentguard-mcp/security/advisories/new
+    about: Report security vulnerabilities privately per SECURITY.md — never open public issues for security bugs.

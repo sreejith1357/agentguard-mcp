@@ -1,0 +1,18 @@
+name: Ideas and RFCs
+description: Propose architecture changes, SDKs, Grafana exporters, or proxy enforcement features
+title: "[RFC] "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal Summary
+      description: Link to ROADMAP.md if applicable and describe the problem and design.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Security, Storage, and Compatibility Impact
+      description: Note multi-tenancy, SQLite/Postgres parity, or breaking API changes.

@@ -2,119 +2,70 @@
 
 <div align="center">
 
-# 🛡️ AgentGuard MCP (v3.1.2 Enterprise)
+# AgentGuard MCP (v4.0.0)
 
-**Active Control Plane & Governance Infrastructure for AI Agents built on the Model Context Protocol (MCP)**
+**Self-hosted MCP server providing advisory guardrail tools that detect execution loops, circuit-breaker failures, SSRF targets, and signature-based risks with multi-tenant observability**
 
 [![npm version](https://img.shields.io/npm/v/agentguard-mcp-server.svg?color=cb3837&style=flat-square)](https://www.npmjs.com/package/agentguard-mcp-server)
 [![PyPI version](https://img.shields.io/pypi/v/agentguard-mcp-sdk.svg?color=3775a9&style=flat-square)](https://pypi.org/project/agentguard-mcp-sdk/)
 [![MCP Spec](https://img.shields.io/badge/MCP_Spec-1.30.0-purple.svg?style=flat-square)](https://modelcontextprotocol.io)
 [![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg?style=flat-square)](Dockerfile)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
-[Features](#-key-features) • [Architecture](#-architectural-design) • [Quick Start](#-quick-start) • [Admin Console](#-admin-console) • [MCP Tools](#-mcp-tool-reference) • [SDKs](#-python--node-sdks) • [Version History](#-version-evolution)
+[Quickstart](#60-second-quickstart) • [Docs](docs/README.md) • [12 Tools](#the-12-mcp-tools) • [Architecture](#architecture) • [Threat Model](#threat-model-summary) • [Comparison](#comparison-with-alternatives) • [Security](SECURITY.md)
 
 ---
 
 </div>
 
-## 📌 Executive Summary
+## Honest Pitch
 
-Most AI agent observability platforms operate purely **after the fact**—logging telemetry 10 minutes after an autonomous agent loops endlessly, burns API tokens, or processes corrupted tool outputs.
-
-**AgentGuard MCP** provides an **active control plane** for Model Context Protocol (MCP) agents. Through standard MCP tool protocol primitives and lightweight SDK client wrappers, agents and execution orchestrators pre-flight external tool health, validate response data schemas, track reasoning trajectories, and isolate cascading API failures in real time.
-
-```
-                  ┌────────────────────────────────────────────────────────┐
-                  │                 AGENTGUARD CONTROL PLANE               │
-                  │                                                        │
-   AI AGENT       │  ┌──────────────────┐    ┌──────────────────────────┐  │     EXTERNAL APIs
- ┌──────────┐     │  │  SSRF & Security │    │  Circuit Breaker Grid    │  │    ┌──────────────┐
- │          │────▶│  │  Sanitization    │───▶│  (CLOSED/OPEN/HALF_OPEN) │──┼───▶│ Search / DB /│
- │ Autonomous│    │  └──────────────────┘    └──────────────────────────┘  │    │ External MCP │
- │  Agent   │     │            │                           │               │    └──────────────┘
- └──────────┘     │            ▼                           ▼               │
-                  │  ┌──────────────────┐    ┌──────────────────────────┐  │
-                  │  │  Loop & Anomaly  │    │  Multi-Tenant Quotas &   │  │
-                  │  │  Detection       │    │  Audit Trail Logging     │  │
-                  │  └──────────────────┘    └──────────────────────────┘  │
-                  └────────────────────────────────────────────────────────┘
-```
+AgentGuard MCP is a self-hosted Model Context Protocol server offering **advisory guardrail tools for MCP agents** — pre-flight SSRF checks, circuit breakers, execution loop detection, schema/signature payload scanning, adaptive metric anomaly detection, and multi-tenant quotas/audit logging. It is **not a proxy**: it does not sit inline between an agent and arbitrary downstream servers unless you place an enforcing proxy or orchestrator in front of it (`advisory unless used behind a proxy`). Here is what it cannot do: it cannot force an uncooperative LLM to obey a `trip` or `loop_detected` response on its own, its prompt-injection checks are signature-based (capped at 256 KB per call, not semantic ML classification), and SQLite mode is strictly single-node with no built-in HA.
 
 ---
 
-## ✨ Key Features (Fully Implemented & Test-Verified)
+## 60-Second Quickstart
 
-### 🛡️ Active Execution Governance
-* **Infinite Loop & Trajectory Checkpointing**: Real-time detection of duplicate parameter patterns and recursive execution loops (`log_checkpoint`).
-* **Schema & Output Sanitization**: Validates tool payload structures, data freshness, and checks for prompt injection signatures (`validate_tool_response`).
-* **Statistical Anomaly Detection**: Calculates Z-scores and sliding-window Exponential Moving Averages (EMA) to flag latency drift or anomalous output sizes (`detect_anomaly`).
+Requires **Node.js `>=22`**. Run `npm run demo` (described in [docs/README.md](docs/README.md)) to watch a live loop-and-circuit trip with webhook delivery in under a minute.
 
-### ⚡ Circuit Breaker Reliability Grid
-* **Automated Failure Isolation**: Automatically trips breakers from `CLOSED` to `OPEN` after 5 consecutive tool failures (`report_tool_result`, `get_circuit_state`).
-* **Canary Recovery Testing**: Transitions to `HALF_OPEN` after a 60-second cooldown window to safely test downstream endpoint recovery.
-
-### 🏢 Multi-Tenant Security & Storage Tier
-* **Hashed Token Authentication**: Supports tenant-scoped Bearer tokens with SHA-256 key hashing in database storage (`apiKeyStore.ts`).
-* **Dual Database Architecture**: Zero-config SQLite (WAL mode with 64MB mmap) + production PostgreSQL repository abstraction (`sqliteRepository.ts`, `postgresRepository.ts`).
-* **Security Audit Trail**: Append-only audit logger capturing administrative events, tenant updates, and IP addresses (`auditLogger.ts`).
-
-### 🖥️ Admin Console & Webhook Dispatcher
-* **Live Administration Web UI**: Standalone browser application available at `/admin` for real-time tenant subscription management, key generation, circuit resets, and audit log inspection.
-* **Webhook Alerting**: Asynchronous event dispatcher firing HTTP POST alerts (`circuit.tripped`, `anomaly.detected`, `quota.warning`) to external monitoring endpoints.
-
----
-
-## 🛠️ Complete MCP Tool Reference (12 Registered Tools)
-
-AgentGuard exposes **12 purpose-built MCP tools** divided into four operational modules:
-
-### 1. Core Governance & Security Module
-| Tool | Description | Key Inputs |
-| :--- | :--- | :--- |
-| `health_check` | Proactively tests HTTP/HTTPS target health and response latency before tool invocation. | `url`, `expected_status`, `timeout_ms` |
-| `validate_tool_response` | Inspects tool output data for schema types, required fields, freshness, and prompt injection signatures. | `data`, `schema`, `required_fields`, `max_age_seconds` |
-| `log_checkpoint` | Records agent reasoning step and checks trajectory history for infinite loops. | `session_id`, `checkpoint_type`, `content`, `tags` |
-| `detect_anomaly` | Evaluates observed metrics against baseline statistics using Z-score outlier detection. | `value`, `baseline`, `metric_name`, `sensitivity` |
-| `get_session_history` | Retrieves full persistent session trajectory with type, timestamp, and tag filters. | `session_id`, `limit`, `checkpoint_type`, `tags` |
-
-### 2. Circuit Breaker Grid Module
-| Tool | Description | Key Inputs |
-| :--- | :--- | :--- |
-| `report_tool_result` | Reports tool call success or failure to update circuit failure counters. | `tool_name`, `success`, `error_message` |
-| `get_circuit_state` | Queries current pre-flight breaker state (`CLOSED`, `OPEN`, `HALF_OPEN`). | `tool_name` |
-| `reset_circuit` | Manually resets an `OPEN` or `HALF_OPEN` circuit back to `CLOSED`. | `tool_name`, `reason` |
-
-### 3. Causal Chain Analysis Module
-| Tool | Description | Key Inputs |
-| :--- | :--- | :--- |
-| `analyze_causality` | Performs Breadth-First Search (BFS) over parent checkpoint IDs to locate root-cause failure steps. | `session_id`, `failed_checkpoint_ids` |
-
-### 4. Adaptive Baseline Learning Module
-| Tool | Description | Key Inputs |
-| :--- | :--- | :--- |
-| `record_observation` | Feeds numeric metric samples into the online Exponential Moving Average (EMA) engine. | `metric_name`, `value` |
-| `get_learned_baseline` | Fetches computed statistical mean, standard deviation, and sample count baselines. | `metric_name`, `include_recent_observations` |
-| `reset_baseline` | Resets or soft-deletes learned statistical baselines for a target metric. | `metric_name`, `hard_delete` |
-
----
-
-## 🚀 Quick Start
-
-### 1. Run the MCP Server
+> [!IMPORTANT]
+> **Fail-Closed Auth Defaults (v4.0.0)**:
+> - `AGENTGUARD_ADMIN_KEY` (`>= 32` chars in production, for `/admin`) and `AGENTGUARD_API_KEY` (for `/mcp`, `/sse`, `/messages`) **must be distinct**. Startup refuses identical keys.
+> - Production (`NODE_ENV=production`) requires `AGENTGUARD_WEBHOOK_KEK` (32-byte hex/base64) and `AGENTGUARD_AUDIT_KEY` unless `AGENTGUARD_ALLOW_INSECURE=true` is explicitly set.
+> - Unauthenticated requests fail closed (`401`) unless loopback-only dev mode (`AGENTGUARD_DEV_MODE=true` with `HOST=127.0.0.1`) is enabled.
 
 ```bash
-# Option A: Run directly via npx
+# Option A (Recommended): Source clone with `npm run init:env` (mode-0600 `.env` with fresh 32-byte hex keys)
+# Note: `npm ci` and uncached `npx` require npm registry connectivity unless a local cache is populated.
+git clone https://github.com/sreejith1357/agentguard-mcp.git
+cd agentguard-mcp
+npm ci && npm run build
+npm run init:env
+HOST=127.0.0.1 npm start
+
+# Option B: Production npx run with all 4 distinct production keys
+NODE_ENV=production \
+AGENTGUARD_ADMIN_KEY=$(openssl rand -hex 32) \
+AGENTGUARD_API_KEY=$(openssl rand -hex 32) \
+AGENTGUARD_WEBHOOK_KEK=$(openssl rand -hex 32) \
+AGENTGUARD_AUDIT_KEY=$(openssl rand -hex 32) \
 npx agentguard-mcp-server
 
-# Option B: Run via Docker Container
-docker run -p 3000:3000 \
-  -e AGENTGUARD_ADMIN_KEY=$(openssl rand -hex 32) \
-  -e AGENTGUARD_API_KEY=$(openssl rand -hex 32) \
-  sreejith1357/agentguard-mcp
+# Option C: Local loopback dev mode without `.env` (emits expected WARNING lines on stderr)
+AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npx agentguard-mcp-server
+
+# Option D: Docker container or Compose (`deploy/docker-compose.yml`) with generated `.env`
+docker run -p 3000:3000 --env-file .env sreejith1357/agentguard-mcp
+# or: docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
 
-### 2. Configure Claude Desktop (`claude_desktop_config.json`)
+> **Startup Notes, Storage Paths & Network**:
+> - Running Option C without `.env` intentionally prints `[AgentGuard] WARNING` lines on `stderr` for unset `AGENTGUARD_WEBHOOK_KEK` / `AGENTGUARD_AUDIT_KEY`; use `npm run init:env` to silence them.
+> - `src/db/schema.ts` reads `AGENTGUARD_DB_PATH` (preferred) with fallback to `DB_PATH`, defaulting to `./agentguard.db` (or `/app/data/agentguard.db` in Docker Compose). Set `STORAGE_BACKEND=postgres` and `DATABASE_URL=...` for multi-instance PostgreSQL 16 deployments.
+> - `npm ci` and uncached `npx` require network registry connectivity when packages are not already cached locally.
+> - Try the 60-second end-to-end demo locally against dev mode: `npm run demo` (see [docs/README.md](docs/README.md)).
+
+### MCP Client (`stdio`) Snippet
 
 ```json
 {
@@ -123,84 +74,117 @@ docker run -p 3000:3000 \
       "command": "npx",
       "args": ["-y", "agentguard-mcp-server", "--stdio"],
       "env": {
-        "RATE_LIMIT_MAX": "500"
+        "RATE_LIMIT_MAX": "5000"
       }
     }
   }
 }
 ```
+*(Optional stdio controls: `AGENTGUARD_STDIO_SCOPES` and `AGENTGUARD_STDIO_TENANT_ID`.)*
 
 ---
 
-## 🐍 Python & Node SDKs
+## The 12 MCP Tools
 
-### Python SDK (`agentguard-mcp-sdk`)
+| # | Tool | Module | Summary | Key Inputs |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | `health_check` | Core Security | SSRF-guarded HTTP/HTTPS probe resolving & pinning public DNS before checking status, latency, and optional body text. | `url`, `expected_status`, `expected_body_contains`, `timeout_ms` |
+| 2 | `validate_tool_response` | Core Security | Validates JSON shape, required fields, timestamp freshness, custom regex rules (optional `re2` or timeout-killed `worker_threads`, 5 rules / 100ms budget), and signature-based injection patterns (256 KB scan cap). | `data`, `schema`, `required_fields`, `max_age_seconds`, `pattern_rules` |
+| 3 | `log_checkpoint` | Loop Detection | Persists agent step checkpoints (scoped by tenant/project/session) and detects exact/near-duplicate loop patterns. | `session_id`, `checkpoint_type`, `content`, `tool_name`, `tool_input`, `tags` |
+| 4 | `get_session_history` | Trajectory | Retrieves filtered checkpoints for a session ordered chronologically. | `session_id`, `limit`, `checkpoint_type`, `tags` |
+| 5 | `analyze_causality` | Causal Graph | Traverses same-session `parent_checkpoint_id` chains via recursive CTE to report deepest ancestors (`lineage_truncated` flagged cleanly past depth 100 / 2,000 nodes). | `session_id`, `failed_checkpoint_ids` |
+| 6 | `report_tool_result` | Circuit Grid | Records downstream success/failure latency and trips circuit to `OPEN` after consecutive failure threshold. | `tool_name`, `success`, `error_message`, `response_time_ms` |
+| 7 | `get_circuit_state` | Circuit Grid | Queries breaker state (`CLOSED` / `OPEN` / `HALF_OPEN`); grants atomic single-probe lease on cooldown or runs as a read-only peek with `check_cooldown=false`. | `tool_name`, `check_cooldown` |
+| 8 | `reset_circuit` | Circuit Grid | Atomically resets circuit to `CLOSED` and logs state transitions with `reason` in the audit trail. | `tool_name`, `reason`, `reset_counters` |
+| 9 | `record_observation` | Anomaly Engine | Updates Finch (2009) online EMA mean/variance (`(1 - alpha)` variance scaling) with bounded history. | `metric_name`, `value` |
+| 10 | `detect_anomaly` | Anomaly Engine | Computes Z-scores with relative `1e-6` epsilon floor and sliding-window outlier ratio (`degraded` recovery on inliers). | `metric_name`, `value`, `baseline`, `sensitivity` |
+| 11 | `get_learned_baseline` | Anomaly Engine | Returns EMA mean, standard deviation, status, sample count, and optional recent observations. | `metric_name`, `include_recent_observations` |
+| 12 | `reset_baseline` | Anomaly Engine | Soft-resets or deletes learned statistical baseline metrics per tenant/project/metric. | `metric_name`, `hard_delete` |
 
-```bash
-pip install agentguard-mcp-sdk
+---
+
+## Architecture
+
+```
+   +-----------------------+         MCP (stdio / POST /mcp / GET /sse)         +-----------------------------------------+
+   | AI Agent / Host       | -------------------------------------------------> |            AgentGuard MCP Server         |
+   | (Optional Enforcing   | <------------------------------------------------- |                                         |
+   |  Proxy / Orchestrator)|        Advisory JSON Verdicts & Telemetry          |  +-----------------------------------+  |
+   +-----------------------+                                                    |  | Auth & Multi-Tenant Governance    |  |
+                                                                                |  | - SHA-256 keys, scopes, RPM quota |  |
+   +-----------------------+        Bearer ADMIN_KEY (CSP, no inline JS)        |  | - Per-project cap & batch limits  |  |
+   | Operator Browser / CI | -------------------------------------------------> |  +-----------------------------------+  |
+   | (/admin Web Console)  |                                                    |  | Guardrail Engine (12 Tools)       |  |
+   +-----------------------+                                                    |  | - SSRF guard + IP pinning         |  |
+                                                                                |  | - re2 / worker regex + 256KB scan |  |
+                                                                                |  | - Loop fingerprint + Recursive CTE|  |
+                                                                                |  | - Atomic circuit lease + EMA      |  |
+                                                                                |  +-----------------------------------+  |
+                                                                                |  | Dispatcher & Audit Chaining       |  |
+                                                                                |  | - AES-256-GCM webhooks (v2 HMAC)  |  |
+                                                                                |  | - Tamper-evident audit SHA-256    |  |
+                                                                                |  +-----------------------------------+  |
+                                                                                +--------------------+--------------------+
+                                                                                                     |
+                                                                              +----------------------+----------------------+
+                                                                              v                                             v
+                                                                 +--------------------------+                +--------------------------+
+                                                                 | SQLite (WAL Mode)        |       OR       | PostgreSQL 16            |
+                                                                 | Single-node local file   |                | Multi-instance shared DB |
+                                                                 | (AGENTGUARD_DB_PATH)     |                | Advisory locks & pooling |
+                                                                 +--------------------------+                +--------------------------+
 ```
 
-```python
-from agentguard import AgentGuardClient
-
-client = AgentGuardClient(
-    base_url="http://localhost:3000",
-    api_key="ag_live_your_api_key_here"
-)
-
-# 1. Pre-flight Circuit Check
-circuit = client.check_circuit("weather_api")
-if circuit.get("state") == "OPEN":
-    print("⚡ Circuit is OPEN! Activating fallback strategy.")
-
-# 2. Checkpoint Trajectory
-checkpoint = client.log_checkpoint(
-    session_id="sess_1029",
-    step_index=1,
-    tool_name="web_search",
-    tool_input={"query": "mcp security"}
-)
-
-if checkpoint.get("loop_detected"):
-    print("⚠️ Loop detected! Halting execution.")
-```
-
 ---
 
-## 🖥️ Admin Web Console (`/admin`)
+## Threat Model Summary
 
-Access the built-in management UI at `http://localhost:3000/admin`:
+Full analysis lives in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and operational boundaries in [SECURITY.md](SECURITY.md).
 
-* **Analytics**: Real-time tool call distribution and execution volume.
-* **Tenant Governance**: Manage customer slugs, subscription plans (`Free`, `Starter`, `Pro`, `Team`), monthly quotas, and account suspensions.
-* **API Keys**: Generate live Bearer tokens (`ag_live_...`) with instant copy helpers and key revocation.
-* **Circuit Grid**: Live monitor for tool circuit statuses with manual override reset buttons.
-* **Webhooks**: Configure real-time HTTP POST notification endpoints.
-* **Audit Trail**: Filterable security audit logs capturing administrative actions and request IP addresses.
-
----
-
-## 📜 Version Evolution
-
-| Version | Architectural Focus | Key Additions |
+| Surface | Key Threats | Controls Implemented |
 | :--- | :--- | :--- |
-| **v1.0.0** | Core MCP Safety Tools | `health_check`, `validate_tool_response`, `log_checkpoint`, `detect_anomaly`, `get_session_history`. |
-| **v2.0.0 / v2.1.0** | Dynamic Reliability Engine | SQLite persistence, Circuit Breakers (`report_tool_result`, `get_circuit_state`), Causal BFS Analysis, and EMA Adaptive Baselines. |
-| **v3.0.0 / v3.1.2** | Enterprise SaaS Control Plane | SQLite WAL + PostgreSQL dual repository architecture, Standalone Admin Console (`/admin`), SHA-256 API Key hashing, Webhook Dispatcher, and Security Audit Logger. |
+| HTTP / SSE Transport | Missing tenant fallback, cross-tenant IDOR, SSE hijacking, batch quota bypass, DoS | Fail-closed `MissingTenantContextError` (`default-tenant` stdio-only), credential-bound SSE `/messages` (`403`), per-tenant SSE cap (`503`), batch limit enforced pre-quota (`400`), JSON depth cap `64`, Zod bounds |
+| Outbound Probes & Webhooks | DNS rebinding TOCTOU, IPv4/v6 transition SSRF, scheme downgrade, key leaks | Pre-resolve + socket IP pinning, blocks loopback/RFC1918/CGNAT/IMDS/`64:ff9b::/96`/`64:ff9b:1::/48`/`2002::/16`/`192.0.0.0/24`, port `80`/`443` default, AES-256-GCM AAD secrets, `v2` `${t}.${body}` HMAC |
+| Input & Regex Rules | ReDoS backtracking, oversized text CPU DoS, Admin UI XSS | Optional linear-time `re2` or worker timeout termination (`5` rules / `100ms` cap), `256 KB` injection scan cap (`scan_truncated`), strict CSP (external `/admin/app.js`) |
+| Multi-Tenant Quotas & Audit | Parallel quota overshoot, silent audit tampering | Atomic SQL `INSERT ... ON CONFLICT DO UPDATE WHERE count + excluded <= quota`, tamper-evident SHA-256 hash chain + HMAC-signed pruning checkpoints |
 
 ---
 
-## 🌐 Ecosystem Registries
+## Comparison with Alternatives
 
-* 📦 **NPM Registry**: [`agentguard-mcp-server`](https://www.npmjs.com/package/agentguard-mcp-server)
-* 🐍 **PyPI Registry**: [`agentguard-mcp-sdk`](https://pypi.org/project/agentguard-mcp-sdk/)
-* 📋 **Official MCP Standard Metadata**: [`server.json`](server.json)
-* 🛠️ **Smithery.ai**: [`smithery.yaml`](smithery.yaml)
-* 🦙 **Glama.ai**: [`glama.json`](glama.json)
-* 🌐 **MCP.so / Mcpize**: [`mcp.json`](mcp.json)
+| Capability | AgentGuard MCP | Intercepting MCP Proxies / Gateways | LLM Observability (Langfuse / Helicone) | ML Guardrails (LlamaGuard / Lakera) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hard inline blocking without agent cooperation** | No *(requires external proxy/orchestrator)* | **Yes** *(terminates or rewrites traffic inline)* | No | Inline only when placed in prompt pipeline |
+| **Stateful MCP tools (circuit breakers, loops, EMA baselines)** | **Yes** *(built-in, SQLite/Postgres)* | Rare *(usually stateless rules)* | Traces/evals only *(no circuit grid)* | No |
+| **Prompt injection detection method** | Signature-based (`validate_tool_response`, deterministic, `0` GPU needed) | Varies | Eval/trace scoring | **Semantic ML classifiers** |
+| **Multi-tenant API keys, scopes & atomic quotas** | **Yes** | Yes | Usage metering | SaaS API keys |
+| **Self-hosted footprint** | Single Node >=22 service + SQLite/PG | Proxy service | Collector + DB + UI | GPU inference or external API |
+
+Use **AgentGuard MCP** when you want an open, self-hosted stateful guardrail server your agent framework or proxy can query natively via MCP. Pair it with an **intercepting proxy** if you require mandatory network enforcement against untrusted agents, and add an **ML classifier** if you need semantic natural-language injection detection.
 
 ---
 
-## 📜 License & Author
+## Admin Console & SDKs
 
-Distributed under the **MIT License**. Created by **Sreejith** ([@sreejith1357](https://github.com/sreejith1357)).
+- **Admin Console (`/admin`)**: Real-time usage histograms, tenant quotas/suspensions, scoped & expiring API keys, circuit reset controls, webhook configuration, and tamper-evident audit logs.
+- **Python SDK (`agentguard-mcp-sdk`)**: `pip install agentguard-mcp-sdk` (supports sync/async MCP tool calls and `verify_webhook_signature(..., require_v2=True)` — see [`sdk/python/`](sdk/python)).
+- **Node/TS**: Standard `@modelcontextprotocol/sdk` client over `stdio`, Streamable HTTP (`/mcp`), or SSE (`/sse`).
+
+---
+
+## How This Was Built
+
+AgentGuard MCP was developed with AI assistance and verified across multiple layers:
+- Fast unit and integration suite (`npm test` — `tests/*.test.ts`),
+- Static analysis and supply-chain checks (`eslint`, strict `tsc --noEmit --noUnusedLocals --noUnusedParameters`, Prettier, CodeQL, Gitleaks, CycloneDX SBOM, Trivy),
+- Packed-tarball black-box adversarial suite (`npm run test:adversarial` on SQLite and `npm run test:adversarial:pg` on PostgreSQL 16 in CI, covering SSRF corpora, auth matrices, cross-tenant fuzzing, 200-way quota races, crash recovery after `kill -9`, and multi-instance concurrency), indexed in [docs/README.md](docs/README.md).
+
+**Call for Independent Security Review**: Automated suites and AI-assisted reviews are not a substitute for independent human scrutiny. If you audit the SSRF guard, authentication boundaries, cryptographic webhook/audit storage, or parser limits and find an edge case or bypass, please report it privately via [SECURITY.md](SECURITY.md) or share hardening feedback in GitHub Discussions.
+
+---
+
+## Ecosystem & License
+
+- **npm**: [`agentguard-mcp-server`](https://www.npmjs.com/package/agentguard-mcp-server) • **PyPI**: [`agentguard-mcp-sdk`](https://pypi.org/project/agentguard-mcp-sdk/) • **Metadata**: [`server.json`](server.json), [`mcp.json`](mcp.json), [`glama.json`](glama.json), [`smithery.yaml`](smithery.yaml)
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md), the documentation index in [docs/README.md](docs/README.md) (including starter issues and runbooks), runnable integrations in [examples/](examples/), deployment manifests in [deploy/](deploy/), and [ROADMAP.md](ROADMAP.md).
+- **License**: Apache License 2.0 ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Created by **Sreejith** ([@sreejith1357](https://github.com/sreejith1357)).
