@@ -58,7 +58,7 @@ jobs:
           AGENTGUARD_ADVERSARIAL_TARBALL="dist-npm/${TARBALL}" node scripts/run-tests-with-min.mjs --min 140 "tests/adversarial/*.test.ts"
 
       - name: Upload tested npm release tarball
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-dist
           path: dist-npm/*.tgz
@@ -76,7 +76,7 @@ jobs:
           npm run check:packaging
 
       - name: Upload Python distribution artifacts
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist
           path: sdk/python/dist/*
@@ -91,7 +91,7 @@ jobs:
           cat release-assets/SHA256SUMS.txt
 
       - name: Upload GitHub Release assets
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: release-assets/*
