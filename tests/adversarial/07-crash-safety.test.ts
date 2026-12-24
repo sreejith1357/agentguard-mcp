@@ -145,6 +145,7 @@ describe("Adversarial 07: Crash Safety (SIGKILL under load -> restart, migration
         let migrationsAfterRestart1 = 0;
         if (pgMode) {
             const pgCheckPool = new pg.Pool({ connectionString: getPostgresUrl() });
+            pgCheckPool.on("error", () => {});
             try {
                 migrationsAfterKill = Number(
                     (await pgCheckPool.query("SELECT COUNT(*)::int AS c FROM schema_migrations")).rows[0]
@@ -160,6 +161,7 @@ describe("Adversarial 07: Crash Safety (SIGKILL under load -> restart, migration
         await srv2.stop("SIGTERM");
         if (pgMode) {
             const pgCheckPool = new pg.Pool({ connectionString: getPostgresUrl() });
+            pgCheckPool.on("error", () => {});
             try {
                 migrationsAfterRestart1 = Number(
                     (await pgCheckPool.query("SELECT COUNT(*)::int AS c FROM schema_migrations")).rows[0]
@@ -186,6 +188,7 @@ describe("Adversarial 07: Crash Safety (SIGKILL under load -> restart, migration
             if (pgMode) {
                 integrity = "skipped (postgres)";
                 const pgCheckPool = new pg.Pool({ connectionString: getPostgresUrl() });
+                pgCheckPool.on("error", () => {});
                 try {
                     migrationCount = Number(
                         (await pgCheckPool.query("SELECT COUNT(*)::int AS c FROM schema_migrations")).rows[0]

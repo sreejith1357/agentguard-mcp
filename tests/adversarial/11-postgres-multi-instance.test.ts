@@ -37,6 +37,7 @@ describe(
         before(async () => {
             envCtx = createInstalledEnv();
             adminPool = new pg.Pool({ connectionString: pgUrl });
+            adminPool.on("error", () => {});
 
             const dbName = `ag_adv_multi_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
             assert.match(dbName, /^[a-z0-9_]+$/);
@@ -47,6 +48,7 @@ describe(
             parsed.pathname = `/${ephemeralDb}`;
             ephemeralUrl = parsed.toString();
             ephemeralPool = new pg.Pool({ connectionString: ephemeralUrl });
+            ephemeralPool.on("error", () => {});
         });
 
         after(async () => {

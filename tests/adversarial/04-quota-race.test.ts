@@ -52,6 +52,7 @@ describe("Adversarial 04: Quota Race (quota=100, 200 parallel HTTP & batch calls
         // Set monthly_quota = 100 in clean temp DB (SQLite or PostgreSQL) before booting black-box test server
         if (isPostgresBackend()) {
             const pool = new pg.Pool({ connectionString: getPostgresUrl() });
+            pool.on("error", () => {});
             try {
                 await pool.query("UPDATE tenants SET monthly_quota = 100 WHERE tenant_id = ANY($1)", [
                     [tidHttp, tidBatch],

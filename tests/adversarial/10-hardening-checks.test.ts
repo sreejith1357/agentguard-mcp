@@ -133,6 +133,7 @@ print("PY_REQUIRE_V2_OK")
         const rawKey = createdNormal.json.api_key;
         if (isPostgresBackend()) {
             const pool = new pg.Pool({ connectionString: getPostgresUrl() });
+            pool.on("error", () => {});
             try {
                 await pool.query("UPDATE api_keys SET scopes_json = '[]' WHERE id = $1", [keyId]);
             } finally {
