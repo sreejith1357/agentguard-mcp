@@ -298,6 +298,11 @@ describe("PostgreSQL Repository Implementation", () => {
                     };
                 }
                 if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    assert.match(
+                        text,
+                        /\$1::text\s*,\s*\$2::bigint\s*,\s*\$3::integer[\s\S]*<=\s*\$4::integer/,
+                        "consumeRateLimitUnit must cast parameters explicitly for PostgreSQL SELECT ... WHERE inference"
+                    );
                     const [tid, win, units, limit] = values as [string, number, number, number];
                     const existing = buckets.get(tid);
                     const cur = !existing || existing.window_start !== win ? 0 : existing.count;
@@ -644,6 +649,11 @@ describe("PostgreSQL Repository Implementation", () => {
                     return { rows: [row], rowCount: 1 };
                 }
                 if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    assert.match(
+                        text,
+                        /\$1::text\s*,\s*\$2::bigint\s*,\s*\$3::integer[\s\S]*<=\s*\$4::integer/,
+                        "consumeRateLimitUnit must cast parameters explicitly for PostgreSQL SELECT ... WHERE inference"
+                    );
                     const [tid, win, units, limit] = values as [string, number, number, number];
                     const cur = rpmBuckets.get(tid)?.window_start === win ? rpmBuckets.get(tid)!.count : 0;
                     if (cur + units > limit) return { rows: [], rowCount: 0 };
@@ -772,6 +782,11 @@ describe("PostgreSQL Repository Implementation", () => {
                 values: unknown[] = []
             ): Promise<import("pg").QueryResult<T>> {
                 if (text.includes("INSERT INTO rate_limit_buckets")) {
+                    assert.match(
+                        text,
+                        /\$1::text\s*,\s*\$2::bigint\s*,\s*\$3::integer[\s\S]*<=\s*\$4::integer/,
+                        "consumeRateLimitUnit must cast parameters explicitly for PostgreSQL SELECT ... WHERE inference"
+                    );
                     const [tid, win, units, limit] = values as [string, number, number, number];
                     // If rate_limit_buckets had an FK to tenants, inserting __proto:<tid> would throw 23503!
                     const cur = buckets.get(tid)?.window_start === win ? buckets.get(tid)!.count : 0;

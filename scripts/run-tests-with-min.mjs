@@ -81,11 +81,16 @@ child.on("close", (code, signal) => {
     const total = match ? Number(match[1]) : 0;
     const emitCiFailureAnnotation = (summary) => {
         if (process.env.GITHUB_ACTIONS !== "true") return;
-        const tailLines = clean
-            .split(/\r?\n/)
-            .filter((l) => /✖|# not ok\b|AssertionError|ERR_|FAIL:/.test(l))
-            .slice(-8);
-        const msg = [summary, ...tailLines].join(" | ").slice(0, 900);
+        const lines = clean.split(/\r?\n/);
+        const failTitles = lines
+            .filter((l) => /^\s*(?:✖|not ok\s+\d+\s+-)/.test(l))
+            .map((l) => l.trim())
+            .slice(-6);
+        const failDetails = lines
+            .filter((l) => /AssertionError|ERR_ASSERTION|\bError:|FAIL:/.test(l))
+            .map((l) => l.trim())
+            .slice(-4);
+        const msg = [summary, ...failTitles, ...failDetails].join(" | ").slice(0, 950);
         console.error(`::error::${msg}`);
     };
     if (total < minTests) {

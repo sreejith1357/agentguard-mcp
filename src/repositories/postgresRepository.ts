@@ -2392,7 +2392,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
     ): Promise<{ allowed: boolean; countAfter: number }> {
         const res = await this.pool.query<{ count: string | number }>(
             `INSERT INTO rate_limit_buckets (tenant_id, window_start, count)
-             SELECT $1, $2, $3 WHERE $3 <= $4
+             SELECT $1::text, $2::bigint, $3::integer WHERE $3::integer <= $4::integer
              ON CONFLICT (tenant_id) DO UPDATE SET
                 window_start = EXCLUDED.window_start,
                 count = CASE
@@ -2402,7 +2402,7 @@ export class PostgresControlPlaneRepository implements IControlPlaneRepository {
              WHERE (CASE
                 WHEN rate_limit_buckets.window_start <> EXCLUDED.window_start THEN EXCLUDED.count
                 ELSE rate_limit_buckets.count + EXCLUDED.count
-             END) <= $4
+             END) <= $4::integer
              RETURNING count`,
             [tenant_id, windowStart, units, perMinuteLimit]
         );
