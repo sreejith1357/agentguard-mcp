@@ -203,6 +203,7 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
         after(
             () =>
                 new Promise<void>((resolve) => {
+                    server.closeAllConnections?.();
                     server.close(() => resolve());
                 })
         );

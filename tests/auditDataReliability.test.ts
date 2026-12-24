@@ -52,7 +52,7 @@ function runSubprocessNode(
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
         const child = spawn(process.execPath, ["--import", "tsx", "-e", script], {
-            env: { ...process.env, ...env },
+            env: { ...process.env, STORAGE_BACKEND: "sqlite", ...env },
             stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";
@@ -1417,7 +1417,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         `;
 
         try {
-            const env = { ...process.env, AGENTGUARD_DB_PATH: tmpDb };
+            const env = { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb };
             delete env.CALL_LOG_TTL_DAYS;
             const out = execFileSync(process.execPath, ["--import", "tsx", "-e", checkScript], {
                 env,
@@ -1456,7 +1456,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", checkScript], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -1566,7 +1566,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -1672,7 +1672,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -1762,7 +1762,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -2036,7 +2036,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         `;
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -2267,7 +2267,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
         `;
         try {
             execFileSync(process.execPath, ["--import", "tsx", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {

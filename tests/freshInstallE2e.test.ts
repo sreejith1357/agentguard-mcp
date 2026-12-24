@@ -535,6 +535,9 @@ describe("Fresh-Install E2E Across All Modes & All 12 Tools", () => {
         delete cleanEnv.DOTENV_CONFIG_PATH;
         delete cleanEnv.AGENTGUARD_DB_PATH;
         delete cleanEnv.AGENTGUARD_STDIO_TENANT_ID;
+        cleanEnv.STORAGE_BACKEND = "sqlite";
+        delete cleanEnv.DATABASE_URL;
+        delete cleanEnv.POSTGRES_URL;
 
         const proc = spawn(process.execPath, [DIST_INDEX, "--stdio"], {
             cwd: tmpDir,

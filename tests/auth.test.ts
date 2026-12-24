@@ -2,15 +2,23 @@
  * AgentGuard MCP — Unit Tests: Authentication, Admin Isolation, Key Expiry & Scopes
  */
 
-import { describe, it, afterEach } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import type { Request } from "express";
 import { assertDistinctAuthKeys, authenticateRequest, verifyAdminKey } from "../src/utils/auth.js";
 import { createTenant, createApiKey, deleteTenant, clearApiKeyCache } from "../src/utils/apiKeyStore.js";
 import { logCall } from "../src/utils/callLogger.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import db from "../src/db/schema.js";
 
 describe("Authentication & API Key Hardening", () => {
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
     const origApiKey = process.env.AGENTGUARD_API_KEY;
     const origAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
     const origDevMode = process.env.AGENTGUARD_DEV_MODE;

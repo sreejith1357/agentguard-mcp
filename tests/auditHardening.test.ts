@@ -149,67 +149,71 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
     });
 
     it("AG-031: maintains a SHA-256 hash-chained tamper-evident audit log and accurate advisory/claims wording", async () => {
+        const { RepositoryFactory } = await import("../src/repositories/factory.js");
+        const prevBackend = RepositoryFactory.getInstance().getBackend();
+        RepositoryFactory.getInstance().setBackend("sqlite");
         const auditMod: any = await import("../src/utils/auditLogger.js");
         const { default: db } = await import("../src/db/schema.js");
 
         assert.equal(typeof auditMod.verifyAuditLogChain, "function", "Expected verifyAuditLogChain export");
 
         const tag = `ag031_${Date.now()}`;
-        const r1 = await auditMod.logAdminActionAsync({
-            action: "TEST_1",
-            tenant_id: tag,
-            details: "first",
-            ip_address: "127.0.0.1",
-        });
-        const r2 = await auditMod.logAdminActionAsync({
-            action: "TEST_2",
-            tenant_id: tag,
-            details: "second",
-            ip_address: "127.0.0.1",
-        });
+        try {
+            const r1 = await auditMod.logAdminActionAsync({
+                action: "TEST_1",
+                tenant_id: tag,
+                details: "first",
+                ip_address: "127.0.0.1",
+            });
+            const r2 = await auditMod.logAdminActionAsync({
+                action: "TEST_2",
+                tenant_id: tag,
+                details: "second",
+                ip_address: "127.0.0.1",
+            });
 
-        assert.ok(
-            r1.entry_hash && /^[0-9a-f]{64}$/.test(r1.entry_hash),
-            "Expected 64-hex SHA-256 entry_hash on audit log 1"
-        );
-        assert.ok(
-            r2.entry_hash && /^[0-9a-f]{64}$/.test(r2.entry_hash),
-            "Expected 64-hex SHA-256 entry_hash on audit log 2"
-        );
-        assert.equal(
-            r2.prev_hash,
-            r1.entry_hash,
-            "Second audit log entry must chain prev_hash from previous entry_hash"
-        );
+            assert.ok(
+                r1.entry_hash && /^[0-9a-f]{64}$/.test(r1.entry_hash),
+                "Expected 64-hex SHA-256 entry_hash on audit log 1"
+            );
+            assert.ok(
+                r2.entry_hash && /^[0-9a-f]{64}$/.test(r2.entry_hash),
+                "Expected 64-hex SHA-256 entry_hash on audit log 2"
+            );
+            assert.equal(
+                r2.prev_hash,
+                r1.entry_hash,
+                "Second audit log entry must chain prev_hash from previous entry_hash"
+            );
 
-        const rowsAsc = db
-            .prepare(
-                "SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE tenant_id = ? ORDER BY rowid ASC"
-            )
-            .all(tag) as any[];
-        assert.equal(rowsAsc.length, 2);
-        assert.equal(auditMod.verifyAuditLogChain(rowsAsc).valid, true);
+            const rowsAsc = db
+                .prepare(
+                    "SELECT id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash FROM admin_audit_logs WHERE tenant_id = ? ORDER BY rowid ASC"
+                )
+                .all(tag) as any[];
+            assert.equal(rowsAsc.length, 2);
+            assert.equal(auditMod.verifyAuditLogChain(rowsAsc).valid, true);
 
-        // Tampering with details must break chain verification
-        const tampered = rowsAsc.map((r, i) => (i === 0 ? { ...r, details: "evil-edit" } : r));
-        const tamperedCheck = auditMod.verifyAuditLogChain(tampered);
-        assert.equal(tamperedCheck.valid, false);
-        assert.equal(tamperedCheck.brokenAtId, r1.id);
+            // Tampering with details must break chain verification
+            const tampered = rowsAsc.map((r, i) => (i === 0 ? { ...r, details: "evil-edit" } : r));
+            const tamperedCheck = auditMod.verifyAuditLogChain(tampered);
+            assert.equal(tamperedCheck.valid, false);
+            assert.equal(tamperedCheck.brokenAtId, r1.id);
 
-        db.prepare("DELETE FROM admin_audit_logs WHERE tenant_id = ?").run(tag);
+            db.prepare("DELETE FROM admin_audit_logs WHERE tenant_id = ?").run(tag);
 
-        // Verify persisted SQLite DB via verifySqliteAuditLogChain & CLI `dist/utils/verifyAuditLog.js` on modify and delete
-        const { execFileSync } = await import("node:child_process");
-        const os = await import("node:os");
-        const path = await import("node:path");
-        const Database = (await import("better-sqlite3")).default;
-        const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
-        const { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } = await import("../src/utils/auditHash.js");
+            // Verify persisted SQLite DB via verifySqliteAuditLogChain & CLI `dist/utils/verifyAuditLog.js` on modify and delete
+            const { execFileSync } = await import("node:child_process");
+            const os = await import("node:os");
+            const path = await import("node:path");
+            const Database = (await import("better-sqlite3")).default;
+            const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
+            const { AUDIT_CHAIN_GENESIS, computeAuditEntryHash } = await import("../src/utils/auditHash.js");
 
-        const tmpAuditDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-verify-"));
-        const tmpAuditDb = path.join(tmpAuditDir, "audit.db");
-        const isolatedDb = new Database(tmpAuditDb);
-        isolatedDb.exec(`
+            const tmpAuditDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-audit-verify-"));
+            const tmpAuditDb = path.join(tmpAuditDir, "audit.db");
+            const isolatedDb = new Database(tmpAuditDb);
+            isolatedDb.exec(`
             CREATE TABLE admin_audit_logs (
                 id TEXT PRIMARY KEY,
                 action TEXT NOT NULL,
@@ -222,95 +226,104 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             );
         `);
 
-        const e1 = {
-            id: "a1",
-            action: "ACT_1",
-            tenant_id: "t1",
-            details: "d1",
-            ip_address: "127.0.0.1",
-            created_at: "2026-01-01T00:00:00.000Z",
-        };
-        const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, e1);
-        const e2 = {
-            id: "a2",
-            action: "ACT_2",
-            tenant_id: "t1",
-            details: "d2",
-            ip_address: "127.0.0.1",
-            created_at: "2026-01-01T00:01:00.000Z",
-        };
-        const h2 = computeAuditEntryHash(h1, e2);
-        const e3 = {
-            id: "a3",
-            action: "ACT_3",
-            tenant_id: "t1",
-            details: "d3",
-            ip_address: "127.0.0.1",
-            created_at: "2026-01-01T00:02:00.000Z",
-        };
-        const h3 = computeAuditEntryHash(h2, e3);
-        const ins = isolatedDb.prepare(
-            "INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        );
-        ins.run(
-            e1.id,
-            e1.action,
-            e1.tenant_id,
-            e1.details,
-            e1.ip_address,
-            e1.created_at,
-            AUDIT_CHAIN_GENESIS,
-            h1
-        );
-        ins.run(e2.id, e2.action, e2.tenant_id, e2.details, e2.ip_address, e2.created_at, h1, h2);
-        ins.run(e3.id, e3.action, e3.tenant_id, e3.details, e3.ip_address, e3.created_at, h2, h3);
+            const e1 = {
+                id: "a1",
+                action: "ACT_1",
+                tenant_id: "t1",
+                details: "d1",
+                ip_address: "127.0.0.1",
+                created_at: "2026-01-01T00:00:00.000Z",
+            };
+            const h1 = computeAuditEntryHash(AUDIT_CHAIN_GENESIS, e1);
+            const e2 = {
+                id: "a2",
+                action: "ACT_2",
+                tenant_id: "t1",
+                details: "d2",
+                ip_address: "127.0.0.1",
+                created_at: "2026-01-01T00:01:00.000Z",
+            };
+            const h2 = computeAuditEntryHash(h1, e2);
+            const e3 = {
+                id: "a3",
+                action: "ACT_3",
+                tenant_id: "t1",
+                details: "d3",
+                ip_address: "127.0.0.1",
+                created_at: "2026-01-01T00:02:00.000Z",
+            };
+            const h3 = computeAuditEntryHash(h2, e3);
+            const ins = isolatedDb.prepare(
+                "INSERT INTO admin_audit_logs (id, action, tenant_id, details, ip_address, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            ins.run(
+                e1.id,
+                e1.action,
+                e1.tenant_id,
+                e1.details,
+                e1.ip_address,
+                e1.created_at,
+                AUDIT_CHAIN_GENESIS,
+                h1
+            );
+            ins.run(e2.id, e2.action, e2.tenant_id, e2.details, e2.ip_address, e2.created_at, h1, h2);
+            ins.run(e3.id, e3.action, e3.tenant_id, e3.details, e3.ip_address, e3.created_at, h2, h3);
 
-        try {
-            assert.deepEqual(verifySqliteAuditLogChain({ dbInstance: isolatedDb }), {
-                valid: true,
-                checked: 3,
-                anchorHash: "GENESIS",
-                backend: "sqlite",
-                requireGenesis: true,
-            });
-            const validCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], {
-                encoding: "utf8",
-            });
-            assert.equal(JSON.parse(validCliOut).valid, true);
-
-            // Mutating a persisted row's details must fail verification
-            isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'tampered' WHERE id = 'a2'").run();
-            const afterModify = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
-            assert.equal(afterModify.valid, false);
-            assert.equal(afterModify.brokenAtId, "a2");
-
-            // Restore e2, then delete middle row a2 -> breaks chain at a3
-            isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'd2' WHERE id = 'a2'").run();
-            assert.equal(verifySqliteAuditLogChain({ dbInstance: isolatedDb }).valid, true);
-            isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a2'").run();
-            const afterMiddleDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
-            assert.equal(afterMiddleDelete.valid, false);
-            assert.equal(afterMiddleDelete.brokenAtId, "a3");
-
-            // Verify CLI command exits non-zero on tampered DB and 0 on clean DB
-            let cliFailed = false;
             try {
-                execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], {
-                    stdio: "pipe",
+                assert.deepEqual(verifySqliteAuditLogChain({ dbInstance: isolatedDb }), {
+                    valid: true,
+                    checked: 3,
+                    anchorHash: "GENESIS",
+                    backend: "sqlite",
+                    requireGenesis: true,
                 });
-            } catch (err: any) {
-                cliFailed = err.status === 1;
-            }
-            assert.equal(cliFailed, true, "CLI verify command must exit 1 when a row was deleted");
+                const validCliOut = execFileSync(
+                    process.execPath,
+                    ["dist/utils/verifyAuditLog.js", tmpAuditDb],
+                    {
+                        env: { ...process.env, STORAGE_BACKEND: "sqlite" },
+                        encoding: "utf8",
+                    }
+                );
+                assert.equal(JSON.parse(validCliOut).valid, true);
 
-            // Deleting genesis row (remaining a3) also fails strict genesis check
-            isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a1'").run();
-            const afterHeadDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
-            assert.equal(afterHeadDelete.valid, false);
-            assert.equal(afterHeadDelete.brokenAtId, "a3");
+                // Mutating a persisted row's details must fail verification
+                isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'tampered' WHERE id = 'a2'").run();
+                const afterModify = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+                assert.equal(afterModify.valid, false);
+                assert.equal(afterModify.brokenAtId, "a2");
+
+                // Restore e2, then delete middle row a2 -> breaks chain at a3
+                isolatedDb.prepare("UPDATE admin_audit_logs SET details = 'd2' WHERE id = 'a2'").run();
+                assert.equal(verifySqliteAuditLogChain({ dbInstance: isolatedDb }).valid, true);
+                isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a2'").run();
+                const afterMiddleDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+                assert.equal(afterMiddleDelete.valid, false);
+                assert.equal(afterMiddleDelete.brokenAtId, "a3");
+
+                // Verify CLI command exits non-zero on tampered DB and 0 on clean DB
+                let cliFailed = false;
+                try {
+                    execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpAuditDb], {
+                        env: { ...process.env, STORAGE_BACKEND: "sqlite" },
+                        stdio: "pipe",
+                    });
+                } catch (err: any) {
+                    cliFailed = err.status === 1;
+                }
+                assert.equal(cliFailed, true, "CLI verify command must exit 1 when a row was deleted");
+
+                // Deleting genesis row (remaining a3) also fails strict genesis check
+                isolatedDb.prepare("DELETE FROM admin_audit_logs WHERE id = 'a1'").run();
+                const afterHeadDelete = verifySqliteAuditLogChain({ dbInstance: isolatedDb });
+                assert.equal(afterHeadDelete.valid, false);
+                assert.equal(afterHeadDelete.brokenAtId, "a3");
+            } finally {
+                isolatedDb.close();
+                fs.rmSync(tmpAuditDir, { recursive: true, force: true });
+            }
         } finally {
-            isolatedDb.close();
-            fs.rmSync(tmpAuditDir, { recursive: true, force: true });
+            RepositoryFactory.getInstance().setBackend(prevBackend);
         }
 
         const readme = fs.readFileSync("README.md", "utf8");
@@ -399,6 +412,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             const out = execFileSync(process.execPath, ["--import", "tsx", "-e", runner], {
                 env: {
                     ...process.env,
+                    STORAGE_BACKEND: "sqlite",
                     AGENTGUARD_DB_PATH: tmpDb,
                     AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey,
                 },
@@ -409,7 +423,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
             // Built CLI `audit:verify` passes on pruned DB and `audit:export-hash` exports exact latest hash + anchor
             const verifyCliOut = execFileSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpDb], {
-                env: { ...process.env, AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey },
+                env: {
+                    ...process.env,
+                    STORAGE_BACKEND: "sqlite",
+                    AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey,
+                },
                 encoding: "utf8",
             });
             const verifyCliJson = JSON.parse(verifyCliOut);
@@ -418,6 +436,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.equal(verifyCliJson.checkpointVerified, true);
 
             const exportCliOut = execFileSync(process.execPath, ["dist/utils/exportAuditHash.js", tmpDb], {
+                env: { ...process.env, STORAGE_BACKEND: "sqlite" },
                 encoding: "utf8",
             });
             const exportJson = JSON.parse(exportCliOut);
@@ -427,6 +446,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             execFileSync(process.execPath, ["--import", "tsx", "-e", verifyTamperScript], {
                 env: {
                     ...process.env,
+                    STORAGE_BACKEND: "sqlite",
                     AGENTGUARD_DB_PATH: tmpDb,
                     AGENTGUARD_AUDIT_CHECKPOINT_KEY: signingKey,
                 },
@@ -550,7 +570,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -652,7 +672,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         try {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-                env: { ...process.env, AGENTGUARD_DB_PATH: tmpDb },
+                env: { ...process.env, STORAGE_BACKEND: "sqlite", AGENTGUARD_DB_PATH: tmpDb },
                 encoding: "utf8",
             });
         } finally {
@@ -698,6 +718,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", seedScript], {
                 env: {
                     ...process.env,
+                    STORAGE_BACKEND: "sqlite",
                     AGENTGUARD_DB_PATH: tmpDb,
                     AGENTGUARD_AUDIT_KEY: signingKey,
                 },
@@ -707,6 +728,7 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             const res = spawnSync(process.execPath, ["dist/utils/verifyAuditLog.js", tmpDb], {
                 env: {
                     ...process.env,
+                    STORAGE_BACKEND: "sqlite",
                     AGENTGUARD_AUDIT_KEY: signingKey,
                 },
                 encoding: "utf8",
@@ -1640,6 +1662,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
     });
 
     it("aggregates ADMIN_AUTH_FAILED audit logs to at most one row per IP per minute with count and <=200 char details", async (t) => {
+        const { RepositoryFactory } = await import("../src/repositories/factory.js");
+        const prevBackend = RepositoryFactory.getInstance().getBackend();
+        RepositoryFactory.getInstance().setBackend("sqlite");
         const { app, resetAdminAuthFailLimiter } = await import("../src/index.js");
         const auditLoggerMod: any = await import("../src/utils/auditLogger.js");
         const { verifySqliteAuditLogChain } = await import("../src/utils/verifyAuditLog.js");
@@ -1754,7 +1779,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             if (prevFailMax === undefined) delete process.env.ADMIN_AUTH_FAIL_MAX;
             else process.env.ADMIN_AUTH_FAIL_MAX = prevFailMax;
             await resetAdminAuthFailLimiter();
+            srv.closeAllConnections?.();
             await new Promise<void>((r) => srv.close(() => r()));
+            RepositoryFactory.getInstance().setBackend(prevBackend);
         }
     });
 
@@ -2154,5 +2181,13 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
 
         const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
         assert.match(ci, /lint-and-typecheck:[\s\S]*npm run lint/, "CI must run npm run lint");
+    });
+
+    it("parses both TAP (# tests N) and spec (tests N) totals in run-tests-with-min.mjs", () => {
+        const runnerSrc = fs.readFileSync("scripts/run-tests-with-min.mjs", "utf8");
+        assert.match(runnerSrc, /clean\.match\(/);
+        const rx = /(?:^|\n)(?:ℹ|#)?\s*tests\s+(\d+)/m;
+        assert.equal(rx.exec("# tests 215\n# pass 215\n")?.[1], "215");
+        assert.equal(rx.exec("ℹ tests 215\nℹ pass 215\n")?.[1], "215");
     });
 });

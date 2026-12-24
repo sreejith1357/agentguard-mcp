@@ -25,6 +25,7 @@ describe("MCP Server End-to-End Integration", () => {
     before(
         () =>
             new Promise<void>((resolve) => {
+                RepositoryFactory.getInstance().setBackend("sqlite");
                 prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
                 prevApiKey = process.env.AGENTGUARD_API_KEY;
                 process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
@@ -39,16 +40,15 @@ describe("MCP Server End-to-End Integration", () => {
             })
     );
 
-    after(
-        () =>
-            new Promise<void>((resolve) => {
-                if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
-                else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
-                if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
-                else process.env.AGENTGUARD_API_KEY = prevApiKey;
-                server.close(() => resolve());
-            })
-    );
+    after(async () => {
+        if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+        else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+        if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+        else process.env.AGENTGUARD_API_KEY = prevApiKey;
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await RepositoryFactory.getInstance().close();
+    });
 
     async function callMcp(method: string, params: Record<string, unknown> = {}, bearer = API_KEY) {
         const res = await fetch(`${baseUrl}/mcp`, {
@@ -461,45 +461,49 @@ describe("MCP Server End-to-End Integration", () => {
         assert.ok(sseRes.headers.get("content-type")?.includes("text/event-stream"));
 
         const reader = sseRes.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let endpointPath = "";
+        try {
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let endpointPath = "";
 
-        while (!endpointPath) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const match = buffer.match(/event:\s*endpoint\s*\ndata:\s*([^\r\n]+)/);
-            if (match) endpointPath = match[1].trim();
+            while (!endpointPath) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const match = buffer.match(/event:\s*endpoint\s*\ndata:\s*([^\r\n]+)/);
+                if (match) endpointPath = match[1].trim();
+            }
+            assert.ok(
+                endpointPath.startsWith("/messages?sessionId="),
+                `Unexpected SSE endpoint: ${endpointPath}`
+            );
+
+            const postRes = await fetch(`${baseUrl}${endpointPath}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${API_KEY}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 99,
+                    method: "tools/list",
+                    params: {},
+                }),
+            });
+            assert.equal(postRes.status, 202);
+
+            let rpcResponseText = "";
+            while (!rpcResponseText.includes('"id":99')) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                rpcResponseText += decoder.decode(value, { stream: true });
+            }
+            assert.ok(rpcResponseText.includes("validate_tool_response"));
+        } finally {
+            controller.abort();
+            await reader.cancel().catch(() => {});
         }
-        assert.ok(
-            endpointPath.startsWith("/messages?sessionId="),
-            `Unexpected SSE endpoint: ${endpointPath}`
-        );
-
-        const postRes = await fetch(`${baseUrl}${endpointPath}`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${API_KEY}`,
-            },
-            body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: 99,
-                method: "tools/list",
-                params: {},
-            }),
-        });
-        assert.equal(postRes.status, 202);
-
-        let rpcResponseText = "";
-        while (!rpcResponseText.includes('"id":99')) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            rpcResponseText += decoder.decode(value, { stream: true });
-        }
-        assert.ok(rpcResponseText.includes("validate_tool_response"));
-        controller.abort();
     });
 
     it("enforces tool scopes, rate limits, quotas, and per-tool call logging on JSON-RPC batches and SSE /messages", async () => {

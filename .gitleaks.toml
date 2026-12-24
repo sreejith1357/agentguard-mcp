@@ -3,7 +3,8 @@ title = "AgentGuard MCP Gitleaks Config"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Allow synthetic mock test placeholder api_key in Python unit tests"
-paths = ['''sdk/python/tests/test_sdk\.py$''']
-regexes = ['''ag_live_test123''']
+regexes = [
+    '''ag_live_test123''',
+]

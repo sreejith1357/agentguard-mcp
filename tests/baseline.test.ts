@@ -8,7 +8,7 @@
  *  4. Administrative reset_baseline tool (soft reset & hard deletion).
  */
 
-import { describe, it, before } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import {
     recordObservation,
@@ -18,6 +18,7 @@ import {
     recordAndUpdateBaselineAtomicAsync,
 } from "../src/utils/metricStore.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import db from "../src/db/schema.js";
 
 describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
@@ -29,9 +30,14 @@ describe("Adaptive Baseline Hardening & Anti-Poisoning", () => {
     };
 
     before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
         db.prepare(
             "INSERT OR IGNORE INTO tenants (tenant_id, name, plan, monthly_quota, status, created_at) VALUES (?, ?, 'pro', 500000, 'active', ?)"
         ).run(mockIdentity.tenant_id, mockIdentity.tenant_id, new Date().toISOString());
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
     });
 
     // -----------------------------------------------------------------------

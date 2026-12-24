@@ -9,13 +9,17 @@
  *  - Numeric edge cases (NaN, Infinity, -Infinity, Unicode, null bytes) & Host/Origin header fuzzing
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import * as fc from "fast-check";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { getCausalTraceRepository, getControlPlaneRepository } from "../src/repositories/factory.js";
+import {
+    RepositoryFactory,
+    getCausalTraceRepository,
+    getControlPlaneRepository,
+} from "../src/repositories/factory.js";
 import { canonicalJson } from "../src/utils/loopDetector.js";
 import { scanForPromptInjection } from "../src/utils/injectionDetector.js";
 import * as validateMod from "../src/tools/validateToolResponse.js";
@@ -29,6 +33,13 @@ import {
 import db from "../src/db/schema.js";
 
 describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
     it("resists arbitrary SQL injection payloads across dynamic IN, WHERE, and ORDER BY queries", async () => {
         const traceRepo = getCausalTraceRepository();
         const cpRepo = getControlPlaneRepository();

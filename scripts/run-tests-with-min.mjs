@@ -77,7 +77,7 @@ child.on("close", (code, signal) => {
         process.exit(1);
     }
     const clean = combined.replace(/\u001b\[[0-9;]*m/g, "");
-    const match = clean.match(/(?:^|\n)ℹ?\s*tests\s+(\d+)/m);
+    const match = clean.match(/(?:^|\n)(?:ℹ|#)?\s*tests\s+(\d+)/m);
     const total = match ? Number(match[1]) : 0;
     if (total < minTests) {
         console.error(`FAIL: Expected at least ${minTests} tests to run, but observed ${total}.`);

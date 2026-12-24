@@ -15,6 +15,7 @@ import {
 } from "../src/utils/webhookDispatcher.js";
 import { SSRFBlockError } from "../src/utils/ssrfGuard.js";
 import { createTenant } from "../src/utils/apiKeyStore.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 
 describe("Webhook Security, Signing & Retries", () => {
     let server: http.Server;
@@ -27,6 +28,7 @@ describe("Webhook Security, Signing & Retries", () => {
     before(
         () =>
             new Promise<void>((resolve) => {
+                RepositoryFactory.getInstance().setBackend("sqlite");
                 server = http.createServer((req, res) => {
                     const chunks: Buffer[] = [];
                     req.on("data", (c) => chunks.push(c));
@@ -53,12 +55,11 @@ describe("Webhook Security, Signing & Retries", () => {
             })
     );
 
-    after(
-        () =>
-            new Promise<void>((resolve) => {
-                server.close(() => resolve());
-            })
-    );
+    after(async () => {
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await RepositoryFactory.getInstance().close();
+    });
 
     it("blocks private/loopback/metadata URLs and invalid events on createWebhook", () => {
         const tid = `wh-sec-${Date.now()}`;

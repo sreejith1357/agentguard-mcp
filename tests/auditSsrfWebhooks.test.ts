@@ -10,7 +10,7 @@
  *  - Webhook dispatcher guard behavior, HMAC signing, retries, and secret storage/masking
  */
 
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import https from "node:https";
@@ -36,8 +36,16 @@ import {
     validateWebhookUrl,
 } from "../src/utils/webhookDispatcher.js";
 import { createTenant } from "../src/utils/apiKeyStore.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 
 describe("Audit 02: SSRF Guard, Health Check & Webhook Dispatcher", () => {
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
     it("blocks required IPv4/IPv6 special-use CIDRs and URL-normalized decimal/octal/hex/userinfo hosts", () => {
         const expectedBlocked: Array<[string, string]> = [
             ["0.0.0.0", "ipv4_loopback"],

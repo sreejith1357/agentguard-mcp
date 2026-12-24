@@ -2,10 +2,11 @@
  * AgentGuard MCP — Unit Tests: Circuit Breaker State Machine & Env Config
  */
 
-import { describe, it, afterEach } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { circuitBreakerTools } from "../src/tools/circuitBreaker.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
 import {
     upsertCircuitAsync,
@@ -25,6 +26,14 @@ describe("Circuit Breaker State Machine & Configuration", () => {
     const origCooldown = process.env.CIRCUIT_COOLDOWN_SECONDS;
     const origSuccessThresh = process.env.CIRCUIT_SUCCESS_THRESHOLD;
     const origHalfOpenTimeout = process.env.CIRCUIT_HALF_OPEN_TIMEOUT_SECONDS;
+
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
 
     afterEach(() => {
         if (origThresh === undefined) delete process.env.CIRCUIT_FAILURE_THRESHOLD;
@@ -330,6 +339,7 @@ describe("Circuit Breaker State Machine & Configuration", () => {
                 `Expected audit details to include credential id db:${keyRecord.id}, got: ${openRow.details}`
             );
         } finally {
+            server.closeAllConnections?.();
             await new Promise<void>((resolve) => server.close(() => resolve()));
         }
 

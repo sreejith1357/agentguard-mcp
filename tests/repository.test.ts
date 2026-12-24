@@ -9,7 +9,7 @@
  *  5. ICausalTraceRepository operations & CTE lineage.
  */
 
-import { describe, it, before, beforeEach } from "node:test";
+import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
     RepositoryFactory,
@@ -29,7 +29,12 @@ const TEST_TENANT = {
 
 describe("Repository Abstraction Tier (v3.0 Preparation)", () => {
     before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
         runDatabaseMaintenance();
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
     });
 
     beforeEach(() => {

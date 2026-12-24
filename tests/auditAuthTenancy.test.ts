@@ -32,6 +32,7 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
     before(
         () =>
             new Promise<void>((resolve) => {
+                RepositoryFactory.getInstance().setBackend("sqlite");
                 prevAdminKey = process.env.AGENTGUARD_ADMIN_KEY;
                 prevApiKey = process.env.AGENTGUARD_API_KEY;
                 process.env.AGENTGUARD_ADMIN_KEY = ADMIN_KEY;
@@ -46,16 +47,15 @@ describe("Audit 03: Transport, Auth & Multi-Tenant IDOR", () => {
             })
     );
 
-    after(
-        () =>
-            new Promise<void>((resolve) => {
-                if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
-                else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
-                if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
-                else process.env.AGENTGUARD_API_KEY = prevApiKey;
-                server.close(() => resolve());
-            })
-    );
+    after(async () => {
+        if (prevAdminKey === undefined) delete process.env.AGENTGUARD_ADMIN_KEY;
+        else process.env.AGENTGUARD_ADMIN_KEY = prevAdminKey;
+        if (prevApiKey === undefined) delete process.env.AGENTGUARD_API_KEY;
+        else process.env.AGENTGUARD_API_KEY = prevApiKey;
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await RepositoryFactory.getInstance().close();
+    });
 
     async function callToolAs(bearer: string, name: string, args: Record<string, unknown>) {
         const res = await fetch(`${baseUrl}/mcp`, {

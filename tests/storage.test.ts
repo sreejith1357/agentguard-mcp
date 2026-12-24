@@ -8,7 +8,7 @@
  *  4. Rolling TTL pruning & incremental vacuuming.
  */
 
-import { describe, it, before } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import {
     append,
@@ -20,6 +20,7 @@ import {
 } from "../src/utils/storage.js";
 import { runDatabaseMaintenance } from "../src/utils/maintenance.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 
 const TEST_TENANT = {
     tenant_id: "default-tenant",
@@ -30,6 +31,14 @@ const TEST_TENANT = {
 
 describe("Unified SQLite Storage & CTE Lineage", () => {
     const testSession = `test-session-${Date.now()}`;
+
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
 
     // -----------------------------------------------------------------------
     // 1. Transactional Insertion & Limit Enforcement

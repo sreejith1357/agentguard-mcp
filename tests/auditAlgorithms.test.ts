@@ -12,11 +12,12 @@
  *  - fast-check property-based tests for EMA and circuit transition invariants
  */
 
-import { describe, it, after } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import * as fc from "fast-check";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import db from "../src/db/schema.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import { tenantContextStorage } from "../src/utils/auth.js";
 import {
     computeNextBaselineRow,
@@ -109,6 +110,13 @@ after(() => {
 });
 
 describe("Audit 05: Adaptive Baseline & Anomaly Detection Algorithms", () => {
+    before(() => {
+        RepositoryFactory.getInstance().setBackend("sqlite");
+    });
+
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
     it("AG-039: matches Finch EWMA mean and variance (with 1-alpha factor) exactly", () => {
         const windowSize = 20;
         const series = Array.from({ length: 40 }, (_, i) => 50 + Math.sin(i * 0.4) * 3);
