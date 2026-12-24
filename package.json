@@ -85,7 +85,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/morgan": "^1.9.10",
-    "@types/node": "^22.20.3",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.15.6",
     "autocannon": "^9.0.0",
     "cross-env": "^10.1.0",
