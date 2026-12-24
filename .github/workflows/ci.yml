@@ -208,6 +208,9 @@ jobs:
               by,
             };
             console.log(JSON.stringify(summary, null, 2));
+            for (const f of rows.filter((r) => r.status !== "PASS")) {
+              console.log(`::error::[${f.suite}] ${f.id}: observed=${f.observed}; evidence=${f.evidence}`);
+            }
             if (process.env.GITHUB_STEP_SUMMARY) {
               fs.appendFileSync(
                 process.env.GITHUB_STEP_SUMMARY,
@@ -293,6 +296,9 @@ jobs:
               by,
             };
             console.log(JSON.stringify(summary, null, 2));
+            for (const f of rows.filter((r) => r.status !== "PASS")) {
+              console.log(`::error::[${f.suite}] ${f.id}: observed=${f.observed}; evidence=${f.evidence}`);
+            }
             if (process.env.GITHUB_STEP_SUMMARY) {
               fs.appendFileSync(
                 process.env.GITHUB_STEP_SUMMARY,

@@ -5,7 +5,7 @@
  * connection pooling health checks, recursive CTEs, and schema initialization.
  */
 
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import {
     PostgresConnectionPool,
@@ -18,6 +18,10 @@ import {
 import { RepositoryFactory } from "../src/repositories/factory.js";
 
 describe("PostgreSQL Repository Implementation", () => {
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
+
     function createMockPool() {
         const queries: { text: string; values?: unknown[] }[] = [];
         const cbStore = new Map<string, any>();

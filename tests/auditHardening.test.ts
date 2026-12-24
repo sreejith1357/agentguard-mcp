@@ -1,8 +1,12 @@
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
 describe("Audit Supply Chain, Operations & Governance Hardening", () => {
+    after(async () => {
+        const { RepositoryFactory } = await import("../src/repositories/factory.js");
+        await RepositoryFactory.getInstance().close();
+    });
     it("AG-028: pins Docker base images by SHA256 digest, uses Node healthcheck without curl, and hardens .dockerignore", () => {
         const dockerfile = fs.readFileSync("Dockerfile", "utf8");
         const fromLines = dockerfile

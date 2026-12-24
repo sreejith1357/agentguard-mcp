@@ -10,7 +10,7 @@
  *  - SQLite health check false-positive when closed, fail-fast config gaps, and SIGTERM drain behavior
  */
 
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -20,6 +20,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import Database from "better-sqlite3";
 import db from "../src/db/schema.js";
+import { RepositoryFactory } from "../src/repositories/factory.js";
 import {
     PostgresConnectionPool,
     PostgresControlPlaneRepository,
@@ -155,6 +156,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
                     env: {
                         ...process.env,
                         DOTENV_CONFIG_PATH: "/dev/null",
+                        STORAGE_BACKEND: "sqlite",
                         NODE_ENV: "development",
                         HOST: "127.0.0.1",
                         PORT: String(cpPort),
@@ -335,6 +337,8 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             Math.random = origRandom;
         }
 
+        const prevBackend = RepositoryFactory.getInstance().getBackend();
+        RepositoryFactory.getInstance().setBackend("sqlite");
         const prevCap = process.env.MAX_OBSERVATIONS_PER_METRIC;
         process.env.MAX_OBSERVATIONS_PER_METRIC = "10";
         const { recordAndUpdateBaselineAtomicAsync } = await import("../src/utils/metricStore.js");
@@ -371,6 +375,7 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
             db.prepare("DELETE FROM metric_observations WHERE tenant_id = ?").run(tid);
             db.prepare("DELETE FROM metric_baselines WHERE tenant_id = ?").run(tid);
             db.prepare("DELETE FROM tenants WHERE tenant_id = ?").run(tid);
+            RepositoryFactory.getInstance().setBackend(prevBackend);
         }
     });
 
@@ -864,6 +869,10 @@ describe("Audit 06: SQLite Storage, PRAGMAs, Query Plans & Retention", () => {
 });
 
 describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
+    after(async () => {
+        await RepositoryFactory.getInstance().close();
+    });
+
     it("AG-025: configures pg.Pool error listener, statement_timeout, HTTP server timeouts, and unhandledRejection hook", async () => {
         const poolWrapper = new PostgresConnectionPool("postgres://127.0.0.1:59999/agentguard", 15);
         const internalPool = (poolWrapper as any).pool;
@@ -1064,6 +1073,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 env: {
                     ...process.env,
                     DOTENV_CONFIG_PATH: "/dev/null",
+                    STORAGE_BACKEND: "sqlite",
                     NODE_ENV: "development",
                     HOST: "127.0.0.1",
                     PORT: String(port),
@@ -1134,6 +1144,7 @@ describe("Audit 06: PostgreSQL Pool, Transactions & Reliability", () => {
                 env: {
                     ...childEnv,
                     DOTENV_CONFIG_PATH: "/dev/null",
+                    STORAGE_BACKEND: "sqlite",
                     NODE_ENV: "development",
                     HOST: "127.0.0.1",
                     PORT: String(port),

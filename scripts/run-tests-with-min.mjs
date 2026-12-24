@@ -79,11 +79,23 @@ child.on("close", (code, signal) => {
     const clean = combined.replace(/\u001b\[[0-9;]*m/g, "");
     const match = clean.match(/(?:^|\n)(?:ℹ|#)?\s*tests\s+(\d+)/m);
     const total = match ? Number(match[1]) : 0;
+    const emitCiFailureAnnotation = (summary) => {
+        if (process.env.GITHUB_ACTIONS !== "true") return;
+        const tailLines = clean
+            .split(/\r?\n/)
+            .filter((l) => /✖|# not ok\b|AssertionError|ERR_|FAIL:/.test(l))
+            .slice(-8);
+        const msg = [summary, ...tailLines].join(" | ").slice(0, 900);
+        console.error(`::error::${msg}`);
+    };
     if (total < minTests) {
-        console.error(`FAIL: Expected at least ${minTests} tests to run, but observed ${total}.`);
+        const msg = `FAIL: Expected at least ${minTests} tests to run, but observed ${total}.`;
+        emitCiFailureAnnotation(msg);
+        console.error(msg);
         process.exit(1);
     }
     if ((code ?? 1) !== 0) {
+        emitCiFailureAnnotation(`Test runner exited with code ${code}`);
         process.exit(code ?? 1);
     }
     console.log(`Test floor OK: ${total} tests executed (minimum ${minTests}).`);

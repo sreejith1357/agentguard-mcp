@@ -344,6 +344,11 @@ describe("Circuit Breaker State Machine & Configuration", () => {
         }
 
         // 2. Spam 1,000 OPEN -> CLOSED transitions for the same tenant within one minute -> at most 10 rows total
+        // Avoid crossing a UTC minute boundary mid-loop (which spans 2 buckets = 20 rows).
+        const msRemaining = 60_000 - (Date.now() % 60_000);
+        if (msRemaining < 8000) {
+            await new Promise((resolve) => setTimeout(resolve, msRemaining + 50));
+        }
         const spamTid = `cb-1k-${Date.now()}`;
         createTenant({ tenant_id: spamTid, name: "CB 1k Spam Corp", plan: "team" });
         const spamTenant = { ...TEST_TENANT, tenant_id: spamTid, credentialId: "db:spam-cred-1" };

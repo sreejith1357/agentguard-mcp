@@ -69,7 +69,12 @@ describe(
                 const procA = spawn("npm", ["start"], {
                     cwd: cloneDir,
                     detached: process.platform !== "win32",
-                    env: { ...process.env, HOST: "127.0.0.1", PORT: String(portA) },
+                    env: {
+                        ...process.env,
+                        HOST: "127.0.0.1",
+                        PORT: String(portA),
+                        npm_config_update_notifier: "false",
+                    },
                     stdio: ["ignore", "pipe", "pipe"],
                 });
                 let stderrA = "";
@@ -165,7 +170,11 @@ describe(
                         "readyz=200, /mcp=200, zero missing-key stderr warnings, README documents init:env/prod keys/warnings/network",
                     observed: `readyA=${readyA}, mcpA=${mcpA}, stderrWarnings=${stderrA.length}, notes=${undocumentedSteps.length}`,
                     status: pass ? "PASS" : "FAIL",
-                    evidence: undocumentedSteps.join(" || ") || "Clean primary quickstart",
+                    evidence:
+                        undocumentedSteps.join(" || ") ||
+                        (stderrA.trim()
+                            ? `stderr=${stderrA.trim().slice(0, 300)}`
+                            : "Clean primary quickstart"),
                 });
                 assert.equal(pass, true);
             } finally {
