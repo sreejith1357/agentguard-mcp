@@ -7,6 +7,7 @@
  * over stdio (npx bin) and Streamable HTTP.
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -279,7 +280,7 @@ export async function runRealClientE2e() {
         const { StdioClientTransport } = stdioMod;
         const { StreamableHTTPClientTransport } = httpMod;
 
-        const runTag = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const runTag = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
         // 1. Official SDK Client over Stdio (via npx bin entry `agentguard-mcp-server --stdio`)
         const stdioTransport = new StdioClientTransport({
             command: "npx",
