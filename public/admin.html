@@ -119,7 +119,13 @@
     <!-- Tab 1: Usage Analytics -->
     <div id="tabAnalytics">
       <div class="card">
-        <h3 style="font-size: 18px; font-weight: 700; margin-bottom: 16px;">Tool Invocation Frequency</h3>
+        <div class="filter-bar">
+          <h3 style="font-size: 18px; font-weight: 700;">Tool Invocation Frequency</h3>
+          <div class="export-group">
+            <button type="button" class="btn-export" data-action="export" data-table="usage" data-format="csv" title="Download the calls per tool as CSV">⬇ CSV</button>
+            <button type="button" class="btn-export" data-action="export" data-table="usage" data-format="json" title="Download the calls per tool as JSON">⬇ JSON</button>
+          </div>
+        </div>
         <div id="toolBarsContainer" style="display: flex; flex-direction: column; gap: 16px;">
           <div style="color: #64748b; font-family: monospace; text-align: center; padding: 24px;">Loading analytics...</div>
         </div>
@@ -327,7 +333,11 @@
       <div class="card">
         <div class="filter-bar">
           <h3 style="font-size: 18px; font-weight: 700;">Security Audit Trail</h3>
-          <input type="text" id="searchAuditInput" placeholder="Filter audit logs..." class="search-input" />
+          <div class="export-group">
+            <input type="text" id="searchAuditInput" placeholder="Filter audit logs..." class="search-input" />
+            <button type="button" class="btn-export" data-action="export" data-table="audit" data-format="csv" title="Download the rows in this table as CSV">⬇ CSV</button>
+            <button type="button" class="btn-export" data-action="export" data-table="audit" data-format="json" title="Download the rows in this table as JSON">⬇ JSON</button>
+          </div>
         </div>
         <div class="table-container">
           <table>

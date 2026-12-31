@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **CSV / JSON Export in the Admin Console**: The usage and audit trail tabs have buttons to download their rows. CSV cells that begin like a spreadsheet formula are neutralized. The audit trail filter now also stays applied after the automatic refresh.
+
 ## [4.0.0] - YYYY-MM-DD
 
 ### Added

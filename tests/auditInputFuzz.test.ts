@@ -160,6 +160,31 @@ describe("Audit 04: Input Handling & fast-check Fuzzing", () => {
         );
     });
 
+    it("verifies csvCell in public/admin.js never writes a cell that begins like a formula", () => {
+        const js = fs.readFileSync("public/admin.js", "utf8");
+        const fnMatch = js.match(/function csvCell\(val\)\s*\{[\s\S]*?\n\}/);
+        assert.ok(fnMatch, "csvCell helper not found in public/admin.js");
+        const ctx: Record<string, any> = {};
+        vm.runInNewContext(fnMatch![0], ctx);
+        const csvCell = ctx.csvCell as (v: unknown) => string;
+
+        fc.assert(
+            fc.property(
+                fc.tuple(fc.constantFrom("", "=", "+", "-", "@", " =", "\t", "\r", "\n"), fc.string()),
+                ([start, rest]) => {
+                    const input = start + rest;
+                    const cell = csvCell(input);
+                    const isQuoted = cell.startsWith('"');
+                    const text = isQuoted ? cell.slice(1, -1).replace(/""/g, '"') : cell;
+                    assert.doesNotMatch(text, /^\s*[=+\-@]|^[\t\r\n]/);
+                    assert.ok(text === input || text === "'" + input);
+                    if (!isQuoted) assert.doesNotMatch(cell, /[",\r\n]/);
+                }
+            ),
+            { numRuns: 500 }
+        );
+    });
+
     it("verifies canonicalJson, scanForPromptInjection, and safeRegexTest never crash on arbitrary inputs", async () => {
         const safeRegexTest = (validateMod as any).safeRegexTest;
         assert.equal(

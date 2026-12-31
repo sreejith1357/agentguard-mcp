@@ -74,6 +74,7 @@ Below the top cards is the main navigation bar containing 6 dedicated tabs:
 #### Components:
 * **Tool Invocation Frequency Chart**: Displays horizontal progress bars for each registered tool (e.g. `log_checkpoint`, `detect_anomaly`, `validate_tool_response`, `circuit_breaker_check`).
 * **Invocation Counters**: Shows exact call counts alongside each tool bar.
+* **CSV / JSON buttons**: Download the calls per tool.
 * **How to use it**: Use this tab to identify runaway agents. If `log_checkpoint` spikes unexpectedly, an agent might be trapped in a repetitive tool loop!
 
 ---
@@ -211,6 +212,9 @@ Outbound webhook POST requests include:
 
 #### Filtering Audit Logs:
 Use the **Filter audit logs...** search bar at the top right of the table to filter logs instantly by tenant ID, action type, or IP address.
+
+#### Exporting Audit Logs:
+The **CSV** and **JSON** buttons download the rows in the table, so a filter applies to the file as well. The console loads the latest 100 entries. For more, call `GET /admin/audit-logs?limit=1000`. In the CSV file, text that begins like a spreadsheet formula (`=`, `+`, `-`, `@`) gets a leading apostrophe. The JSON file has every value unchanged.
 
 ---
 

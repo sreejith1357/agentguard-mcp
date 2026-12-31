@@ -108,6 +108,39 @@ function copyText(elementId, btn) {
   });
 }
 
+// ─── EXPORT ───────────────────────────────────────────────────────────────
+const EXPORT_COLUMNS = {
+  usage: ['tool_name', 'count'],
+  audit: ['created_at', 'action', 'tenant_id', 'details', 'ip_address'],
+};
+
+// A spreadsheet runs text that begins like a formula, so such text gets a leading apostrophe.
+function csvCell(val) {
+  if (val === null || val === undefined) return '';
+  let text = String(val);
+  if (typeof val !== 'number' && /^\s*[=+\-@]|^[\t\r\n]/.test(text)) text = "'" + text;
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+function toCsv(rows, columns) {
+  return [columns, ...rows.map(row => columns.map(c => row[c]))]
+    .map(cells => cells.map(csvCell).join(',') + '\r\n')
+    .join('');
+}
+
+function exportTable(table, format) {
+  const rows = table === 'audit' ? filteredAuditLogs() : usageStatsCache.calls_by_tool || [];
+  const isCsv = format === 'csv';
+  // The mark in front makes Excel read the file as UTF-8.
+  const content = isCsv ? '\uFEFF' + toCsv(rows, EXPORT_COLUMNS[table]) : JSON.stringify(rows, null, 2);
+  const blob = new Blob([content], { type: isCsv ? 'text/csv;charset=utf-8' : 'application/json' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `agentguard-${table}-${new Date().toISOString().slice(0, 10)}.${isCsv ? 'csv' : 'json'}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 // ─── FETCH DATA ───────────────────────────────────────────────────────────
 async function fetchData() {
   const serverUrl = getServerUrl();
@@ -281,7 +314,7 @@ async function fetchData() {
     if (auditRes && auditRes.ok) {
       const d = await auditRes.json();
       allAuditCache = d.audit_logs || [];
-      renderAuditTable(allAuditCache);
+      filterAuditTable(); // keeps the filter, so the table and its export stay the same
     }
 
     if (failedResponses.length > 0) {
@@ -436,6 +469,8 @@ document.addEventListener('click', (e) => {
     const tid = btn.getAttribute('data-tenant') || '';
     const t = allTenantsCache.find(x => x.tenant_id === tid);
     handleDeleteTenant(tid, t ? t.name : tid);
+  } else if (action === 'export') {
+    exportTable(btn.getAttribute('data-table'), btn.getAttribute('data-format'));
   } else if (action === 'open-notes') {
     const tid = btn.getAttribute('data-tenant') || '';
     const t = allTenantsCache.find(x => x.tenant_id === tid);
@@ -464,9 +499,13 @@ function filterKeysTable() {
   renderKeysTable(allKeysCache.filter(k => k.prefix.toLowerCase().includes(q) || k.name.toLowerCase().includes(q) || k.tenant_id.toLowerCase().includes(q)));
 }
 
-function filterAuditTable() {
+function filteredAuditLogs() {
   const q = document.getElementById('searchAuditInput').value.toLowerCase().trim();
-  renderAuditTable(allAuditCache.filter(a => a.action.toLowerCase().includes(q) || (a.tenant_id && a.tenant_id.toLowerCase().includes(q)) || (a.details && a.details.toLowerCase().includes(q))));
+  return allAuditCache.filter(a => a.action.toLowerCase().includes(q) || (a.tenant_id && a.tenant_id.toLowerCase().includes(q)) || (a.details && a.details.toLowerCase().includes(q)));
+}
+
+function filterAuditTable() {
+  renderAuditTable(filteredAuditLogs());
 }
 
 // ─── ACTION HANDLERS ──────────────────────────────────────────────────────
