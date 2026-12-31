@@ -109,6 +109,7 @@ function loadAdminSandbox(fetchImpl: (...args: unknown[]) => Promise<unknown>) {
     return {
         context,
         getEl,
+        listeners,
         fetchData: context.fetchData as () => Promise<void>,
         renderKeysTable: context.renderKeysTable as (list: unknown[]) => void,
         renderTenantsTable: context.renderTenantsTable as (
@@ -289,6 +290,25 @@ describe("Admin Console UI (public/admin.js)", () => {
         assert.match(files[1].name, /\.json$/);
         assert.deepEqual(JSON.parse(files[1].text), logs.slice(0, 2));
         assert.equal(files[2].text, "\uFEFFtool_name,count\r\n'-cmd,3\r\n");
+    });
+
+    it("filters the audit table on every change of the search text, also without a key", () => {
+        const sandbox = loadAdminSandbox(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+        const search = sandbox.getEl("searchAuditInput");
+        const handlers = new Map<string, (...args: unknown[]) => void>();
+        search.addEventListener = (event, fn) => void handlers.set(event, fn);
+        for (const fn of sandbox.listeners.get("DOMContentLoaded") ?? []) fn();
+        vm.runInContext(
+            'allAuditCache = [{ action: "A", tenant_id: "acme" }, { action: "B", tenant_id: "globex" }]',
+            sandbox.context
+        );
+
+        search.value = "acme";
+        handlers.get("input")?.();
+
+        const html = sandbox.getEl("auditTableBody").innerHTML;
+        assert.ok(html.includes("acme"));
+        assert.equal(html.includes("globex"), false);
     });
 
     it("has export buttons for both tables and no inline scripts or event handlers", () => {
