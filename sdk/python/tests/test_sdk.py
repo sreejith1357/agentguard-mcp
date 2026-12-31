@@ -1,11 +1,15 @@
 import asyncio
+import hashlib
+import hmac
 import json
+import os
 import unittest
 from typing import List, Tuple
+from unittest.mock import patch
 
 import httpx
 
-from agentguard import AgentGuardClient, AgentGuardError, AsyncAgentGuardClient, __version__
+from agentguard import AgentGuardClient, AgentGuardError, AsyncAgentGuardClient, __version__, verify_webhook_signature
 
 
 def _mcp_json_response(payload: dict, status_code: int = 200) -> httpx.Response:
@@ -167,12 +171,34 @@ class TestAgentGuardAsyncClient(unittest.TestCase):
 
 
 class TestWebhookSignatureVerification(unittest.TestCase):
-    def test_v2_verification_and_v1_backward_compat(self):
-        import hashlib
-        import hmac
-        import json
-        from agentguard import verify_webhook_signature
+    @patch.dict(os.environ)
+    def test_require_v2_env_default_and_overrides(self) -> None:
+        secret = "whsec_python_test_key"
+        body = "{}"
+        now = 1_700_000_000
+        v1 = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+        v2 = hmac.new(secret.encode(), f"{now}.{body}".encode(), hashlib.sha256).hexdigest()
+        legacy = f"v1={v1}"
 
+        os.environ.pop("WEBHOOK_REQUIRE_V2", None)
+        self.assertTrue(verify_webhook_signature(body, legacy, secret))
+
+        os.environ["WEBHOOK_REQUIRE_V2"] = "true"
+        self.assertFalse(verify_webhook_signature(body, legacy, secret))
+        self.assertTrue(verify_webhook_signature(body, f"t={now},v2={v2}", secret, now_seconds=now))
+        self.assertTrue(verify_webhook_signature(body, legacy, secret, require_v2=False))
+
+        os.environ["WEBHOOK_REQUIRE_V2"] = "false"
+        self.assertTrue(verify_webhook_signature(body, legacy, secret))
+        self.assertFalse(verify_webhook_signature(body, legacy, secret, require_v2=True))
+
+        os.environ["WEBHOOK_REQUIRE_V2"] = "1"
+        self.assertTrue(verify_webhook_signature(body, legacy, secret))
+        os.environ["WEBHOOK_REQUIRE_V2"] = " TrUe "
+        self.assertFalse(verify_webhook_signature(body, legacy, secret, require_v2=None))
+
+    @patch.dict(os.environ, WEBHOOK_REQUIRE_V2="false")
+    def test_v2_verification_and_v1_backward_compat(self):
         secret = "whsec_python_test_key"
         body = json.dumps({"event": "circuit.tripped", "data": {"tool": "search"}})
         now_sec = 1_700_000_000

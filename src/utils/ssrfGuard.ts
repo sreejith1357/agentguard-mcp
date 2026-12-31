@@ -443,11 +443,24 @@ export function getAllowedOutboundPorts(override?: number[]): Set<number> {
     }
     const raw = process.env.ALLOWED_HTTP_PORTS || process.env.SSRF_ALLOWED_PORTS;
     if (raw && raw.trim()) {
-        const parsed = raw
-            .split(",")
-            .map((s) => parseInt(s.trim(), 10))
-            .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+        const parsed: number[] = [];
+        for (const token of raw.split(",")) {
+            const trimmed = token.trim();
+            if (!trimmed) continue;
+            // Strict check: parseInt("80abc") would silently accept 80.
+            const port = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+            if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+                parsed.push(port);
+            } else {
+                console.warn(
+                    `[AgentGuard] Ignoring invalid port "${trimmed}" in ALLOWED_HTTP_PORTS/SSRF_ALLOWED_PORTS: expected an integer between 1 and 65535.`
+                );
+            }
+        }
         if (parsed.length > 0) return new Set(parsed);
+        console.warn(
+            "[AgentGuard] No valid ports in ALLOWED_HTTP_PORTS/SSRF_ALLOWED_PORTS; falling back to 80, 443."
+        );
     }
     return new Set([80, 443]);
 }

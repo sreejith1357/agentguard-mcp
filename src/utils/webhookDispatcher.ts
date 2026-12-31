@@ -289,8 +289,9 @@ export interface WebhookDispatchOptions {
 /**
  * Verifies an `X-AgentGuard-Signature` header:
  *  - v2 (`X-AgentGuard-Signature-Version: v2`, `t=<unix_sec>,v2=<hex_hmac>`): HMAC-SHA256 over `${t}.${body}` within `toleranceSeconds`.
- *  - v1 (`t=<unix_sec>,v1=<hex_hmac>` or legacy `v1=<hex_hmac>`): accepted when `signatureVersionHeader` is omitted or `"v1"`
- *    for receiver backward compatibility during v1 -> v2 migration.
+ *  - v1 (`t=<unix_sec>,v1=<hex_hmac>` or legacy `v1=<hex_hmac>`) is accepted only when `requireV2` is false
+ *    and `signatureVersionHeader` is omitted or set to `"v1"`.
+ * If `requireV2` is omitted, `WEBHOOK_REQUIRE_V2=true` requires v2.
  */
 export function verifyWebhookSignature(
     body: string,
@@ -299,7 +300,7 @@ export function verifyWebhookSignature(
     toleranceSeconds: number = 300,
     nowSeconds: number = Math.floor(Date.now() / 1000),
     signatureVersionHeader?: string,
-    requireV2: boolean = false
+    requireV2: boolean = process.env.WEBHOOK_REQUIRE_V2?.trim().toLowerCase() === "true"
 ): boolean {
     if (!signatureHeader || !secret) return false;
     const reqVersion = signatureVersionHeader?.trim().toLowerCase();

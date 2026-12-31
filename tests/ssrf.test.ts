@@ -19,6 +19,7 @@ import {
     extractEmbeddedIPv4,
     resolveAndValidateTarget,
     executeSSRFRequest,
+    getAllowedOutboundPorts,
     SSRFBlockError,
 } from "../src/utils/ssrfGuard.js";
 
@@ -352,6 +353,58 @@ describe("SSRF & DNS Rebinding Mitigation", () => {
                     new Promise<void>((resolve) => bounceServer.close(() => resolve())),
                 ]);
             }
+        });
+    });
+
+    describe("ALLOWED_HTTP_PORTS validation", () => {
+        const saved = {
+            ALLOWED_HTTP_PORTS: process.env.ALLOWED_HTTP_PORTS,
+            SSRF_ALLOWED_PORTS: process.env.SSRF_ALLOWED_PORTS,
+        };
+        after(() => {
+            for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+        });
+        const setPorts = (value: string | undefined) => {
+            if (value === undefined) delete process.env.ALLOWED_HTTP_PORTS;
+            else process.env.ALLOWED_HTTP_PORTS = value;
+            delete process.env.SSRF_ALLOWED_PORTS;
+        };
+
+        it("keeps valid comma-separated ports, including boundaries", () => {
+            setPorts("80, 443, 1, 65535");
+            assert.deepEqual(
+                [...getAllowedOutboundPorts()].sort((a, b) => a - b),
+                [1, 80, 443, 65535]
+            );
+        });
+
+        it("rejects partially numeric tokens instead of truncating them", () => {
+            setPorts("80abc, 8443");
+            assert.deepEqual([...getAllowedOutboundPorts()], [8443]);
+        });
+
+        it("rejects out-of-range and non-numeric ports", () => {
+            setPorts("0, -1, 65536, abc, 443");
+            assert.deepEqual([...getAllowedOutboundPorts()], [443]);
+        });
+
+        it("falls back to 80, 443 when no token is valid", () => {
+            setPorts("80abc, 0, 70000");
+            assert.deepEqual(
+                [...getAllowedOutboundPorts()].sort((a, b) => a - b),
+                [80, 443]
+            );
+        });
+
+        it("falls back to 80, 443 when unset", () => {
+            setPorts(undefined);
+            assert.deepEqual(
+                [...getAllowedOutboundPorts()].sort((a, b) => a - b),
+                [80, 443]
+            );
         });
     });
 });

@@ -1609,6 +1609,65 @@ describe("MCP Server End-to-End Integration", () => {
         assert.equal(results[1].fingerprint, results[2].fingerprint);
     });
 
+    it("keeps loop fingerprints stable across nested key-order permutations", () => {
+        // canonicalJson: key order must not matter at any nesting level,
+        // including objects inside arrays. Array order itself still matters.
+        assert.equal(canonicalJson({ a: 1, b: 2 }), canonicalJson({ b: 2, a: 1 }));
+        assert.equal(
+            canonicalJson({ tool_input: { a: 1, nested: { x: 1, y: [{ p: 1, q: 2 }] } }, b: 2 }),
+            canonicalJson({ b: 2, tool_input: { nested: { y: [{ q: 2, p: 1 }], x: 1 }, a: 1 } })
+        );
+        assert.notEqual(canonicalJson({ a: [1, 2] }), canonicalJson({ a: [2, 1] }));
+        assert.notEqual(canonicalJson({ a: 1, b: 2 }), canonicalJson({ a: 1, b: 3 }));
+
+        // Fingerprint level: the same tool_input with permuted nested keys
+        // and different volatility values is still the same checkpoint.
+        const entry = (idx: number, metadata: Record<string, unknown>) => ({
+            id: `cp_perm_${idx}`,
+            session_id: "loop-permutation",
+            checkpoint_type: "tool_call" as const,
+            content: "Checking payment status",
+            metadata,
+            parent_checkpoint_id: null,
+            created_at: new Date(Date.now() + idx * 1000).toISOString(),
+        });
+        const first = {
+            tool_name: "get_payment",
+            tool_input: { a: 1, b: 2, nested: { x: 1, y: 2 }, step_index: 0, request_id: "req-0" },
+            timestamp: "2026-12-22T04:00:00Z",
+        };
+        const permuted = {
+            timestamp: "2026-12-22T04:00:05Z",
+            tool_input: { request_id: "req-1", nested: { y: 2, x: 1 }, step_index: 1, b: 2, a: 1 },
+            tool_name: "get_payment",
+        };
+        const permutedAgain = {
+            tool_input: { nested: { x: 1, y: 2 }, a: 1, b: 2, request_id: "req-2", step_index: 2 },
+            tool_name: "get_payment",
+            timestamp: "2026-12-22T04:00:09Z",
+        };
+        const loopRes = detectExecutionLoop([entry(1, first), entry(2, permuted)], {
+            checkpoint_type: "tool_call",
+            content: "Checking payment status",
+            metadata: permutedAgain,
+        });
+        assert.equal(loopRes.loop_detected, true);
+        assert.equal(loopRes.loop_type, "exact_repeat");
+        assert.equal(loopRes.repeat_count, 3);
+
+        // A real value change inside the nested object is a different call.
+        const changed = detectExecutionLoop([entry(1, first)], {
+            checkpoint_type: "tool_call",
+            content: "Checking payment status",
+            metadata: {
+                tool_name: "get_payment",
+                tool_input: { b: 2, a: 1, nested: { y: 3, x: 1 } },
+            },
+        });
+        assert.equal(changed.loop_detected, false);
+        assert.notEqual(changed.fingerprint, loopRes.fingerprint);
+    });
+
     it("sets isError:true on buildErrorResponse, classifies tool failures via explicit marker without substring search, never marks unhealthy health_check as tool failure, and handles checkpoint_type='error' sessions cleanly", async () => {
         const fs = await import("node:fs");
         const net = await import("node:net");

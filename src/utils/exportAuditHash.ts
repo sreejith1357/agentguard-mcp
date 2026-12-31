@@ -116,9 +116,57 @@ export async function exportPostgresAuditHash(pgUrl: string): Promise<AuditHashE
     }
 }
 
+export interface AuditHashCliOptions {
+    dbArg?: string;
+    expectedHash?: string;
+}
+
+export function parseExportAuditHashArgs(args: readonly string[]): AuditHashCliOptions {
+    let dbArg: string | undefined;
+    let expectedHash: string | undefined;
+
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (arg === "--expected-hash") {
+            const next = args[i + 1]?.trim();
+            if (!next || next.startsWith("-")) {
+                throw new Error("--expected-hash requires a SHA-256 hash value");
+            }
+            expectedHash = next;
+            i += 1;
+            continue;
+        }
+        if (arg.startsWith("--expected-hash=")) {
+            const val = arg.slice("--expected-hash=".length).trim();
+            if (!val) {
+                throw new Error("--expected-hash requires a SHA-256 hash value");
+            }
+            expectedHash = val;
+            continue;
+        }
+        if (!arg.startsWith("-") && !dbArg) {
+            dbArg = arg;
+        }
+    }
+
+    return { dbArg, expectedHash };
+}
+
+export function verifyExportedAuditHash(
+    exported: AuditHashExport,
+    expectedHash: string
+): { matched: boolean; expected_hash: string; actual_hash: string } {
+    const normalizedExpected = expectedHash.trim().toLowerCase();
+    const normalizedActual = exported.latest_entry_hash.trim().toLowerCase();
+    return {
+        matched: normalizedActual === normalizedExpected,
+        expected_hash: normalizedExpected,
+        actual_hash: normalizedActual,
+    };
+}
+
 async function runCli(): Promise<void> {
-    const args = process.argv.slice(2);
-    const dbArg = args.find((a) => !a.startsWith("-"));
+    const { dbArg, expectedHash } = parseExportAuditHashArgs(process.argv.slice(2));
     const backend = (process.env.STORAGE_BACKEND || "sqlite").trim().toLowerCase();
 
     let exported: AuditHashExport;
@@ -131,6 +179,24 @@ async function runCli(): Promise<void> {
     } else {
         const dbPath = dbArg || process.env.AGENTGUARD_DB_PATH || process.env.DB_PATH;
         exported = exportSqliteAuditHash({ dbPath: dbPath || undefined });
+    }
+
+    if (expectedHash !== undefined) {
+        const check = verifyExportedAuditHash(exported, expectedHash);
+        if (!check.matched) {
+            console.error(
+                JSON.stringify({
+                    error: "AUDIT_HASH_MISMATCH",
+                    message:
+                        "Latest audit entry hash does not match --expected-hash (possible tail truncation or database replacement).",
+                    expected_hash: check.expected_hash,
+                    actual_hash: check.actual_hash,
+                })
+            );
+            process.exit(1);
+        }
+        console.log(JSON.stringify({ ...exported, expected_hash_verified: true }));
+        return;
     }
 
     console.log(JSON.stringify(exported));

@@ -11,11 +11,44 @@ import {
     listWebhooks,
     deliverWebhookWithRetry,
     listWebhookDeliveries,
+    verifyWebhookSignature,
     type WebhookRecord,
 } from "../src/utils/webhookDispatcher.js";
 import { SSRFBlockError } from "../src/utils/ssrfGuard.js";
 import { createTenant } from "../src/utils/apiKeyStore.js";
 import { RepositoryFactory } from "../src/repositories/factory.js";
+
+it("uses WEBHOOK_REQUIRE_V2 only when requireV2 is omitted", (t) => {
+    const previous = process.env.WEBHOOK_REQUIRE_V2;
+    t.after(() => {
+        if (previous === undefined) delete process.env.WEBHOOK_REQUIRE_V2;
+        else process.env.WEBHOOK_REQUIRE_V2 = previous;
+    });
+
+    const secret = "whsec_test_secret";
+    const body = "{}";
+    const now = 1_700_000_000;
+    const v1 = crypto.createHmac("sha256", secret).update(body).digest("hex");
+    const v2 = crypto.createHmac("sha256", secret).update(`${now}.${body}`).digest("hex");
+    const legacy = `v1=${v1}`;
+
+    delete process.env.WEBHOOK_REQUIRE_V2;
+    assert.equal(verifyWebhookSignature(body, legacy, secret), true);
+
+    process.env.WEBHOOK_REQUIRE_V2 = "true";
+    assert.equal(verifyWebhookSignature(body, legacy, secret), false);
+    assert.equal(verifyWebhookSignature(body, `t=${now},v2=${v2}`, secret, 300, now), true);
+    assert.equal(verifyWebhookSignature(body, legacy, secret, 300, now, undefined, false), true);
+
+    process.env.WEBHOOK_REQUIRE_V2 = "false";
+    assert.equal(verifyWebhookSignature(body, legacy, secret), true);
+    assert.equal(verifyWebhookSignature(body, legacy, secret, 300, now, undefined, true), false);
+
+    process.env.WEBHOOK_REQUIRE_V2 = "1";
+    assert.equal(verifyWebhookSignature(body, legacy, secret), true);
+    process.env.WEBHOOK_REQUIRE_V2 = " TrUe ";
+    assert.equal(verifyWebhookSignature(body, legacy, secret), false);
+});
 
 describe("Webhook Security, Signing & Retries", () => {
     let server: http.Server;

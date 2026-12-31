@@ -4,6 +4,7 @@ Webhook signature verification helpers for AgentGuard MCP (v2 + v1 fallback).
 
 import hashlib
 import hmac
+import os
 import re
 import time
 from typing import Dict, Optional, Union
@@ -18,7 +19,7 @@ def verify_webhook_signature(
     signature_version: Optional[str] = None,
     tolerance_seconds: int = 300,
     now_seconds: Optional[int] = None,
-    require_v2: bool = False,
+    require_v2: Optional[bool] = None,
 ) -> bool:
     """
     Verify an incoming AgentGuard webhook signature (`X-AgentGuard-Signature`).
@@ -27,9 +28,14 @@ def verify_webhook_signature(
     - v1 (`t=<unix>,v1=<hex>` or legacy `v1=<hex>`): accepted only when ``require_v2`` is False and
       ``signature_version`` is omitted or ``"v1"``. Enable ``require_v2=True`` in production once
       migrated to block legacy v1 signature replay with forged timestamps.
+
+    If ``require_v2`` is omitted or None, ``WEBHOOK_REQUIRE_V2=true`` requires v2.
     """
     if not signature_header or not secret:
         return False
+
+    if require_v2 is None:
+        require_v2 = os.environ.get("WEBHOOK_REQUIRE_V2", "").strip().lower() == "true"
 
     req_version = signature_version.strip().lower() if signature_version else None
     if req_version is not None and req_version not in ("v1", "v2"):

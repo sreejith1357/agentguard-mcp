@@ -447,6 +447,37 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.equal(exportJson.latest_entry_hash, parsedOut.latest_hash);
             assert.equal(exportJson.checkpoint_anchor_hash, parsedOut.anchor_hash);
 
+            const { spawnSync } = await import("node:child_process");
+            const exportMatch = spawnSync(
+                process.execPath,
+                [
+                    "dist/utils/exportAuditHash.js",
+                    tmpDb,
+                    "--expected-hash",
+                    parsedOut.latest_hash.toUpperCase(),
+                ],
+                {
+                    env: { ...process.env, STORAGE_BACKEND: "sqlite" },
+                    encoding: "utf8",
+                }
+            );
+            assert.equal(exportMatch.status, 0);
+            const exportMatchJson = JSON.parse(exportMatch.stdout);
+            assert.equal(exportMatchJson.expected_hash_verified, true);
+            assert.equal(exportMatchJson.latest_entry_hash, parsedOut.latest_hash);
+
+            const exportMismatch = spawnSync(
+                process.execPath,
+                ["dist/utils/exportAuditHash.js", tmpDb, `--expected-hash=${"0".repeat(64)}`],
+                {
+                    env: { ...process.env, STORAGE_BACKEND: "sqlite" },
+                    encoding: "utf8",
+                }
+            );
+            assert.equal(exportMismatch.status, 1);
+            const exportMismatchJson = JSON.parse(exportMismatch.stderr);
+            assert.equal(exportMismatchJson.error, "AUDIT_HASH_MISMATCH");
+
             execFileSync(process.execPath, ["--import", "tsx", "-e", verifyTamperScript], {
                 env: {
                     ...process.env,
@@ -2460,5 +2491,43 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         } finally {
             (fs as { mkdirSync: typeof fs.mkdirSync }).mkdirSync = origMkdirSync;
         }
+    });
+
+    it("parses --expected-hash and verifies matching vs truncated-tail audit hashes", async () => {
+        const { parseExportAuditHashArgs, verifyExportedAuditHash } =
+            await import("../src/utils/exportAuditHash.js");
+
+        assert.deepEqual(parseExportAuditHashArgs(["./audit.db"]), {
+            dbArg: "./audit.db",
+            expectedHash: undefined,
+        });
+        assert.deepEqual(parseExportAuditHashArgs(["--expected-hash", "abc123", "./audit.db"]), {
+            dbArg: "./audit.db",
+            expectedHash: "abc123",
+        });
+        assert.deepEqual(parseExportAuditHashArgs(["--expected-hash=DEF456"]), {
+            dbArg: undefined,
+            expectedHash: "DEF456",
+        });
+        assert.throws(() => parseExportAuditHashArgs(["--expected-hash"]), /requires a SHA-256 hash/i);
+        assert.throws(() => parseExportAuditHashArgs(["--expected-hash", "   "]), /requires a SHA-256 hash/i);
+        assert.throws(() => parseExportAuditHashArgs(["--expected-hash="]), /requires a SHA-256 hash/i);
+        assert.throws(() => parseExportAuditHashArgs(["--expected-hash=   "]), /requires a SHA-256 hash/i);
+
+        const sample = {
+            latest_entry_hash: "a".repeat(64),
+            latest_id: "aud_2",
+            latest_created_at: "2026-12-30T00:00:00.000Z",
+            checkpoint_anchor_hash: "GENESIS",
+            checkpoint_hash: null,
+            row_count: 2,
+            backend: "sqlite" as const,
+            exported_at: "2026-12-30T00:01:00.000Z",
+        };
+        assert.equal(verifyExportedAuditHash(sample, "A".repeat(64)).matched, true);
+        const mismatch = verifyExportedAuditHash(sample, "b".repeat(64));
+        assert.equal(mismatch.matched, false);
+        assert.equal(mismatch.expected_hash, "b".repeat(64));
+        assert.equal(mismatch.actual_hash, "a".repeat(64));
     });
 });
