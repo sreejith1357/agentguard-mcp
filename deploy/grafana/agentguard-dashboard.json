@@ -1,0 +1,19 @@
+{
+  "__inputs": [],
+  "annotations": {"list": []},
+  "editable": true,
+  "graphTooltip": 0,
+  "panels": [
+    {"id": 1, "type": "timeseries", "title": "MCP calls", "targets": [{"expr": "rate(agentguard_mcp_calls_total[5m])", "legendFormat": "{{status}}"}], "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}},
+    {"id": 2, "type": "timeseries", "title": "Response latency", "targets": [{"expr": "agentguard_mcp_response_time_ms{quantile=\"0.95\"}", "legendFormat": "p95"}], "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}},
+    {"id": 3, "type": "stat", "title": "Circuit states", "targets": [{"expr": "agentguard_circuits_total", "legendFormat": "{{state}}"}], "gridPos": {"h": 8, "w": 8, "x": 0, "y": 8}},
+    {"id": 4, "type": "stat", "title": "Call log failures", "targets": [{"expr": "rate(agentguard_call_log_failures_total[5m])"}], "gridPos": {"h": 8, "w": 8, "x": 8, "y": 8}},
+    {"id": 5, "type": "stat", "title": "Pool available", "targets": [{"expr": "agentguard_mcp_server_pool_available"}], "gridPos": {"h": 8, "w": 8, "x": 16, "y": 8}}
+  ],
+  "schemaVersion": 39,
+  "tags": ["agentguard", "mcp"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "title": "AgentGuard MCP",
+  "version": 1
+}
