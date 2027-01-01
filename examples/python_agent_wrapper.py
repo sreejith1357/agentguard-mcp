@@ -39,6 +39,7 @@ def install_offline_transport(client: AgentGuardClient) -> None:
             request=request,
         )
 
+    client.close()
     client._client = httpx.Client(
         transport=httpx.MockTransport(handler), headers=client.headers, timeout=client.timeout
     )
@@ -52,10 +53,12 @@ def run_guarded_tool(
 ) -> Any:
     """Run one callable through circuit, checkpoint, validation, and reporting guards."""
     circuit = client.get_circuit_state(tool_name)
-    if circuit.get("state") == "OPEN":
-        raise RuntimeError(f"circuit OPEN for {tool_name}")
+    state = circuit.get("state")
+    allowed = state == "CLOSED" or (state == "HALF_OPEN" and circuit.get("probe_leased") is True)
+    if not allowed:
+        raise RuntimeError(f"circuit blocks execution for {tool_name}: {circuit}")
 
-    client.log_checkpoint(
+    checkpoint = client.log_checkpoint(
         session_id="wrapper-example",
         checkpoint_type="tool_call",
         step_index=1,
@@ -63,6 +66,8 @@ def run_guarded_tool(
         tool_input=tool_input,
         content=f"Calling {tool_name}",
     )
+    if checkpoint.get("loop_detected"):
+        raise RuntimeError(f"execution loop detected for {tool_name}: {checkpoint}")
 
     started = time.perf_counter()
     try:
@@ -73,9 +78,15 @@ def run_guarded_tool(
         if not validation.get("valid", False):
             raise RuntimeError(f"tool response rejected: {validation}")
     except Exception as exc:
-        client.report_tool_result(
-            tool_name, success=False, error_message=str(exc), response_time_ms=(time.perf_counter() - started) * 1000
-        )
+        try:
+            client.report_tool_result(
+                tool_name,
+                success=False,
+                error_message=str(exc)[:500],
+                response_time_ms=(time.perf_counter() - started) * 1000,
+            )
+        except Exception as report_exc:
+            print(f"Warning: failed to report tool error for {tool_name}: {report_exc}")
         raise
     else:
         client.report_tool_result(
