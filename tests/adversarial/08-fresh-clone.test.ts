@@ -153,8 +153,14 @@ describe(
                     procA.stderr?.destroy();
                 }
 
+                const pkgVersion = (
+                    JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+                        version: string;
+                    }
+                ).version;
+                const escapedPkgVersion = pkgVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
                 const readmeText = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
-                assert.match(readmeText, /AgentGuard MCP \(v4\.0\.0\)/);
+                assert.match(readmeText, new RegExp(`AgentGuard MCP \\(v${escapedPkgVersion}\\)`));
                 assert.match(readmeText, /npm run init:env/);
                 assert.match(readmeText, /AGENTGUARD_WEBHOOK_KEK=.*AGENTGUARD_AUDIT_KEY=/s);
                 assert.match(readmeText, /WARNING.*AGENTGUARD_WEBHOOK_KEK/i);
