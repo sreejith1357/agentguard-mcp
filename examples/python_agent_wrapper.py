@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from agentguard import AgentGuardClient
+from agentguard import AgentGuardClient, AgentGuardError
 
 
 def install_offline_transport(client: AgentGuardClient) -> None:
@@ -37,7 +37,7 @@ def install_offline_transport(client: AgentGuardClient) -> None:
             },
             "get_circuit_state": {"state": "CLOSED"},
             "validate_tool_response": {"valid": True},
-            "report_tool_result": {"recorded": True},
+            "report_tool_result": {"recorded": True, "current_state": "CLOSED"},
         }.get(name, {})
         return httpx.Response(
             200,
@@ -59,30 +59,35 @@ def _safe_report_result(
     error_message: str | None = None,
 ) -> None:
     try:
-        client.report_tool_result(
+        res = client.report_tool_result(
             tool_name,
             success=success,
             error_message=error_message[:500] if error_message else None,
             response_time_ms=response_time_ms,
         )
-    except Exception as report_exc:
+    except (AgentGuardError, httpx.HTTPError, ValueError) as report_exc:
         print(f"Warning: failed to report tool result for {tool_name}: {report_exc}", file=sys.stderr)
+        return
+    if not isinstance(res, dict) or "current_state" not in res:
+        print(f"Warning: unexpected report_tool_result payload for {tool_name}: {res}", file=sys.stderr)
 
 
 def run_guarded_tool(
     client: AgentGuardClient,
+    session_id: str,
     tool_name: str,
     tool_input: dict[str, Any],
     invoke: Callable[[], Any],
-    session_id: str | None = None,
     step_index: int = 1,
+    required_fields: list[str] | None = None,
 ) -> Any:
     """Run one callable through checkpoint, circuit, validation, and reporting guards."""
-    resolved_session = session_id or f"session-{uuid.uuid4().hex[:12]}"
+    if not session_id:
+        raise ValueError("session_id must be a non-empty string reused across the agent run")
 
     # Check loops before probing/leasing HALF_OPEN circuit state.
     checkpoint = client.log_checkpoint(
-        session_id=resolved_session,
+        session_id=session_id,
         checkpoint_type="tool_call",
         step_index=step_index,
         tool_name=tool_name,
@@ -127,9 +132,12 @@ def run_guarded_tool(
     # Withhold unvalidated output without blaming the downstream tool if AgentGuard validation errors.
     try:
         validation = client.validate_tool_response(
-            data=response, required_fields=["result"], check_prompt_injection=True, tool_name=tool_name
+            data=response,
+            required_fields=required_fields,
+            check_prompt_injection=True,
+            tool_name=tool_name,
         )
-    except Exception as val_exc:
+    except (AgentGuardError, httpx.HTTPError, ValueError) as val_exc:
         raise RuntimeError(f"validation service unavailable for {tool_name}: {val_exc}") from val_exc
 
     valid = validation.get("valid") if isinstance(validation, dict) else None
@@ -165,11 +173,12 @@ def main() -> None:
     with client:
         result = run_guarded_tool(
             client,
+            session_id,
             "search_web",
             {"query": "MCP guardrails"},
             lambda: {"result": "MCP Overview", "updated_at": "2026-12-22T12:00:00Z"},
-            session_id=session_id,
             step_index=1,
+            required_fields=["result"],
         )
         print("Guarded tool result:", result)
 
