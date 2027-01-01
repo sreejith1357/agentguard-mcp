@@ -114,6 +114,15 @@ def run_guarded_tool(
         raise
 
     elapsed_ms = (time.perf_counter() - started) * 1000
+    if response is None:
+        _safe_report_result(
+            client,
+            tool_name,
+            success=False,
+            response_time_ms=elapsed_ms,
+            error_message="tool returned None response",
+        )
+        raise RuntimeError(f"tool returned None response for {tool_name}")
 
     # Withhold unvalidated output without blaming the downstream tool if AgentGuard validation errors.
     try:
