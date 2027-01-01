@@ -86,7 +86,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/morgan": "^1.9.10",
-    "@types/node": "^22.20.3",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.15.6",
     "ajv": "^8.21.0",
     "ajv-formats": "^3.0.1",
