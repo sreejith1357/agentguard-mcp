@@ -3,7 +3,7 @@
   "name": "io.github.sreejith1357/agentguard-mcp",
   "title": "AgentGuard MCP Control Plane",
   "description": "Self-hosted MCP server with advisory guardrail tools that detect loops, anomalies, and risks.",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "websiteUrl": "https://github.com/sreejith1357/agentguard-mcp#readme",
   "repository": {
     "url": "https://github.com/sreejith1357/agentguard-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "agentguard-mcp-server",
-      "version": "4.0.0",
+      "version": "4.0.1",
       "runtimeHint": "npx",
       "packageArguments": [
         {

@@ -1,6 +1,6 @@
 # AgentGuard Python SDK (`agentguard-mcp-sdk`)
 
-Official sync & async Python client SDK (`agentguard`) for **AgentGuard MCP** (`4.0.0`) — advisory guardrail tools and telemetry client for AI agents.
+Official sync & async Python client SDK (`agentguard`) for **AgentGuard MCP** (`4.0.1`) — advisory guardrail tools and telemetry client for AI agents.
 
 ## Installation
 

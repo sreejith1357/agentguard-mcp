@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - YYYY-MM-DD
+
 ### Added
-- **CSV / JSON Export in the Admin Console**: The usage and audit trail tabs have buttons to download their rows. CSV cells that begin like a spreadsheet formula are neutralized. The audit trail filter now also stays applied after the automatic refresh.
+- **Admin Console CSV / JSON Export** (`#43`, thanks `@A2-37`): Added CSP-safe CSV and JSON download buttons on the Usage Analytics and Security Audit Trail tabs with RFC 4180 quoting, spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, tab/CR/LF), and live `input` event filtering before export.
+- **`WEBHOOK_REQUIRE_V2` Receiver Default** (`#42`, thanks `@SuNeK9`): Honored `WEBHOOK_REQUIRE_V2=true` when `requireV2` / `require_v2` is omitted in both the Node (`verifyWebhookSignature`) and Python (`verify_webhook_signature`) verifiers, with bidirectional env docs parity.
+- **Audit Export Hash Verification (`--expected-hash`)** (`#35`, thanks `@rajatkolhapure`): Added `--expected-hash <sha256>` / `--expected-hash=<sha256>` to `audit:export-hash` for external witness tail-truncation verification.
+- **Latency Histogram Bucket Ranges Helper** (`#34`, thanks `@GudavalliAchyuth`): Exported `getHistogramBucketRanges()` exposing human-readable labels and contiguous ms boundaries for `h_0`..`h_22`.
+- **Machine-Readable Demo Output (`--json`)** (`#25`, thanks `@rajatkolhapure`): Added `--json` flag to `scripts/demo.mjs` while routing fallback build output off `stdout`.
+
+### Security & Reliability
+- **Strict `ALLOWED_HTTP_PORTS` Validation** (`#33`, thanks `@Saksham576`): Replaced `parseInt` prefix truncation (e.g. `80abc`) in `getAllowedOutboundPorts()` with strict `/^\d+$/` `[1, 65535]` validation and invalid-token warnings.
+- **Multi-Layer URL Decoding & ReDoS Hardening** (`#36`, thanks `@rajatkolhapure`): Tightened `markdown_system_header` leading whitespace to `[ \t]*`, checked intermediate layers across up to 3 percent-decoding passes in `injectionDetector.ts`, and added URL-safe base64 (`-`/`_`) coverage.
+- **Actionable SQLite Backup Permission Hints** (`#26`, thanks `@rajatkolhapure`): Wrapped `EACCES`/`EPERM` errors in `createOnlineSqliteBackup()` with destination directory, non-root ownership, and `--force` hints while preserving `err.code` and all overwrite/`0600` guards.
+- **Loop Fingerprint & Dependency Updates** (`#37`, thanks `@Saksham576`): Verified nested key-order permutation stability in `canonicalJson` / `detectExecutionLoop`, updated `tar` (`8.2.3`) and `minimatch` (`11.0.31`) lockfile resolutions, and added the Glama listing badge to `README.md` (`#44`).
 
 ## [4.0.0] - YYYY-MM-DD
 

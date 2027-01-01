@@ -1,6 +1,6 @@
 # AgentGuard MCP Architecture
 
-This document summarizes the internal runtime architecture of `agentguard-mcp-server` (`v4.0.0`).
+This document summarizes the internal runtime architecture of `agentguard-mcp-server` (`v4.0.1`).
 
 ---
 

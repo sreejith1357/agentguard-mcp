@@ -947,9 +947,9 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         assert.match(changelog, /call_log_hourly_rollup/);
         assert.match(changelog, /3\.3\.0_per_tenant_caps_indexes/);
 
-        // Release version 4.0.0 (or prerelease 4.0.0-rc.N) + release workflow tag mismatch enforcement
+        // Release version 4.x.y (or prerelease) + release workflow tag mismatch enforcement
         const pkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version as string;
-        assert.match(pkgVersion, /^4\.0\.0(?:-[A-Za-z0-9.-]+)?$/);
+        assert.match(pkgVersion, /^4\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/);
         const tagOkOut = execFileSync(
             process.execPath,
             ["scripts/check-versions.mjs", "--tag", `v${pkgVersion}`],
@@ -2229,7 +2229,12 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         };
         const currentPkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version as string;
         const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
-        const v4Notes = extractChangelogSection(changelog, `v${currentPkgVersion}`);
+        const currentNotes = extractChangelogSection(changelog, `v${currentPkgVersion}`);
+        assert.ok(
+            currentNotes.trim().length > 0,
+            `Expected non-empty changelog notes for v${currentPkgVersion}`
+        );
+        const v4Notes = extractChangelogSection(changelog, "v4.0.0");
         assert.match(v4Notes, /Atomic Monthly Quota Counter/);
         assert.doesNotMatch(v4Notes, /## \[3\.1\.2\]/);
         assert.doesNotMatch(v4Notes, /not yet verified by a pushed GitHub Actions CI run/i);
@@ -2282,8 +2287,13 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
             assert.doesNotMatch(raw, /\bmaster\b/, `${relPath} must reference main instead of master`);
         }
 
+        const k8sPkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version as string;
+        const escapedK8sVersion = k8sPkgVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const k8sManifest = fs.readFileSync("deploy/k8s/agentguard.yaml", "utf8");
-        assert.match(k8sManifest, /image:\s*ghcr\.io\/sreejith1357\/agentguard-mcp:4\.0\.0/);
+        assert.match(
+            k8sManifest,
+            new RegExp(`image:\\s*ghcr\\.io\\/sreejith1357\\/agentguard-mcp:${escapedK8sVersion}`)
+        );
         assert.equal(fs.existsSync("docs/maintainers/GITHUB_SETTINGS.md"), true);
 
         const { evaluateCiRunStatus, parseVerifyArgs } =

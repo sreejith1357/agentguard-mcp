@@ -1,6 +1,6 @@
 # AgentGuard MCP Admin Console — Master User Guide & Tutorial
 
-Welcome to your complete guide for the **AgentGuard MCP Admin Console (`v4.0.0`)**!
+Welcome to your complete guide for the **AgentGuard MCP Admin Console (`v4.0.1`)**!
 
 Whether you are managing local test agents or operating a multi-tenant SaaS control plane in production, this guide breaks down **every single tab, form, button, metric, badge, and workflow** in plain, simple English.
 
@@ -30,7 +30,7 @@ Located at the very top of the screen, the header bar allows you to connect to t
 
 | UI Element | Type | Purpose & How to Use |
 | :--- | :--- | :--- |
-| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v4.0.0`. |
+| **Console Title** | Header Text | Shows `AgentGuard MCP Admin Console v4.0.1`. |
 | **Host Input** | Text Box | Shows the backend server URL (defaults to `http://localhost:3000`). If managing a remote deployment, enter its address here. |
 | **Key Input** | Password Field | Displays `••••••••` representing your current `AGENTGUARD_ADMIN_KEY`. You can edit this field at any time to switch admin keys. |
 | **`● Live` Indicator** | Status Badge | Flashes green when the dashboard is successfully receiving real-time data from the server. |

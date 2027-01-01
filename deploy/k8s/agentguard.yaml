@@ -22,7 +22,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: agentguard
-          image: ghcr.io/sreejith1357/agentguard-mcp:4.0.0
+          image: ghcr.io/sreejith1357/agentguard-mcp:4.0.1
           ports:
             - containerPort: 3000
               name: http

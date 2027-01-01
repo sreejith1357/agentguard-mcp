@@ -28,7 +28,7 @@ def _mcp_sse_response(payload: dict) -> httpx.Response:
 
 class TestAgentGuardSyncClient(unittest.TestCase):
     def test_version_matches_release(self) -> None:
-        self.assertEqual(__version__, "4.0.0")
+        self.assertEqual(__version__, "4.0.1")
 
     def test_all_twelve_tools_and_sse_parsing(self) -> None:
         recorded: List[Tuple[str, dict, dict]] = []

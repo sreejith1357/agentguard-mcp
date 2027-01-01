@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v4.0.0 — Tool: Causal Chain Analysis
+ * AgentGuard MCP v4.0.1 — Tool: Causal Chain Analysis
  *
  * Reads checkpoint history from storage (SQLite recursive CTE or PostgreSQL)
  * and uses BFS graph traversal to trace failure propagation through parent_checkpoint_id links.

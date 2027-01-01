@@ -2,7 +2,7 @@
 
 <div align="center">
 
-# AgentGuard MCP (v4.0.0)
+# AgentGuard MCP (v4.0.1)
 
 **Self-hosted MCP server providing advisory guardrail tools that detect execution loops, circuit-breaker failures, SSRF targets, and signature-based risks with multi-tenant observability**
 
@@ -56,7 +56,7 @@ npx agentguard-mcp-server
 AGENTGUARD_DEV_MODE=true HOST=127.0.0.1 npx agentguard-mcp-server
 
 # Option D: Docker container or Compose (`deploy/docker-compose.yml`) with generated `.env`
-docker run -p 3000:3000 --env-file .env ghcr.io/sreejith1357/agentguard-mcp:4.0.0
+docker run -p 3000:3000 --env-file .env ghcr.io/sreejith1357/agentguard-mcp:4.0.1
 # or: docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
 

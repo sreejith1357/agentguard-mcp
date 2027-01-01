@@ -1,7 +1,7 @@
 {
   "name": "agentguard-mcp-server",
   "mcpName": "io.github.sreejith1357/agentguard-mcp",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Self-hosted MCP server with advisory guardrail tools that detect execution loops, SSRF/signature risks, circuit-breaker failures, and metric anomalies for AI agents.",
   "author": "Sreejith (@sreejith1357)",
   "license": "Apache-2.0",

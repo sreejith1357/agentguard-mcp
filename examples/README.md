@@ -1,6 +1,6 @@
 # AgentGuard MCP Client & Integration Examples
 
-Copy-ready configurations and runnable client examples for connecting AI hosts and webhook listeners to AgentGuard MCP (`v4.0.0`):
+Copy-ready configurations and runnable client examples for connecting AI hosts and webhook listeners to AgentGuard MCP (`v4.0.1`):
 
 - [claude_desktop_config.json](claude_desktop_config.json) — Claude Desktop `stdio` client config (`npx agentguard-mcp-server --stdio`).
 - [cursor_mcp.json](cursor_mcp.json) — Cursor Streamable HTTP MCP config (`/mcp` with Bearer token).

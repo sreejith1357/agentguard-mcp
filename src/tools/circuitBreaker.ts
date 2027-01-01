@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * AgentGuard MCP v4.0.0 — Tool: Circuit Breaker
+ * AgentGuard MCP v4.0.1 — Tool: Circuit Breaker
  *
  * Implements a persistent circuit breaker for AI agents across SQLite & PostgreSQL.
  * Thresholds are dynamically configurable via environment variables:
