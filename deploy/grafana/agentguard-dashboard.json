@@ -113,7 +113,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "agentguard_circuits_total{state=\"CLOSED\"} or vector(0)",
+          "expr": "sum(agentguard_circuits_total{state=\"CLOSED\"}) or vector(0)",
           "legendFormat": "CLOSED",
           "refId": "A"
         },
@@ -122,7 +122,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "agentguard_circuits_total{state=\"HALF_OPEN\"} or vector(0)",
+          "expr": "sum(agentguard_circuits_total{state=\"HALF_OPEN\"}) or vector(0)",
           "legendFormat": "HALF_OPEN",
           "refId": "B"
         },
@@ -131,7 +131,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "agentguard_circuits_total{state=\"OPEN\"} or vector(0)",
+          "expr": "sum(agentguard_circuits_total{state=\"OPEN\"}) or vector(0)",
           "legendFormat": "OPEN",
           "refId": "C"
         }

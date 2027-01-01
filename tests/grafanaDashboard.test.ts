@@ -17,6 +17,44 @@ const EXPORTED_METRICS = new Set([
     "agentguard_mcp_server_pool_available",
 ]);
 
+const APPROVED_EXPRESSIONS = new Set([
+    "rate(agentguard_mcp_calls_total[5m])",
+    'agentguard_mcp_response_time_ms{quantile="0.5"}',
+    'agentguard_mcp_response_time_ms{quantile="0.95"}',
+    'agentguard_mcp_response_time_ms{quantile="0.99"}',
+    'sum(agentguard_circuits_total{state="CLOSED"}) or vector(0)',
+    'sum(agentguard_circuits_total{state="HALF_OPEN"}) or vector(0)',
+    'sum(agentguard_circuits_total{state="OPEN"}) or vector(0)',
+    "rate(agentguard_call_log_failures_total[5m])",
+    "agentguard_mcp_server_pool_available",
+    "agentguard_uptime_seconds",
+]);
+
+const VALID_QUANTILES = new Set(["0.5", "0.95", "0.99"]);
+const VALID_CIRCUIT_STATES = new Set(["CLOSED", "HALF_OPEN", "OPEN"]);
+
+function hasBalancedDelimiters(expr: string): boolean {
+    const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+    const closers = new Set(Object.values(pairs));
+    const stack: string[] = [];
+    let inQuotes = false;
+
+    for (let i = 0; i < expr.length; i += 1) {
+        const ch = expr[i];
+        if (ch === '"' && expr[i - 1] !== "\\") {
+            inQuotes = !inQuotes;
+            continue;
+        }
+        if (inQuotes) continue;
+        if (ch in pairs) {
+            stack.push(pairs[ch]);
+        } else if (closers.has(ch)) {
+            if (stack.pop() !== ch) return false;
+        }
+    }
+    return !inQuotes && stack.length === 0;
+}
+
 interface DashboardTarget {
     datasource?: { type?: string; uid?: string };
     expr?: string;
@@ -34,7 +72,7 @@ interface DashboardJson {
     panels?: DashboardPanel[];
 }
 
-test("Grafana dashboard JSON is valid, binds DS_PROMETHEUS, and queries only exported metrics", () => {
+test("Grafana dashboard JSON is valid, binds DS_PROMETHEUS, and uses valid approved PromQL queries", () => {
     const raw = fs.readFileSync(DASHBOARD_PATH, "utf8");
     const dashboard = JSON.parse(raw) as DashboardJson;
 
@@ -61,6 +99,14 @@ test("Grafana dashboard JSON is valid, binds DS_PROMETHEUS, and queries only exp
                 `Target in panel '${panel.title}' must bind to \${DS_PROMETHEUS}`
             );
             assert.ok(typeof target.expr === "string" && target.expr.length > 0);
+            assert.ok(
+                hasBalancedDelimiters(target.expr),
+                `Malformed PromQL delimiters in expr: ${target.expr}`
+            );
+            assert.ok(
+                APPROVED_EXPRESSIONS.has(target.expr),
+                `Unexpected or unapproved PromQL expr: ${target.expr}`
+            );
             allExprs.push(target.expr);
 
             const metricMatches = target.expr.match(/agentguard_[a-z0-9_]+/g) ?? [];
@@ -68,12 +114,25 @@ test("Grafana dashboard JSON is valid, binds DS_PROMETHEUS, and queries only exp
             for (const metric of metricMatches) {
                 assert.ok(EXPORTED_METRICS.has(metric), `Unknown AgentGuard metric '${metric}' in dashboard`);
             }
+
+            for (const m of target.expr.matchAll(/quantile="([^"]+)"/g)) {
+                assert.ok(
+                    VALID_QUANTILES.has(m[1]),
+                    `Unsupported quantile '${m[1]}' in expr: ${target.expr}`
+                );
+            }
+            for (const m of target.expr.matchAll(/state="([^"]+)"/g)) {
+                assert.ok(
+                    VALID_CIRCUIT_STATES.has(m[1]),
+                    `Unsupported circuit state '${m[1]}' in expr: ${target.expr}`
+                );
+            }
         }
     }
 
     assert.ok(
-        allExprs.some((expr) => expr.includes('state="OPEN"') && expr.includes("vector(0)")),
-        "OPEN circuit panel query must fall back to vector(0) when zero OPEN circuits remain"
+        allExprs.includes('sum(agentguard_circuits_total{state="OPEN"}) or vector(0)'),
+        "OPEN circuit panel query must aggregate with sum(...) and fall back to vector(0)"
     );
     assert.doesNotMatch(raw, /Bearer\s+[A-Za-z0-9._-]+|ag_live_|AGENTGUARD_ADMIN_KEY=/);
 });
