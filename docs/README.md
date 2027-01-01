@@ -10,7 +10,7 @@
 | [RUNBOOK_BACKUP_RESTORE.md](RUNBOOK_BACKUP_RESTORE.md) | SRE / Ops | Online SQLite WAL backup (`npm run backup`), PostgreSQL `pg_dump`/restore procedures, and audit key rotation. |
 | [admin_console_guide.md](admin_console_guide.md) | Operators | Using `/admin` for tenant governance, scoped API keys, circuit resets, webhooks, and audit logs. |
 | [UPGRADING.md](UPGRADING.md) | Existing users | Breaking changes and upgrade/rollback notes from `v3.x` to `v4.0.0`. |
-| [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Contributors | 12 scoped starter issues with files, acceptance criteria, and test commands. |
+| [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md) | Contributors | Curated index linking to open starter issues, roadmap epics, and quick contributor verification steps. |
 
 ## Maintainer Verification Checklists
 

@@ -50,7 +50,7 @@ PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
 
 ## Starter Issues, Templates & Roadmap
 
-- Looking for places to start? Browse live [`good first issue`](https://github.com/sreejith1357/agentguard-mcp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or read [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) (file paths, acceptance criteria, and verification commands).
+- Looking for places to start? Browse live [`good first issue`](https://github.com/sreejith1357/agentguard-mcp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets (each with target files, acceptance criteria, and test commands) or read [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) for the curated starter index and local workflow.
 - See [ROADMAP.md](ROADMAP.md) for upcoming work and `.github/DISCUSSIONS.md` for GitHub Discussions categories.
 - Use the forms under [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/) when filing bugs or proposing enhancements.
 
