@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [4.0.1] - YYYY-MM-DD
 
 ### Added
-- **Admin Console CSV / JSON Export** (`#43`, thanks `@A2-37`): Added CSP-safe CSV and JSON download buttons on the Usage Analytics and Security Audit Trail tabs with RFC 4180 quoting, spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, tab/CR/LF), and live `input` event filtering before export.
+- **Admin Console CSV / JSON Export** (`#43`, thanks `@A2-37`): Added CSP-safe CSV and JSON download buttons on the Usage Analytics (all cached rows) and Security Audit Trail (live `input`-filtered rows) tabs, with RFC 4180 quoting and spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, tab/CR/LF).
 - **`WEBHOOK_REQUIRE_V2` Receiver Default** (`#42`, thanks `@SuNeK9`): Honored `WEBHOOK_REQUIRE_V2=true` when `requireV2` / `require_v2` is omitted in both the Node (`verifyWebhookSignature`) and Python (`verify_webhook_signature`) verifiers, with bidirectional env docs parity.
 - **Audit Export Hash Verification (`--expected-hash`)** (`#35`, thanks `@rajatkolhapure`): Added `--expected-hash <sha256>` / `--expected-hash=<sha256>` to `audit:export-hash` for external witness tail-truncation verification.
 - **Latency Histogram Bucket Ranges Helper** (`#34`, thanks `@GudavalliAchyuth`): Exported `getHistogramBucketRanges()` exposing human-readable labels and contiguous ms boundaries for `h_0`..`h_22`.

@@ -2288,11 +2288,11 @@ describe("Audit Supply Chain, Operations & Governance Hardening", () => {
         }
 
         const k8sPkgVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version as string;
-        const escapedK8sVersion = k8sPkgVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const expectedK8sImage = `image: ghcr.io/sreejith1357/agentguard-mcp:${k8sPkgVersion}`;
         const k8sManifest = fs.readFileSync("deploy/k8s/agentguard.yaml", "utf8");
-        assert.match(
-            k8sManifest,
-            new RegExp(`image:\\s*ghcr\\.io\\/sreejith1357\\/agentguard-mcp:${escapedK8sVersion}`)
+        assert.ok(
+            k8sManifest.split(/\r?\n/).some((line) => line.trim() === expectedK8sImage),
+            `Expected ${expectedK8sImage} in deploy/k8s/agentguard.yaml`
         );
         assert.equal(fs.existsSync("docs/maintainers/GITHUB_SETTINGS.md"), true);
 
